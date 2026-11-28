@@ -12,6 +12,7 @@ def main():
     panel = next(ast.literal_eval(n.value) for n in tree.body
                  if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PANEL_HTML" for t in n.targets))
     assert "General weekly quota runs out in" in panel
+    assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg ' in panel
     assert 'id="quota-rate-empty" class="muted">Computing…' in panel
     assert "Fable-only use of the Fable allowance" in panel and "to show its value" in panel
     assert re.search(r'<div id="weekly"[^>]*>[^<]*</div>\s*<div class="tip" id="tip">', panel), \

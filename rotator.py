@@ -2126,6 +2126,7 @@ async def rotate_stats(request: Request):
 
 PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>claude-rotate</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231a1a19'/%3E%3Cpath d='M6.73 11.07A10.5 10.5 0 0 1 23.80 8.97' stroke='%233987e5' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M25.59 11.73L19.12 11.71L25.23 3.30Z' fill='%233987e5' stroke='%233987e5' stroke-width='.8' stroke-linejoin='round'/%3E%3Cpath d='M25.27 20.93A10.5 10.5 0 0 1 8.20 23.03' stroke='%23d95926' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M6.41 20.27L12.88 20.29L6.77 28.70Z' fill='%23d95926' stroke='%23d95926' stroke-width='.8' stroke-linejoin='round'/%3E%3Ccircle cx='5.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3Ccircle cx='26.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3C/svg%3E">
 <style>
  :root{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--axis:#383835;
   --border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--track:#0d366b;--good:#0ca30c;--warn:#fab219;--crit:#d03b3b}
