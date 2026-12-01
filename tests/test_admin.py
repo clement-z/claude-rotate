@@ -930,6 +930,11 @@ with patch.object(Path, "unlink", unlink):
     assert result.returncode == 1 and "injected" in result.stderr
     assert path.is_file() and "recover" not in f.cfg()["api_key_sets"]
     assert f.run(*remove).returncode == 0 and not path.exists()
+    f.reset_calls()
+    for args in (remove, ("remove-api-key", "unknown-set", "never-added")):
+        result = f.run(*args)
+        assert result.returncode == 1 and "no such API key in this set" in result.stderr, result
+    assert not any("restart" in c for c in f.calls())
 
 
 def main():

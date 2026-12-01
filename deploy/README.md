@@ -400,6 +400,8 @@ sudo claude-rotate-admin remove-api-key router-paid router-1
 ```
 
 The last key in a set can be removed once all its device pins have been removed.
+Rerunning `remove-api-key` after an interrupted removal deletes the leftover key
+file. A key name in no set and without a file is refused without a restart.
 Revoke grants before removing the last set for an API-key-only provider. The
 commands restart the service by default. With `--no-restart`, the old routing
 and keys remain in memory until restart. Unpin a provider's API key set before

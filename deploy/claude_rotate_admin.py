@@ -866,6 +866,8 @@ def cmd_remove_api_key(args) -> int:
             if any(args.name in configured["keys"] for configured in sets.values()):
                 raise Refused("API key belongs to a different set")
             # A previous removal may have committed the config but left the token behind.
+            if not path.exists():
+                raise Refused("no such API key in this set")
             orphan = {"orphan": {"keys": [args.name]}}
             api_key_config.validate_key_identities(cfg, orphan, CONFIG.parent, STATE_DIR)
             fsync_dir(ETC)
