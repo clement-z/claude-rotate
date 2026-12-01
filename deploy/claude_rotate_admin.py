@@ -978,6 +978,9 @@ def change_grants(args, grant: bool) -> int:
                           "nothing changed")
         # A provider no longer configured can still be revoked: that is how such an entry is repaired.
         names = parse_providers(cfg, args.providers, "PROVIDERS", also=() if grant else before)
+        key_pins = object_fields(object_fields(entry).get("api_key_pins"))
+        if not grant and (pinned := set(names) & key_pins.keys()):
+            raise Refused(f"unpin the API key set for {', '.join(sorted(pinned))} before revoking its grant")
         after = before + [n for n in names if n not in before] if grant else [n for n in before if n not in names]
         was = ", ".join(before)
         if after == before:
@@ -986,8 +989,6 @@ def change_grants(args, grant: bool) -> int:
         if not after:
             raise Refused(f"that would leave '{args.name}' with no grant; to revoke its key use "
                           "remove-user; nothing changed")
-        key_pins = {provider: name for provider, name in object_fields(object_fields(entry).get("api_key_pins")).items()
-                    if provider in after}
         cfg["devices"][args.name] = device_entry(key, after, device_pin(entry) if ANTHROPIC in after else None,
                                                  key_pins)
         write_config(cfg)

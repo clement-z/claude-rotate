@@ -885,6 +885,11 @@ def test_api_key_admin(f):
     assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 1
     assert f.run("grant", "paid-test-device", "openrouter").returncode == 0
     assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 0
+    pinned = f.cfg()["devices"]["paid-test-device"]
+    result = f.run("revoke", "paid-test-device", "openrouter")
+    assert result.returncode == 1 and "unpin" in result.stderr
+    assert f.cfg()["devices"]["paid-test-device"] == pinned
+    assert f.run("unpin-api-key-set", "paid-test-device", "openrouter").returncode == 0
     assert f.run("revoke", "paid-test-device", "openrouter").returncode == 0
     assert f.cfg()["devices"]["paid-test-device"] == before
     assert f.run("remove-api-key", "router", "route").returncode == 0
