@@ -906,16 +906,23 @@ async def compressed_variants():
                   and one(new).get("model_variant") == slug)
     n = len(siwc["openai"].calls)
     with patch.object(R, "MAX_IMAGE_REQUEST_BYTES", 128):
-        for encoding, wire, status in (("br", data, 415), ("zstd", data, 415), ("gzip, br", data, 415),
-                                       ("gzip", b"broken gzip", 400),
+        for encoding in ("br", "zstd", "gzip, br"):
+            for path, upstream in (("responses", siwc["openai"]), ("images/edits", backend)):
+                r, new = await call("POST", f"/openai/v1/{path}", content=data, headers={
+                    "content-type": "application/json", "content-encoding": encoding})
+                sent = upstream.calls[-1]
+                check(f"{path}: an undecodable {encoding} body is forwarded as received",
+                      r.status_code == 200 and sent.content == data and sent.headers["content-encoding"] == encoding
+                      and "model_variant" not in one(new))
+        n = len(siwc["openai"].calls)
+        for encoding, wire, status in (("gzip", b"broken gzip", 400),
                                        ("gzip", gzip.compress(data + b" " * 128), 413),
                                        ("deflate", zlib.compress(data)[:-1], 400),
                                        ("deflate", zlib.compress(data) + b"trailing", 400),
                                        ("deflate", zlib.compress(data + b" " * 128), 413)):
             r, _ = await call("POST", "/openai/v1/responses", content=wire, headers={"content-encoding": encoding})
             check(f"{encoding}: invalid or over-limit body returns {status} before forwarding",
-                  r.status_code == status and len(siwc["openai"].calls) == n
-                  and (status != 415 or encoding in r.json()["detail"]))
+                  r.status_code == status and len(siwc["openai"].calls) == n)
     with patch.object(R, "MAX_REQUEST_BYTES", 128):
         for encoding, wire in (("zstd", b"opaque"), ("gzip", gzip.compress(data + b" " * 500))):
             r, _ = await call("POST", "/plain/v1/responses", content=wire, headers={"content-encoding": encoding})

@@ -4008,13 +4008,13 @@ async def prepare_provider_payload(prov, request: Request, path: str, body: byte
         payload, model = await provider_payload(prov, request, path, body, codex)
         return payload, model, payload is not body
     media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    could_map = (body and isinstance(prov, providers.OpenAISiwc)
+    # Other encodings pass through as received: a variant slug inside one reaches
+    # upstream, which rejects it as an unknown model.
+    could_map = (body and encoding in ("gzip", "deflate") and isinstance(prov, providers.OpenAISiwc)
                  and prov.model_variants.keys() - prov.model_collisions
                  and (media in ("", "application/json") or media.endswith("+json")))
     if not could_map:
         return body, {"model": None}, False
-    if encoding not in ("gzip", "deflate"):
-        raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
     decoded = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
     payload, model = await provider_payload(prov, request, path, decoded, codex)
     return (body, model, False) if payload is decoded else (payload, model, True)

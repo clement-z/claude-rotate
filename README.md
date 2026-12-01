@@ -759,6 +759,9 @@ without a positive integer `max_context_window` or a nonblank `display_name`
 stays in the catalog without any variants. In upstream JSON requests the gateway
 replaces the variant slug with the base model and keeps every other byte of the
 body. A request that may name a variant but nests too deeply to parse gets 413.
+The gateway decodes gzip and deflate bodies to map a variant and forwards other
+encodings as received, so a variant in a zstd or brotli body reaches upstream
+and fails there as an unknown model.
 The gateway preserves upstream response model names and records
 `model` and `model_variant` in the audit log. Usage totals group by base model,
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
