@@ -394,6 +394,7 @@ class OpenAISiwc:
         # stays reserved for upstream even when a later catalog omits it.
         self.model_collisions.update(bases.keys() & self.model_variants.keys())
         added = {}
+        windows = set()
         for slug, variant in self.model_variants.items():
             base = bases.get(variant["base"])
             if base is None or slug in self.model_collisions:
@@ -402,8 +403,15 @@ class OpenAISiwc:
             if type(ceiling) is not int or ceiling <= 0 or not isinstance(name, str):
                 continue
             window = variant["context_window"]
+            window = ceiling if window == "max" else min(window, ceiling)
+            percent = base.get("effective_context_window_percent", 95)
+            effective = window * percent // 100 if type(percent) is int and 0 < percent <= 100 else window
+            key = variant["base"], effective
+            if key in windows:
+                continue
+            windows.add(key)
             models.append(base | {"slug": slug, "display_name": name + variant["display_suffix"],
-                                  "context_window": ceiling if window == "max" else min(window, ceiling)})
+                                  "context_window": window})
             added[slug] = variant["base"]
         return added
 

@@ -738,7 +738,16 @@ async def variant_catalog():
         ]),
         ([astra | {"max_context_window": 580000}], False, [
             (astra | {"max_context_window": 580000}, "600k", 580000),
-            (astra | {"max_context_window": 580000}, "828k", 580000),
+        ]),
+        ([astra | {"max_context_window": 980000}], True, [
+            (astra | {"max_context_window": 980000}, "600k", 632000),
+            (astra | {"max_context_window": 980000}, "828k", 980000),
+        ]),
+        ([astra | {"max_context_window": 632001, "effective_context_window_percent": 95}], True, [
+            (astra | {"max_context_window": 632001, "effective_context_window_percent": 95}, "600k", 632000),
+        ]),
+        ([astra | {"max_context_window": 632001}], True, [
+            (astra | {"max_context_window": 632001}, "600k", 632000),
         ]),
     ):
         catalog = {"models": entries, "metadata": {"version": 1}}
