@@ -1,12 +1,15 @@
 """Strict API-key forwarding through the real ASGI routes with synthetic upstreams."""
 import asyncio
+import gzip
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import zlib
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -170,6 +173,21 @@ async def main():
         assert response.status_code == 200 and "message_delta" in response.text
         row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
         assert row["account"] == "sub" and row["usage"]["output_tokens"] == 500
+        for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress)):
+            wire = compress(body)
+            response = await client.post("/openai/v1/responses", content=wire,
+                                         headers=headers | {"content-encoding": encoding})
+            assert response.status_code == 200 and seen[-1].content == wire
+            assert seen[-1].headers["content-encoding"] == encoding
+            row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+            assert row["model"] == "paid-model" and row["list_cost_usd"] == row["billed_cost_usd"] == 0.004
+            oversized = compress(body + b" " * 1000)
+            with patch.object(R, "MAX_REQUEST_BYTES", 96):
+                response = await client.post("/openai/v1/responses", content=oversized,
+                                             headers=headers | {"content-encoding": encoding})
+            assert response.status_code == 200 and seen[-1].content == oversized
+            row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+            assert row["model"] is None and row["list_cost_usd"] is None
 
 
 def validate_startup():

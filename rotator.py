@@ -3829,6 +3829,10 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
     return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
 
 
+def request_encoding(request: Request) -> str:
+    return ",".join(request.headers.getlist("content-encoding")).strip().lower()
+
+
 def decode_provider_body(body: bytes, encoding: str, limit: int) -> bytes:
     try:
         if encoding == "gzip":
@@ -3865,7 +3869,7 @@ async def provider_proxy(request: Request, prov):
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
     encoding = ""
     if isinstance(prov, providers.OpenAISiwc):
-        encoding = ",".join(request.headers.getlist("content-encoding")).strip().lower()
+        encoding = request_encoding(request)
         if encoding not in ("", "identity", "gzip", "deflate"):
             raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
     body = await bounded_body(request, limit)
@@ -3898,10 +3902,22 @@ async def api_key_proxy(request: Request, route, device: str):
 
     path = upstream_path(request, drop=int(bool(route.prefix)), confined=True)
     body = await bounded_body(request)
+    encoding = request_encoding(request)
+    model = None
+    if encoding in ("", "identity"):
+        model = request_model(request, body)
+    elif request.method == "POST" and encoding in ("gzip", "deflate"):
+        try:
+            decoded = await asyncio.to_thread(decode_provider_body, body, encoding, MAX_REQUEST_BYTES)
+        except HTTPException:
+            pass  # The API upstream still receives the original representation.
+        else:
+            model = request_model(request, decoded)
+            del decoded
     hold = LARGE_BODIES.take(len(body))
     response = None
     try:
-        response = await forward(request, route, device, path, body, {"model": request_model(request, body)},
+        response = await forward(request, route, device, path, body, {"model": model},
                                  hold, refuse)
         return response
     finally:
