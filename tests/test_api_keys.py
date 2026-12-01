@@ -271,8 +271,13 @@ async def main():
         assert (await client.post("/v1/messages", headers=headers, content=body)).status_code == 401
         assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == key_names[:3]
         assert ("api_key_set_failing", "claude-paid") in R.webhook_alerts(time.time())
+        statuses.extend([401, 200])
         assert (await client.post("/v1/messages", headers=headers, content=body)).status_code == 200
-        assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == key_names[1:3]
+        assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == ["primary"]
+        alert = R.webhook_alerts(time.time()).get(("api_key_set_failing", "claude-paid"))
+        assert alert and "Some keys" in alert["detail"], alert
+        assert (await client.post("/v1/messages", headers=headers, content=body)).status_code == 200
+        assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == []
         assert ("api_key_set_failing", "claude-paid") not in R.webhook_alerts(time.time())
         before = len(seen)
         response = await client.post("/openai/v1/responses", content=body,

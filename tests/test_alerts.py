@@ -241,7 +241,8 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                             STORAGE_ERRORS={}, REFRESH_LOOP_DEAD=False, LAST_LOOP_OK=time.time()):
             alerts = R.webhook_alerts(time.time())
         found = {subject: details for (event, subject), details in alerts.items() if event == "api_key_set_failing"}
-        self.assertEqual(set(found), {"down", "degraded", "rejected", "rejected-usable"})
+        self.assertEqual(set(found), {"down", "degraded", "rejected", "rejected-usable", "partly"})
+        self.assertIn("Some keys", found["partly"]["detail"])
         self.assertEqual(found["rejected"]["api_key_set"], "rejected")
         self.assertIn("401 or 402", found["rejected"]["detail"])
         self.assertIn("api_key_set_failing", R.WEBHOOK_EVENTS)

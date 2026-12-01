@@ -270,7 +270,7 @@ class APIKeySet:
             raise SystemExit(f"{field}: upstream is invalid")
         self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}
         self.keys = {key: None if key in skip else self.load_key(tokens_dir, key) for key in spec["keys"]}
-        self.rejected: set[str] = set()  # keys whose last answer was 401 or 402
+        self.rejected: set[str] = set()  # keys that answered the last request with 401 or 402
         self.client = httpx.AsyncClient(timeout=TIMEOUT, cookies=NO_COOKIES)
 
     @staticmethod
@@ -306,16 +306,17 @@ class APIKeySet:
                     if v.strip() and v.strip().lower() != "oauth-2025-04-20"]
             if beta:
                 headers["anthropic-beta"] = ", ".join(beta)
+        rejected = set()
         for i, (name, key) in enumerate(available):
             await _check(alive)
             auth = {"x-api-key": key} if self.name == ANTHROPIC else {"authorization": f"Bearer {key}"}
             request = self.client.build_request(method, url, headers=headers | auth, content=body)
             upstream = await self.client.send(request, stream=True)
             if upstream.status_code in (401, 402):
-                self.rejected.add(name)
-            else:
-                self.rejected.discard(name)
+                rejected.add(name)
             if upstream.status_code not in (401, 402, 429) or i == len(available) - 1:
+                # Keys after the one that answered were not tried, so nothing is known of them.
+                self.rejected = rejected
                 return upstream, i, {"api_key": name}
             await upstream.aclose()
 

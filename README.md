@@ -1210,7 +1210,10 @@ Omit `events` to receive all seven signals.
 - `auth_failed` when a gateway inference probe confirms token rejection.
 - `provider_down` when a provider reports that it is down or unavailable.
 - `api_key_set_failing` when an API key set is down or degraded by unusable key
-  files, or when every usable key in it last answered 401 or 402.
+  files, or when any of its keys rejected the last request with 401 or 402.
+  Anthropic answers a reached spend limit with a 400 `invalid_request_error`,
+  which looks like any invalid request, so it neither moves to the next key nor
+  raises this alert.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
 - `storage_error` for each operation that has failed within the last five minutes.
 - `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive

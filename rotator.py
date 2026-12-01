@@ -1440,7 +1440,9 @@ def webhook_alerts(now: float) -> dict:
             detail = ("No key in the set is usable." if info["state"] == "down"
                       else "Some keys in the set are unusable.")
         elif usable and set(usable) <= set(info["rejected"]):
-            detail = "Every usable key in the set last answered 401 or 402."
+            detail = "Every usable key in the set rejected the last request with 401 or 402."
+        elif info["rejected"]:
+            detail = "Some keys in the set rejected the last request with 401 or 402."
         else:
             continue
         alerts["api_key_set_failing", name] = {"api_key_set": name, "detail": detail}
