@@ -329,7 +329,9 @@ Omit `events` for all [supported events](../README.md#webhook-alerts).
 Delivery runs separately from minute maintenance so a stopped loop can still
 be reported. Delivery failures appear in the journal. The last 32 failing
 operations are saved in mode 0600 to `storage_errors.json` in the state
-directory during maintenance and on a graceful stop.
+directory during maintenance and on a graceful stop. Alerts delivered as
+active and not yet cleared are kept in `open_alerts.json` there, so a restart
+sends `cleared` for a condition that ended meanwhile.
 
 ### Resource overrides
 

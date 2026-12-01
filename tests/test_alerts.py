@@ -264,6 +264,43 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(R.WEBHOOK_STARTUP_GRACE_S, 120)
         self.assertEqual(events[1], ("deliver",))
 
+    async def test_open_alerts_survive_a_restart(self):
+        key, details = ("auth_failed", "a"), {"account": "a", "detail": "fake detail"}
+        runs = []
+
+        async def deliver(_client, opened, _attempts, _now):
+            runs[-1].append(dict(opened))
+            opened[key] = details
+
+        async def sleep(_):
+            if runs[-1]:
+                raise asyncio.CancelledError
+
+        class Client:
+            def __init__(self, **_):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "open_alerts.json"
+            with patch.object(R, "OPEN_ALERTS_PATH", path, create=True), patch.object(R, "deliver_webhook_alerts", deliver), \
+                    patch.object(R.httpx, "AsyncClient", Client), patch.object(R.asyncio, "sleep", sleep):
+                for _ in range(2):  # the second run is the restart
+                    runs.append([])
+                    with self.assertRaises(asyncio.CancelledError):
+                        await R.webhook_loop()
+            self.assertEqual(runs, [[{}], [{key: details}]])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            for raw in ("{broken", '[{"event": "other", "subject": "", "details": {}}]', '[{"event": "auth_failed"}]'):
+                path.write_text(raw)
+                with patch.object(R, "OPEN_ALERTS_PATH", path), redirect_stderr(io.StringIO()):
+                    self.assertEqual(R.load_open_alerts(), {})
+
     def test_gateway_validates_webhook_before_opening_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

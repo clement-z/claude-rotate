@@ -1445,8 +1445,39 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
             del attempts[key]
 
 
+# Alerts sent as active and not yet cleared, so a restart can still send "cleared".
+OPEN_ALERTS_PATH = STATE_PATH.with_name("open_alerts.json")
+
+
+def load_open_alerts() -> dict:
+    try:
+        rows = json.loads(OPEN_ALERTS_PATH.read_text())
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or row.get("event") not in WEBHOOK_EVENTS
+                or not isinstance(row.get("subject"), str) or not isinstance(row.get("details"), dict)
+                for row in rows):
+            raise ValueError("invalid open alerts")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"warning: ignoring {OPEN_ALERTS_PATH.name} ({type(exc).__name__})", file=sys.stderr)
+        return {}
+    return {(row["event"], row["subject"]): row["details"] for row in rows}
+
+
+def save_open_alerts(opened: dict) -> bool:
+    rows = [{"event": event, "subject": subject, "details": details} for (event, subject), details in opened.items()]
+    try:
+        providers.write_private(OPEN_ALERTS_PATH, json.dumps(rows), backup=False)
+    except OSError as exc:
+        storage_error("open_alerts_write", exc)
+        return False
+    return True
+
+
 async def webhook_loop() -> None:
-    opened, attempts = {}, {}
+    opened, attempts = load_open_alerts(), {}
+    saved = dict(opened)
     await asyncio.sleep(WEBHOOK_STARTUP_GRACE_S)
     async with httpx.AsyncClient(trust_env=False) as client:
         while True:
@@ -1454,6 +1485,8 @@ async def webhook_loop() -> None:
                 await deliver_webhook_alerts(client, opened, attempts, time.time())
             except Exception as exc:
                 print(f"warning: webhook evaluation failed ({type(exc).__name__})", file=sys.stderr)
+            if opened != saved and save_open_alerts(opened):
+                saved = dict(opened)
             await asyncio.sleep(WEBHOOK_POLL_S)
 
 
