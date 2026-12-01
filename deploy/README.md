@@ -24,7 +24,8 @@ release at `/opt/claude-rotate/releases/<id>` (`<id>` is derived from the source
 files, so identical source reuses its complete release and an interrupted build
 is rebuilt), creates `/etc/claude-rotate/config.json` with no accounts or devices
 or adopts an existing one (ownership and modes normalized, JSON validated).
-It saves any unit it replaces as `claude-rotate.service.prev`, reloads the new
+Before an upgrade changes anything it records the running release and a copy of
+its unit in `/opt/claude-rotate/rollback` and `rollback.service`, reloads the new
 unit, and checks the configuration as the service user with the unit's
 environment, including drop-ins. Once the check passes, it installs the admin
 command, switches `current` atomically, verifies the unit, and activates the
@@ -433,8 +434,11 @@ following by hand, planning a short outage:
 `sudo ./install.sh` from a newer reviewed checkout is the upgrade: it builds the
 new release and venv at a new final path, records resolved dependency versions
 in `installed-requirements.txt`, switches `current` atomically and restarts the
-service. If activation fails after the switch, the installer prints commands
-to restore the previous release and the unit it replaced. Review systemd
+service. If the upgrade fails or is interrupted after the configuration check,
+the installer prints commands to restore the release and unit that ran before
+it. The record survives failed attempts and reruns, so a later run that fails
+again still points at the release that last worked; it is removed once an
+activation succeeds, and by `uninstall.sh`. Review systemd
 drop-ins before starting the restored release. Never `git pull` or `pip install`
 into the active release. Update
 config separately with the admin command; restart is required for

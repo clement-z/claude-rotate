@@ -66,6 +66,8 @@ UNIT_LINE='ExecStart=/opt/claude-rotate/current/.venv/bin/python /opt/claude-rot
 WRAPPER_LINE='# claude-rotate-managed: installed by claude-rotate install.sh'
 RELEASE_MARKER=.claude-rotate-release
 BUILDING_MARKER=.claude-rotate-building
+ROLLBACK="$OPT/rollback"
+ROLLBACK_UNIT="$OPT/rollback.service"
 
 # --- preflight: every managed path must be a real directory, nothing symlinked ----
 for path in "$P/etc" "$P/etc/systemd" "$P/etc/systemd/system" "$P/usr" "$P/usr/local" "$WRAPPER_DIR" \
@@ -80,6 +82,9 @@ done
 if [ -L "$UNIT" ] || { [ -e "$UNIT" ] && ! { [ -f "$UNIT" ] && grep -qxF -- "$UNIT_LINE" "$UNIT"; }; }; then
     die "$UNIT exists but is not the claude-rotate unit from this project; inspect it (systemctl cat claude-rotate.service) before installing"
 fi
+for path in "$ROLLBACK" "$ROLLBACK_UNIT"; do
+    [ -L "$path" ] && die "$path is a symbolic link; refusing to install through it"
+done
 if [ -L "$WRAPPER" ] || { [ -e "$WRAPPER" ] && ! { [ -f "$WRAPPER" ] && grep -qxF -- "$WRAPPER_LINE" "$WRAPPER"; }; }; then
     die "$WRAPPER exists but was not installed by this script; move it aside first"
 fi
@@ -206,25 +211,71 @@ if [ "$init_rc" -eq 3 ] && [ -n "$current_target" ]; then
     die "configuration needs setup; leaving the current release in place"
 fi
 
-# --- unit, admin command, current symlink -------------------------------------------------------
-saved_unit="$UNIT.prev"
-saved_for="$saved_unit.release"
-unit_changed=0
-had_unit=0
-if [ -f "$UNIT" ]; then had_unit=1; fi
-has_rollback_unit() {
-    [ -f "$saved_unit" ] && [ -f "$saved_for" ] && [ "$(cat -- "$saved_for")" = "$current_target" ]
+# --- rollback record -----------------------------------------------------------------------
+# The release and unit that ran before an upgrade, kept until an activation succeeds,
+# so every failed or interrupted attempt, and every rerun, can print how to go back.
+rollback_release=""
+rollback_unit=0
+if [ -f "$ROLLBACK" ]; then
+    while IFS='=' read -r key value; do
+        case "$key" in
+            release) rollback_release=$value ;;
+            unit) [ "$value" = saved ] && rollback_unit=1 ;;
+        esac
+    done < "$ROLLBACK"
+    case "$rollback_release" in
+        "$(realpath -m -- "$RELEASES")"/*) rollback_name="${rollback_release#"$(realpath -m -- "$RELEASES")"/}" ;;
+        *) rollback_name="" ;;
+    esac
+    case "$rollback_name" in
+        ""|.|..|*/*) rollback_release="" ;;
+    esac
+    if [ "$rollback_unit" -eq 1 ] && [ ! -f "$ROLLBACK_UNIT" ]; then rollback_release=""; fi
+    [ -n "$rollback_release" ] || say "ignoring an unreadable rollback record $ROLLBACK"
+fi
+# Keep a pending record across failed and interrupted attempts. Replace it only when
+# another release than the recorded one is running now: that release has proven itself.
+if [ -n "$current_target" ] && { [ "$current_target" != "$release" ] \
+        || ! cmp -s -- "$SRC/deploy/claude-rotate.service" "$UNIT"; } \
+        && { [ -z "$rollback_release" ] || { [ "$rollback_release" != "$current_target" ] \
+        && systemctl is-active --quiet claude-rotate.service; }; }; then
+    rollback_unit=0
+    if [ -f "$UNIT" ]; then
+        unit_tmp=$(mktemp -- "$ROLLBACK_UNIT.XXXXXX")
+        install -o root -g root -m 0644 -- "$UNIT" "$unit_tmp"
+        mv -Tf -- "$unit_tmp" "$ROLLBACK_UNIT"
+        rollback_unit=1
+    fi
+    record_tmp=$(mktemp -- "$ROLLBACK.XXXXXX")
+    printf 'release=%s\nunit=%s\n' "$current_target" "$([ "$rollback_unit" -eq 1 ] && echo saved || echo none)" > "$record_tmp"
+    chmod 0644 -- "$record_tmp"
+    mv -Tf -- "$record_tmp" "$ROLLBACK"
+    rollback_release=$current_target
+fi
+
+rollback_hint() {
+    [ -n "$rollback_release" ] && [ -d "$rollback_release" ] || return 0
+    echo "Rollback to the release that ran before this upgrade:" >&2
+    echo "  sudo systemctl stop claude-rotate.service" >&2
+    printf '  sudo ln -sfnT -- %q %q\n' "$rollback_release" "$CURRENT" >&2
+    if [ "$rollback_unit" -eq 1 ]; then
+        printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$ROLLBACK_UNIT" "$UNIT" >&2
+    fi
+    echo "  Review systemd drop-ins for compatibility: sudo systemctl cat claude-rotate.service" >&2
+    echo "  sudo systemctl daemon-reload" >&2
+    echo "  sudo systemctl start claude-rotate.service" >&2
 }
+
+# --- unit, admin command, current symlink -------------------------------------------------------
+unit_changed=0
+undo_unit=""
 if [ -f "$UNIT" ] && cmp -s -- "$SRC/deploy/claude-rotate.service" "$UNIT"; then
     say "unit already installed"
 else
-    if [ "$had_unit" -eq 1 ] && ! has_rollback_unit; then
-        unit_tmp=$(mktemp -- "${UNIT}.prev.XXXXXX")
-        install -o root -g root -m 0644 -- "$UNIT" "$unit_tmp"
-        mv -Tf -- "$unit_tmp" "$saved_unit"
-        release_tmp=$(mktemp -- "${saved_for}.XXXXXX")
-        printf '%s\n' "$current_target" > "$release_tmp"
-        mv -Tf -- "$release_tmp" "$saved_for"
+    if [ -f "$UNIT" ]; then
+        # This run's own undo, for a failed check below.
+        undo_unit=$(mktemp -- "$OPT/.unit-undo.XXXXXX")
+        install -o root -g root -m 0644 -- "$UNIT" "$undo_unit"
     fi
     install -o root -g root -m 0644 -- "$SRC/deploy/claude-rotate.service" "$UNIT"
     unit_changed=1
@@ -234,15 +285,20 @@ fi
 # Reload the candidate unit so the check sees its effective environment and drop-ins.
 if ! systemctl daemon-reload || { [ "$init_rc" -eq 0 ] && ! "$release/.venv/bin/python" -IB \
         "$release/deploy/systemd_runner.py" --check-unit; }; then
-    if has_rollback_unit; then
-        install -o root -g root -m 0644 -- "$saved_unit" "$UNIT"
+    if [ -n "$undo_unit" ]; then
+        install -o root -g root -m 0644 -- "$undo_unit" "$UNIT"
+        rm -f -- "$undo_unit"
         systemctl daemon-reload || say "could not reload the restored unit"
-    elif [ "$unit_changed" -eq 1 ] && [ "$had_unit" -eq 0 ]; then
+    elif [ "$unit_changed" -eq 1 ]; then
         rm -f -- "$UNIT"
         systemctl daemon-reload || say "could not reload systemd after removing the candidate unit"
     fi
     die "gateway configuration check failed; check $ETC/config.json and systemd drop-ins, then rerun"
 fi
+[ -z "$undo_unit" ] || rm -f -- "$undo_unit"
+# From here on the unit or current may differ from what ran before: any failure,
+# including an unexpected one under set -e, prints the way back.
+trap 'rc=$?; [ "$rc" -eq 0 ] || rollback_hint' EXIT
 
 install -d -o root -g root -m 0755 -- "$WRAPPER_DIR"
 wrapper_tmp=$(mktemp -- "$WRAPPER_DIR/.claude-rotate-admin.XXXXXX")
@@ -269,24 +325,9 @@ if [ "$current_target" != "$release" ]; then
     say "current -> $release"
 fi
 
-rollback_hint() {
-    if [ -d "$current_target" ] && { [ "$current_target" != "$release" ] || has_rollback_unit; }; then
-        echo "Rollback to the previous release:" >&2
-        echo "  sudo systemctl stop claude-rotate.service" >&2
-        printf '  sudo ln -sfnT -- %q %q\n' "$current_target" "$CURRENT" >&2
-        if has_rollback_unit; then
-            printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$saved_unit" "$UNIT" >&2
-        fi
-        echo "  Review systemd drop-ins for compatibility: sudo systemctl cat claude-rotate.service" >&2
-        echo "  sudo systemctl daemon-reload" >&2
-        echo "  sudo systemctl start claude-rotate.service" >&2
-    fi
-}
-
 # Verify only once the ExecStart path exists through the current symlink.
 if [ -z "$P" ] && command -v systemd-analyze >/dev/null 2>&1; then
     if ! systemd-analyze verify "$UNIT"; then
-        rollback_hint
         die "unit verification failed"
     fi
 fi
@@ -297,15 +338,16 @@ activate_rc=$?
 set -e
 case "$activate_rc" in
     0)
+        rm -f -- "$ROLLBACK" "$ROLLBACK_UNIT"
         say "installed and running. Check with: sudo claude-rotate-admin status"
         ;;
     3)
+        rm -f -- "$ROLLBACK" "$ROLLBACK_UNIT"
         say "installed: setup needed. Next:"
         echo "  sudo claude-rotate-admin add-token acct-1     # paste the output of: claude setup-token"
         echo "  sudo claude-rotate-admin add-user alice-laptop"
         ;;
     *)
-        rollback_hint
         die "installed, but the service did not start (exit $activate_rc); see journalctl -u claude-rotate -n 50 --no-pager"
         ;;
 esac

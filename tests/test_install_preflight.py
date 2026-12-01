@@ -98,6 +98,12 @@ def upgrade_case(name, *, problem):
             "sha256sum": '[ "$#" -ne 0 ] || cat >/dev/null\nprintf "%s\\n" cccccccccccc',
             "chown": "exit 0",
         }
+        def assert_rollback_hint(result):
+            assert (opt / "rollback.service").read_text() == old_unit
+            assert f"ln -sfnT -- {previous} {current}" in result.stderr, result.stderr
+            assert f"{opt}/rollback.service {unit}" in result.stderr, result.stderr
+            assert "systemd drop-ins" in result.stderr
+
         if problem == "startup":
             previous = opt / "releases/recent"
             previous.mkdir()
@@ -163,10 +169,12 @@ os.execve(arg, [arg, *args], env)
                 ["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env,
                 capture_output=True, text=True, timeout=30)
             assert first.returncode == 1 and current.resolve() == previous, first
-            assert unit.with_suffix(".service.prev").read_text() == old_unit
+            assert_rollback_hint(first)
             mv.unlink()
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
                            capture_output=True, timeout=30)
+        if problem != "missing-token":
+            assert (f.fake / "check-current").read_text().strip() == str(previous)
         errors = {"config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
                   "missing-token": "configuration needs setup"}
         if problem in errors:
@@ -176,13 +184,22 @@ os.execve(arg, [arg, *args], env)
         else:
             assert r.returncode == 1 and "did not start" in r.stderr, r
             assert current.resolve() == release
-            assert unit.with_suffix(".service.prev").read_text() == old_unit
-            assert f"ln -sfnT -- {previous} {current}" in r.stderr
-            assert f"{unit}.prev {unit}" in r.stderr
-            assert "systemd drop-ins" in r.stderr
+            assert_rollback_hint(r)
             assert "restart claude-rotate.service" in f.calls()
-        if problem != "missing-token":
-            assert (f.fake / "check-current").read_text().strip() == str(previous)
+            if problem == "startup":
+                # A rerun after the failed start, with a different unit installed meanwhile,
+                # still points at the release and unit that ran before the upgrade.
+                (f.bin / "flock").unlink()
+                unit.write_text(UNIT_LINE + "# a unit from a later attempt\n")
+                again = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
+                                       capture_output=True, timeout=30)
+                assert again.returncode == 1 and "did not start" in again.stderr, again
+                assert_rollback_hint(again)
+                (f.fake / "fail-start").unlink()
+                done = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
+                                      capture_output=True, timeout=30)
+                assert done.returncode == 0, done
+                assert not (opt / "rollback").exists() and not (opt / "rollback.service").exists()
         print(f"ok   {name}")
     finally:
         f.cleanup()

@@ -117,6 +117,11 @@ def build_full(e):
     (rel / "0a0a0a0a0a0a/.claude-rotate-release").symlink_to(e.outside / "marked/.claude-rotate-release")
     write(rel / "89ec74a-recovery.Docs/requirements.txt")
     (e.p("opt/claude-rotate/current")).symlink_to("releases/0123456789ab")
+    # install.sh's rollback record, and the unit copy an earlier install.sh left.
+    write(e.p("opt/claude-rotate/rollback"), "release=/opt/claude-rotate/releases/deadbeef1234\nunit=saved\n")
+    shutil.copy(ROOT / "deploy/claude-rotate.service", e.p("opt/claude-rotate/rollback.service"))
+    shutil.copy(ROOT / "deploy/claude-rotate.service", e.p("etc/systemd/system/claude-rotate.service.prev"))
+    write(e.p("etc/systemd/system/claude-rotate.service.prev.release"), "/opt/claude-rotate/releases/deadbeef1234\n")
     (e.p("opt/claude-rotate/current.next")).symlink_to("releases/ba9876543210")
     write(e.p("etc/claude-rotate/config.json"), "{}\n")
     write(e.p("etc/claude-rotate/tokens/acct.token"), "dummy-token\n")
@@ -146,6 +151,10 @@ def check_default_and_legacy():
         assert not exists(e.p("usr/local/sbin/claude-rotate-admin"))
         assert not exists(e.p("opt/claude-rotate/current"))
         assert not exists(e.p("opt/claude-rotate/current.next"))
+        for name in ("opt/claude-rotate/rollback", "opt/claude-rotate/rollback.service",
+                     "etc/systemd/system/claude-rotate.service.prev",
+                     "etc/systemd/system/claude-rotate.service.prev.release"):
+            assert not exists(e.p(name)), name
         assert not exists(rel / "0123456789ab")
         assert not exists(rel / "ba9876543210")
         for name in KEPT_RELEASES + LEGACY_RELEASES:

@@ -319,6 +319,13 @@ for link in "$CURRENT" "$NEXT"; do
     fi
 done
 
+# install.sh's rollback record and unit copy, and the unit copy an earlier install.sh kept.
+for file in "$OPT/rollback" "$OPT/rollback.service" "$UNIT.prev" "$UNIT.prev.release"; do
+    if [ -L "$file" ] || real_file "$file"; then
+        remove_file "$file"
+    fi
+done
+
 # Release directories.
 for entry in ${REMOVE_RELEASES[@]+"${REMOVE_RELEASES[@]}"}; do
     remove_tree "$entry"
