@@ -3,6 +3,8 @@ config.json
 tokens/
 *.token
 state.json
+storage_errors.json
+.storage_errors.json.*.tmp
 ratelimit_headers.json
 .ratelimit_headers.*.tmp
 logs/

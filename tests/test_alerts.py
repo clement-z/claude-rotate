@@ -1,0 +1,238 @@
+"""Gateway health and alert delivery against disposable state."""
+import asyncio
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import rotator as R
+
+
+class HealthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_steps_leave_the_loop_running_and_other_steps_run(self):
+        ticks = []
+
+        async def sleep(_seconds):
+            ticks.append(getattr(R, "LAST_LOOP_OK", None))
+            if len(ticks) == 2:
+                raise asyncio.CancelledError
+
+        with patch.multiple(R, LAST_LOOP_OK=None, refresh_idle_accounts=AsyncMock(side_effect=[RuntimeError(), None]),
+                            record_history=Mock(__name__="record_history", side_effect=[ValueError(), None]), save_rollup=Mock(),
+                            save_quotas=Mock(), save_quota_history=Mock(), save_ratelimit_headers=Mock(),
+                            save_storage_errors=Mock(), create=True), patch.object(R.asyncio, "sleep", sleep), \
+                redirect_stderr(io.StringIO()) as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                await R.refresh_loop()
+            self.assertEqual(R.save_rollup.call_count, 2)
+            self.assertEqual(R.save_quota_history.call_count, 2)
+        self.assertIsNone(ticks[0])
+        self.assertIsNotNone(ticks[1])
+        self.assertIn("refresh_idle_accounts", logs.getvalue())
+        self.assertIn("record_history", logs.getvalue())
+
+    async def test_lifespan_logs_a_dead_refresh_task(self):
+        async def dead_loop():
+            raise RuntimeError("private exception details")
+
+        async def idle(_):
+            await asyncio.Event().wait()
+
+        with patch.multiple(R, refresh_loop=dead_loop, REFRESH_LOOP_DEAD=False, start_quota_rate_worker=Mock(),
+                            save_rollup=Mock(), save_quotas=Mock(), save_quota_history=Mock(),
+                            save_ratelimit_headers=Mock(), save_storage_errors=Mock(), create=True), \
+                patch.object(R.providers, "maintain_loop", idle), redirect_stderr(io.StringIO()) as logs:
+            async with R.lifespan(None):
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertTrue(R.REFRESH_LOOP_DEAD)
+        self.assertIn("refresh loop stopped", logs.getvalue())
+        self.assertIn("RuntimeError", logs.getvalue())
+        self.assertNotIn("private exception details", logs.getvalue())
+
+    async def test_status_reports_quota_and_header_health(self):
+        now = int(time.time())
+        state = {"active_account": "a", "events": [], "accounts": {
+            "a": {"claims": {"7d_oi": {"utilization": 1, "reset": now + 900}}},
+            "b": {"auth_failed": True, "auth_failures": 4},
+        }}
+        with patch.multiple(R, STATE=state, ACCOUNTS={"a": {}, "b": {}}, DEVICE_BY_KEY={"fake-key": "fixture"},
+                            DEVICE_GRANTS={}, PROVIDERS={}, DEVICE_PIN_OVERRIDES={}, LAST_LOOP_OK=now-10,
+                            HISTORY=[], save_state=Mock(), create=True):
+            for family in (None, "default", "default"):
+                await R.note_response("a", httpx.Headers(), 200, family=family, policy="strict")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy",
+                                         headers={"Authorization": "Bearer fake-key"}) as client:
+                result = (await client.get("/rotate/status")).json()
+                self.assertEqual(result["last_loop_ok"], now - 10)
+                self.assertEqual(result["quota_by_family"], {
+                    "default": {"all_accounts_spent": False, "earliest_relief": None},
+                    "fable": {"all_accounts_spent": True, "earliest_relief": now + 900},
+                })
+                self.assertEqual(result["accounts"]["a"]["answers_without_quota_headers"], 2)
+                self.assertIsNone(result["accounts"]["a"]["last_quota_header_at"])
+                self.assertEqual(result["accounts"]["b"]["auth_failures"], 4)
+                await R.note_response("a", httpx.Headers({"anthropic-ratelimit-unified-7d-utilization": "0.3"}),
+                                      200, policy="strict", received_at=now)
+                latest = (await client.get("/rotate/status")).json()["accounts"]["a"]
+                self.assertEqual(latest["answers_without_quota_headers"], 0)
+                self.assertEqual(latest["last_quota_header_at"], now)
+
+    def test_recent_storage_errors_are_bounded_and_survive_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with patch.multiple(R, STORAGE_ERRORS={}, STORAGE_ERRORS_DIRTY=False,
+                                STORAGE_ERRORS_PATH=Path(tmp) / "storage_errors.json", create=True), \
+                    redirect_stderr(io.StringIO()):
+                for i in range(40):
+                    with patch.object(R.time, "time", return_value=1000 + i):
+                        R.storage_error(f"example_{i}", OSError())
+                R.save_storage_errors()
+                R.STORAGE_ERRORS.clear()
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 "import rotator as r; assert len(r.STORAGE_ERRORS) == 32;"
+                 "assert r.STORAGE_ERRORS['example_39']['last_failure'] == 1039;"
+                 "assert 'example_0' not in r.STORAGE_ERRORS"],
+                cwd=ROOT, env=dict(os.environ, CLAUDE_ROTATE_STATE=str(state),
+                                   CLAUDE_ROTATE_AUDIT=str(state.with_suffix(".log"))),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class Receiver:
+    def __enter__(self):
+        self.requests = []
+        self.status = 204
+        receiver = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                receiver.requests.append((dict(self.headers), body))
+                self.send_response(receiver.status)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/alerts"
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+
+class WebhookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_json_start_clear_dedupe_and_throttle(self):
+        now = time.time()
+        state = {"accounts": {
+            "a": {"claims": {"7d": {"utilization": 1, "reset": now + 900}}, "answers_without_quota_headers": 5},
+            "b": {"auth_failed": True, "auth_failures": 4},
+        }}
+        provider = Mock()
+        provider.status.return_value = {"state": "down", "reason": "fake-private-upstream-error",
+                                        "client_id": "fake-private-id"}
+        errors = {"state_write": {"count": 1, "last_failure": now - 5}}
+        with Receiver() as receiver, patch.multiple(
+                R, STATE=state, ACCOUNTS={"a": {"token": "fake-private-token"}, "b": {}},
+                PROVIDERS={"fixture": provider}, STORAGE_ERRORS=errors, LAST_LOOP_OK=now - 200,
+                ALERT_CFG={"webhook": {"url": receiver.url, "format": "json"}, "missing_quota_headers_after": 5}):
+            opened, attempts = {}, {}
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await R.deliver_webhook_alerts(client, opened, attempts, now)
+                await R.deliver_webhook_alerts(client, opened, attempts, now + 1)
+                records = [json.loads(body) for _, body in receiver.requests]
+                self.assertEqual(len(records), 7)
+                self.assertEqual({row["event"] for row in records},
+                                 {"family_spent", "auth_failed", "provider_down", "refresh_loop",
+                                  "storage_error", "quota_headers_missing"})
+                self.assertEqual({row["family"] for row in records if row["event"] == "family_spent"},
+                                 {"fable", "default"})
+                self.assertEqual({row["state"] for row in records}, {"active"})
+                self.assertNotIn("fake-private", repr(records))
+                state["accounts"] = {}
+                provider.status.return_value = {"state": "ok"}
+                R.LAST_LOOP_OK = now + 301
+                await R.deliver_webhook_alerts(client, opened, attempts, now + 301)
+                self.assertEqual(len(receiver.requests), 7)
+                with patch.object(R, "WEBHOOK_MIN_INTERVAL_S", 0):
+                    await R.deliver_webhook_alerts(client, opened, attempts, now + 302)
+                    await R.deliver_webhook_alerts(client, opened, attempts, now + 303)
+                cleared = [json.loads(body) for _, body in receiver.requests[7:]]
+                self.assertEqual(len(cleared), 7)
+                self.assertEqual({row["state"] for row in cleared}, {"cleared"})
+
+    async def test_ntfy_event_filter_and_failed_delivery_retry(self):
+        with Receiver() as receiver, patch.multiple(
+                R, STATE={"accounts": {"a": {"auth_failed": True, "answers_without_quota_headers": 5}}},
+                ACCOUNTS={"a": {}}, PROVIDERS={}, STORAGE_ERRORS={}, REFRESH_LOOP_DEAD=True,
+                ALERT_CFG={"webhook": {"url": receiver.url, "format": "ntfy", "events": ["auth_failed"]},
+                           "missing_quota_headers_after": 5}), redirect_stderr(io.StringIO()) as logs:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                opened, attempts = {}, {}
+                now = time.time()
+                receiver.status = 503
+                await R.deliver_webhook_alerts(client, opened, attempts, now)
+                receiver.status = 204
+                await R.deliver_webhook_alerts(client, opened, attempts, now + 1)
+                self.assertEqual(len(receiver.requests), 1)
+                self.assertFalse(opened)
+                with patch.object(R, "WEBHOOK_MIN_INTERVAL_S", 0):
+                    await R.deliver_webhook_alerts(client, opened, attempts, now + 2)
+                self.assertEqual(len(receiver.requests), 2)
+                headers, body = receiver.requests[-1]
+                self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+                self.assertIn("auth failed", headers["Title"])
+                self.assertEqual(headers["Priority"], "4")
+                self.assertEqual(headers["Tags"], "warning")
+                self.assertIn(b"account a", body)
+                self.assertNotIn(receiver.url, logs.getvalue())
+
+    def test_gateway_validates_webhook_before_opening_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            state = root / "state.json"
+            state.mkdir()
+            (root / "fake-account").write_text("fake")
+            fake = {"accounts": [{"name": "fixture", "token_file": "fake-account"}], "devices": {"test": "fake"}}
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config), CLAUDE_ROTATE_STATE=str(state),
+                       CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            url = "https://hooks.example.test/alerts"
+            good = {"url": url, "format": "json"}
+            for edits, valid in (({}, True), ({"format": "ntfy", "events": ["family_spent"]}, True),
+                                 ({"url": "file:///tmp/fake"}, False), ({"format": "xml"}, False),
+                                 ({"events": ["other"]}, False), ({"url": "https://hooks.example.test/#topic"}, False),
+                                 ({"password": "fake"}, False)):
+                with self.subTest(edits=edits):
+                    config.write_text(json.dumps(fake | {"alerts": {"webhook": good | edits}}))
+                    result = subprocess.run([sys.executable, str(ROOT / "rotator.py"), "--check-config"], env=env,
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                    if not valid:
+                        self.assertIn("alerts.webhook", result.stderr)
+                        self.assertNotIn("https://", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

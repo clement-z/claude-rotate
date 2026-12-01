@@ -78,8 +78,14 @@ PRIVATE_HEADERS = {"cookie", "referer", "origin", "forwarded", "x-real-ip", "x-o
 
 @asynccontextmanager
 async def lifespan(app):
+    global LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT
+    LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT = None, False, time.time()
     quota_stop = start_quota_rate_worker()
-    tasks = [asyncio.create_task(refresh_loop()), asyncio.create_task(providers.maintain_loop(PROVIDERS))]
+    refresh = asyncio.create_task(refresh_loop())
+    refresh.add_done_callback(refresh_done)
+    tasks = [refresh, asyncio.create_task(providers.maintain_loop(PROVIDERS))]
+    if ALERT_CFG.get("webhook"):
+        tasks.append(asyncio.create_task(webhook_loop()))
     try:
         yield
     finally:
@@ -91,6 +97,7 @@ async def lifespan(app):
         save_quotas()
         save_quota_history(time.time())
         save_ratelimit_headers()
+        save_storage_errors()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -258,6 +265,36 @@ def check_device_grants(provider_names) -> None:
             raise SystemExit(f"device '{device}': unknown provider(s) " + ", ".join(sorted(missing)))
 
 
+WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "refresh_loop",
+                           "storage_error", "quota_headers_missing"})
+
+
+def load_alert_config(configured: dict) -> dict:
+    if not isinstance(configured, dict):
+        raise SystemExit("alerts must be an object")
+    alerts = {"device_tokens_per_hour": 5_000_000, "util_warn": 0.8, "missing_quota_headers_after": 5} | configured
+    after = alerts["missing_quota_headers_after"]
+    if type(after) is not int or after < 1:
+        raise SystemExit("alerts.missing_quota_headers_after must be a positive integer")
+    if "webhook" not in alerts:
+        return alerts
+    webhook = alerts["webhook"]
+    if (not isinstance(webhook, dict) or set(webhook) - {"url", "format", "events"}
+            or webhook.get("format") not in ("json", "ntfy")):
+        raise SystemExit("alerts.webhook needs a url, format json or ntfy, and optional events")
+    url = webhook.get("url")
+    try:
+        parsed = httpx.URL(url) if isinstance(url, str) and not any(ch.isspace() for ch in url) else httpx.URL()
+    except (httpx.InvalidURL, ValueError):
+        raise SystemExit("alerts.webhook.url must be a valid HTTP or HTTPS URL") from None
+    if parsed.scheme not in ("http", "https") or not parsed.host or parsed.userinfo or parsed.fragment:
+        raise SystemExit("alerts.webhook.url must be an HTTP or HTTPS URL without user info or a fragment")
+    if "events" in webhook and (not isinstance(webhook["events"], list)
+            or any(not isinstance(event, str) or event not in WEBHOOK_EVENTS for event in webhook["events"])):
+        raise SystemExit("alerts.webhook.events must be a list of known event names")
+    return alerts
+
+
 DEVICE_GRANTS = {d: frozenset(n) for d, n in CFG.get("device_grants", {}).items()}
 DEVICE_PIN_OVERRIDES: dict = {}
 
@@ -293,6 +330,7 @@ if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "l
     raise SystemExit("panel_tailnet needs bind 127.0.0.1 behind Tailscale Serve: on any other "
                      "address a client could send Tailscale-User-Login itself and skip the key")
 
+ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
 if __name__ == "__main__" and sys.argv[1:] == ["--check-config"]:
     check_device_grants(providers.provider_specs(CFG))
     sys.exit(0)
@@ -301,10 +339,14 @@ PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
 check_device_grants(PROVIDERS)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
 STORAGE_ERRORS: dict = {}
+STORAGE_ERRORS_PATH = STATE_PATH.with_name("storage_errors.json")
+STORAGE_ERRORS_DIRTY = False
+MAX_STORAGE_ERRORS = 32
 
 
 def storage_error(operation: str, error: Exception) -> None:
     """Keep serving after a full/unavailable data disk, without silent loss."""
+    global STORAGE_ERRORS_DIRTY
     now = time.time()
     prior = STORAGE_ERRORS.get(operation, {})
     if now - prior.get("last_warning", 0) >= 60:
@@ -313,6 +355,46 @@ def storage_error(operation: str, error: Exception) -> None:
         prior["last_warning"] = now
     prior.update(count=prior.get("count", 0) + 1, last_failure=now)
     STORAGE_ERRORS[operation] = prior
+    if len(STORAGE_ERRORS) > MAX_STORAGE_ERRORS:
+        oldest = min(STORAGE_ERRORS, key=lambda key: STORAGE_ERRORS[key]["last_failure"])
+        del STORAGE_ERRORS[oldest]
+    STORAGE_ERRORS_DIRTY = True
+
+
+def load_storage_errors() -> None:
+    try:
+        with os.fdopen(os.open(STORAGE_ERRORS_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            data = f.read(65537)
+        table = json.loads(data) if len(data) <= 65536 else None
+        if not isinstance(table, dict):
+            raise ValueError("invalid storage error history")
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError) as exc:
+        storage_error("storage_errors_load", exc)
+        return
+    valid = {key: {field: value[field] for field in ("count", "last_failure", "last_warning")}
+             for key, value in table.items() if re.fullmatch(r"[a-z_][a-z0-9_]{0,63}", key)
+             and isinstance(value, dict) and type(value.get("count")) is int and value["count"] > 0
+             and all(providers.number(value.get(field)) for field in ("last_failure", "last_warning"))}
+    STORAGE_ERRORS.update(sorted(valid.items(), key=lambda item: item[1]["last_failure"])[-MAX_STORAGE_ERRORS:])
+
+
+def save_storage_errors() -> None:
+    global STORAGE_ERRORS_DIRTY
+    if not STORAGE_ERRORS_DIRTY:
+        return
+    try:
+        providers.write_private(STORAGE_ERRORS_PATH, json.dumps(STORAGE_ERRORS), backup=False)
+    except OSError as exc:
+        storage_error("storage_errors_write", exc)
+    else:
+        STORAGE_ERRORS_DIRTY = False
+
+
+load_storage_errors()
 
 
 STATE_VERSION = 1
@@ -404,7 +486,8 @@ def read_saved_state() -> dict | None:
                            for ids in learned.values())
                     or not isinstance(info.get("last_success_claims", {}), dict)
                     or not providers.number(info.get("last_seen", 0))
-                    or type(info.get("auth_failures", 0)) is not int):
+                    or type(info.get("auth_failures", 0)) is not int
+                    or type(info.get("answers_without_quota_headers", 0)) is not int):
                 raise ValueError("invalid account readings")
         audit_claim_ids = state.get("audit_claim_ids", {})
         if not isinstance(audit_claim_ids, dict) or any(not isinstance(ids, dict) for ids in audit_claim_ids.values()):
@@ -718,6 +801,15 @@ def earliest_relief(family: str = "default", now: float | None = None) -> float:
     now = time.time() if now is None else now
     return min((max(now, blocker_deadline(name, family, now)) for name in ACCOUNTS if routable(name)),
                default=now + RECHECK_S)
+
+
+def quota_health(now: float) -> dict:
+    enabled = [name for name in ACCOUNTS if routable(name)]
+    result = {}
+    for family in MODEL_FAMILIES:
+        spent = bool(enabled) and all(blocker_deadline(name, family, now) > now for name in enabled)
+        result[family] = {"all_accounts_spent": spent, "earliest_relief": earliest_relief(family, now) if spent else None}
+    return result
 
 
 def next_blocked_account(family: str | None, enabled: list[str], now: float) -> str:
@@ -1081,7 +1173,10 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
         if aggregate:
             info["status"] = aggregate
         if has_claims:
-            info["last_seen"] = now
+            info["last_seen"] = at
+            info.pop("answers_without_quota_headers", None)
+        elif (family is not None or probe) and (200 <= status < 300 or status == 429):
+            info["answers_without_quota_headers"] = info.get("answers_without_quota_headers", 0) + 1
         if policy == "observe":
             if not has_claims:
                 print(f"warning: usage refresh of {account}: HTTP {status} without usage headers", file=sys.stderr)
@@ -1181,16 +1276,134 @@ async def refresh_idle_accounts() -> None:
     await asyncio.gather(*probes)
 
 
+LAST_LOOP_OK: float | None = None
+REFRESH_LOOP_DEAD = False
+REFRESH_LOOP_STARTED_AT = time.time()
+REFRESH_LOOP_INTERVAL = 60
+
+
+def refresh_done(task: asyncio.Task) -> None:
+    global REFRESH_LOOP_DEAD
+    if not task.cancelled():
+        REFRESH_LOOP_DEAD = True
+        error = task.exception()
+        reason = type(error).__name__ if error else "unexpected exit"
+        print(f"error: refresh loop stopped ({reason})", file=sys.stderr)
+
+
 async def refresh_loop() -> None:
+    global LAST_LOOP_OK
     while True:
-        await refresh_idle_accounts()
+        ok = True
+        try:
+            await refresh_idle_accounts()
+        except Exception as exc:
+            ok = False
+            print(f"warning: refresh_idle_accounts failed ({type(exc).__name__})", file=sys.stderr)
         now = time.time()
-        record_history(now)
-        save_rollup()
-        save_quotas()
-        save_quota_history(now)
-        save_ratelimit_headers()
-        await asyncio.sleep(60)
+        for step, args in ((record_history, (now,)), (save_rollup, ()), (save_quotas, ()),
+                           (save_quota_history, (now,)), (save_ratelimit_headers, ()), (save_storage_errors, ())):
+            try:
+                step(*args)
+            except Exception as exc:
+                ok = False
+                print(f"warning: {step.__name__} failed ({type(exc).__name__})", file=sys.stderr)
+        if ok:
+            LAST_LOOP_OK = time.time()
+        await asyncio.sleep(REFRESH_LOOP_INTERVAL)
+
+
+WEBHOOK_POLL_S = 30
+WEBHOOK_MIN_INTERVAL_S = 60
+WEBHOOK_TIMEOUT_S = 5
+STORAGE_ALERT_QUIET_S = 300
+
+
+def webhook_alerts(now: float) -> dict:
+    alerts = {}
+    for family, health in quota_health(now).items():
+        if health["all_accounts_spent"]:
+            alerts["family_spent", family] = {
+                "family": family, "earliest_relief": health["earliest_relief"],
+                "detail": "Every account with a usable token is blocked by quota.",
+            }
+    for account in ACCOUNTS:
+        if disabled(account):
+            continue
+        info = STATE["accounts"].get(account, {})
+        if info.get("auth_failed"):
+            alerts["auth_failed", account] = {"account": account, "detail": "An inference probe confirmed token rejection."}
+        elif info.get("answers_without_quota_headers", 0) >= ALERT_CFG["missing_quota_headers_after"]:
+            alerts["quota_headers_missing", account] = {"account": account, "detail": "Consecutive answers lacked quota headers."}
+    for name, provider in PROVIDERS.items():
+        if provider.status()["state"] in ("down", "unavailable"):
+            alerts["provider_down", name] = {"provider": name, "detail": "The provider is unavailable."}
+    if REFRESH_LOOP_DEAD:
+        alerts["refresh_loop", ""] = {"detail": "The refresh loop stopped."}
+    elif now - (LAST_LOOP_OK or REFRESH_LOOP_STARTED_AT) >= 3 * REFRESH_LOOP_INTERVAL:
+        alerts["refresh_loop", ""] = {"detail": "The refresh loop has not completed a recent cycle."}
+    for op, entry in STORAGE_ERRORS.items():
+        if now - entry["last_failure"] < STORAGE_ALERT_QUIET_S:
+            alerts["storage_error", op] = {"operation": op, "detail": "A storage operation failed recently."}
+    return alerts
+
+
+async def post_webhook(client, webhook: dict, payload: dict) -> None:
+    if webhook["format"] == "ntfy":
+        active = payload["state"] == "active"
+        context = ", ".join(f"{key} {payload[key]}" for key in ("account", "provider", "family", "operation")
+                            if key in payload)
+        message = (context + ": " if context else "") + payload["detail"]
+        kwargs = {"content": message.encode(), "headers": {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Title": f"claude-rotate: {payload['event'].replace('_', ' ')} ({payload['state']})",
+            "Priority": "4" if active else "2", "Tags": "warning" if active else "white_check_mark",
+        }}
+    else:
+        kwargs = {"json": payload}
+    async with client.stream("POST", webhook["url"], **kwargs) as response:
+        response.raise_for_status()
+
+
+async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: float) -> None:
+    webhook = ALERT_CFG["webhook"]
+    current = {key: details for key, details in webhook_alerts(now).items()
+               if key[0] in webhook.get("events", WEBHOOK_EVENTS)}
+    for key in sorted(current.keys() ^ opened.keys()):
+        clock = time.monotonic()
+        if clock - attempts.get(key, -float("inf")) < WEBHOOK_MIN_INTERVAL_S:
+            continue
+        attempts[key] = clock
+        active = key in current
+        details = (current if active else opened)[key]
+        payload = {"event": key[0], "state": "active" if active else "cleared", "time": now, **details}
+        if not active:
+            payload["detail"] = "Condition cleared."
+            payload.pop("earliest_relief", None)
+        try:
+            await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            print(f"warning: webhook delivery failed for {key[0]} ({type(exc).__name__})", file=sys.stderr)
+        else:
+            if active:
+                opened[key] = details
+            else:
+                del opened[key]
+    clock = time.monotonic()
+    for key in list(attempts.keys() - current.keys() - opened.keys()):
+        if clock - attempts[key] >= WEBHOOK_MIN_INTERVAL_S:
+            del attempts[key]
+
+
+async def webhook_loop() -> None:
+    opened, attempts = {}, {}
+    async with httpx.AsyncClient(trust_env=False) as client:
+        while True:
+            try:
+                await deliver_webhook_alerts(client, opened, attempts, time.time())
+            except Exception as exc:
+                print(f"warning: webhook evaluation failed ({type(exc).__name__})", file=sys.stderr)
+            await asyncio.sleep(WEBHOOK_POLL_S)
 
 
 QUOTAS_PATH = STATE_PATH.with_name("provider_quotas.json")
@@ -1487,6 +1700,8 @@ async def rotate_status(request: Request):
         info["auth_failed"] = bool(info.get("auth_failed"))
         info["auth_failures"] = info.get("auth_failures", 0)
         info["auth_failed_since"] = info.get("auth_failed_since") if info["auth_failed"] else None
+        info["last_quota_header_at"] = info.get("last_seen")
+        info["answers_without_quota_headers"] = info.get("answers_without_quota_headers", 0)
         info["eligible_by_family"] = {family: usable(name, family) for family in MODEL_FAMILIES}
         info["blocks_by_family"] = {f: b for f, b in info.get("blocks_by_family", {}).items() if b["until"] > now}
         if info.get("reset_5h"):
@@ -1516,6 +1731,9 @@ async def rotate_status(request: Request):
         "hold_max_s": HOLD_MAX_S,
         "accounts": accounts,
         "recent_events": STATE["events"][-10:],
+        "last_loop_ok": LAST_LOOP_OK,
+        "refresh_loop_dead": REFRESH_LOOP_DEAD,
+        "quota_by_family": quota_health(now),
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
         "weekly": weekly_outlook(now),
@@ -1698,10 +1916,6 @@ def load_prices() -> dict:
 PRICES = load_prices()
 QUOTA_RATE_PENDING = b'{"status":"computing","computed_at":null,"summary":[],"fits":[],"source_errors":{}}'
 QUOTA_RATE_REPORT = QUOTA_RATE_PENDING
-ALERT_CFG = CFG.get("alerts", {
-    "device_tokens_per_hour": 5_000_000,
-    "util_warn": 0.8,
-})
 
 
 def compute_quota_rate(stop):

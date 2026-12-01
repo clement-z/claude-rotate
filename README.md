@@ -402,6 +402,12 @@ The panel's JSON endpoints use the same Claude device key or enabled tailnet
 access as the panel. `GET /rotate/status` returns per-account `claims`,
 `active_by_family`, effective `device_pins` with their source, and switch
 events. The legacy `active_account` field projects the default route.
+Health fields include `last_loop_ok` (Unix seconds), `refresh_loop_dead`, and
+`quota_by_family` with `all_accounts_spent` and `earliest_relief` for each
+family. An account reports its last valid quota header time as
+`last_quota_header_at`, its `answers_without_quota_headers` streak, and its
+token rejection state. A family with no usable tokens has no quota relief
+estimate.
 `GET /rotate/stats` returns rollups, alerts, the longer `periods` and `billing`.
 `GET /rotate/quota-rate` returns the last computed quota-rate summary, its
 computation time in Unix seconds and the weekly Fable cost fits. It reports
@@ -814,7 +820,7 @@ can lose readings since the last successful save.
 | `refresh_idle_s` | send an account with no quota headers for this long a 1-token `claude-haiku-4-5` request (~9 tokens of its quota) to read current usage (default 1800). Set to 0 to skip ordinary idle probes. Rejected tokens are checked every five minutes. |
 | `panel_tailnet` | `true` lets tailnet users open the panel without a device key, trusting the `Tailscale-User-Login` header from Tailscale Serve; requires a loopback `bind` (default false). See [SECURITY.md](SECURITY.md). |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cached input]` dollars per MTok for the cost columns. The longest pattern in the model ID wins. Entries change or add to `BUILTIN_PRICES` in `pricing.py`. Without a cached-input price, cache reads cost 0.1× input. Default `{}`. |
-| `alerts` | `device_tokens_per_hour`, `util_warn` |
+| `alerts` | `device_tokens_per_hour`, `util_warn`, `missing_quota_headers_after` (default 5), and optional [webhook](#webhook-alerts) |
 
 Claude prices use the 2026-11-27 list. The audit retains `usage.speed` and
 the cache-write split when Anthropic reports them. Fast mode doubles the
@@ -1057,6 +1063,46 @@ Stated plainly, in the same spirit as the [comparison](#comparison-with-similar-
   8 MiB (502), and excess active proxy requests (503 with `Retry-After`). Streams
   remain streaming and consume a request slot until they finish or disconnect.
 
+### Webhook alerts
+
+Add an `alerts.webhook` object to `config.json` and restart the gateway.
+
+```json
+{
+  "alerts": {
+    "webhook": {
+      "url": "https://notify.example.com/claude-rotate",
+      "format": "ntfy",
+      "events": ["auth_failed", "family_spent", "refresh_loop"]
+    }
+  }
+}
+```
+
+Use `"format": "json"` for a JSON POST with `event`, `state`, `time` in Unix
+seconds, `detail`, and the affected account, provider, family or operation
+when applicable. The `ntfy` format sends a plain-text body with `Title`,
+`Priority`, and `Tags` headers. Use an HTTP or HTTPS URL without user info
+or a fragment.
+
+Omit `events` to receive all six signals.
+
+- `family_spent` when quota blocks every account with a usable token for a family.
+- `auth_failed` when a gateway inference probe confirms token rejection.
+- `provider_down` when a provider reports that it is down or unavailable.
+- `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
+- `storage_error` for each operation that has failed within the last five minutes.
+- `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive
+  successful or 429 inference or probe answers lack a valid per-window quota
+  header. The default is five.
+
+The evaluator checks every 30 seconds. It sends one `active` notification and
+one `cleared` notification per condition, at least 60 seconds apart. It retries
+failed deliveries, coalesces quick transitions, and reports active conditions
+again after a gateway restart.
+Storage error history keeps the last 32 failing operations in
+`storage_errors.json` next to `state.json` so counts survive a restart.
+
 ## Comparison with similar projects
 
 The multi-account rotation niche is well populated. Stars as of Sep 2026.
@@ -1182,8 +1228,7 @@ Roadmap, in intended order:
       `Retry-After` when the requested family exhausts the pool (after any
       hold). The transparent proxy relays the upstream 429. A strict pin
       relays the first upstream 429 on either endpoint.
-- [ ] **Webhook alerts** (Slack/Teams/generic POST) firing on the same rules
-      as the panel's alerts section.
+- [x] **Webhook alerts** with JSON and ntfy delivery for [health transitions](#webhook-alerts).
 - [ ] **In-process audit rotation** — roll `logs/audit.jsonl` past a size/age
       threshold so the Operations section's cron recipe becomes unnecessary,
       and stop re-reading the whole file per stats call (seek from the tail).

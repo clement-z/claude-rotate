@@ -34,6 +34,7 @@ def check(name, cond):
 # --- harness -----------------------------------------------------------------
 tmp = Path(tempfile.mkdtemp())
 R.AUDIT_PATH = tmp / "audit.jsonl"
+R.STORAGE_ERRORS_PATH = tmp / "storage_errors.json"
 R.save_state = lambda: None
 R.ACCOUNTS = {"a": {"name": "a", "token": "tok-a"}, "b": {"name": "b", "token": "tok-b"}}
 R.DEVICE_BY_KEY = {"devkey-1": "laptop"}

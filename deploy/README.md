@@ -300,6 +300,32 @@ effort during storage failure; events can be lost, and in-memory state can be
 lost on restart. Monitor those counters, journal messages, disk space, and
 permissions; process readiness does not establish durable storage health.
 
+### Webhook alerts
+
+Set `alerts.webhook` in `/etc/claude-rotate/config.json` and restart the
+service. For ntfy, use the topic URL and `"format": "ntfy"`.
+
+```json
+{
+  "alerts": {
+    "missing_quota_headers_after": 5,
+    "webhook": {
+      "url": "https://hooks.example.com/claude-rotate",
+      "format": "json",
+      "events": ["auth_failed", "provider_down", "storage_error"]
+    }
+  }
+}
+```
+
+Omit `events` for all [supported events](../README.md#webhook-alerts).
+Delivery runs separately from minute maintenance so a stopped loop can still
+be reported. Delivery failures appear in the journal. The last 32 failing
+operations are saved in mode 0600 to `storage_errors.json` in the state
+directory during maintenance and on a graceful stop.
+
+### Resource overrides
+
 Use `systemctl edit claude-rotate.service` for local resource/limit overrides,
 for example this drop-in on a larger host:
 
