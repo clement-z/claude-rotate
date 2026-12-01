@@ -151,6 +151,9 @@ R.STATE["accounts"] = {
 v = run(R.note_response("a", headers(u7=0.4), 200))
 check("consume-first does not switch to an account whose weekly window just rolled over",
       v is None and R.STATE["active_account"] == "a")
+R.STATE["accounts"]["b"]["reset_7d"] = now - 4 * 7 * 86400 + 10000
+check("a reset several weeks old keeps its weekly phase when advanced",
+      R.weekly_reset("b", now) == now + 10000 and R.pick_account() == "b")
 
 # 8. window that passed its reset counts as 0
 fresh_state("a")

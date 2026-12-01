@@ -1040,29 +1040,33 @@ def aggregate_recheck(info: dict, headers: httpx.Headers, family: str, now: floa
 async def note_response(account: str, headers: httpx.Headers, status: int, *, family: str | None = "default",
                         repeated_burst: bool = False, policy: str = "automatic",
                         model=None, path: str | None = None, rec: dict | None = None,
-                        received_at: float | None = None) -> str | None:
+                        received_at: float | None = None, started_at: float | None = None) -> str | None:
     """Observe headers once and classify an automatic 429 for its own family."""
     async with state_lock:
         info = STATE["accounts"].setdefault(account, {})
         now = time.time()
         at = now if received_at is None else received_at
-        if status == 401:
+        claims = account_claims(info)
+        reported = parse_claims(headers, claims)
+        has_claims = any(reported.values())
+        probe = policy == "observe"
+        last_401 = info.get("last_401_at", 0)
+        if status == 401 and (family is not None or probe) and at >= last_401:
             count = info.get("auth_failures", 0) + 1
             info.update(auth_failures=count, last_401_at=at)
             info.setdefault("auth_failed_since", at)
-            if count == 3:
+            if probe and count >= 3 and not info.get("auth_failed"):
                 info["auth_failed"] = True
                 STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "auth_failed",
-                                        "account": account, "reason": "3 consecutive upstream 401s"})
+                                        "account": account, "reason": "401 confirmed by gateway probe"})
                 STATE["events"] = STATE["events"][-200:]
                 for route_family in MODEL_FAMILIES:
                     if family_route(route_family)["active_account"] == account:
                         select_account(route_family, now)
-        else:
+        elif (status != 401 and (200 <= status < 300 or has_claims)
+              and (at if started_at is None else started_at) >= last_401):
             for key in ("auth_failed", "auth_failures", "auth_failed_since", "last_401_at"):
                 info.pop(key, None)
-        claims = account_claims(info)
-        reported = parse_claims(headers, claims)
         if path is not None:
             record_ratelimit_diagnostics(account, model, path, status, headers, at,
                                          rec=rec, family=family, reported=reported)
@@ -1071,7 +1075,6 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
         aggregate = headers.get("anthropic-ratelimit-unified-status")
         if aggregate:
             info["status"] = aggregate
-        has_claims = any(reported.values())
         if has_claims:
             info["last_seen"] = now
         if policy == "observe":
@@ -1116,6 +1119,39 @@ REFRESH_MODEL = "claude-haiku-4-5"
 REFRESH_BODY = json.dumps({"model": REFRESH_MODEL, "max_tokens": 1,
                            "messages": [{"role": "user", "content": "."}]}).encode()
 _REFRESH_TRIED: dict = {}
+_CONFIRM_TRIED: dict = {}
+_PROBING_ACCOUNTS: set[str] = set()
+PROBE_TIMEOUT_S = 5
+
+
+async def probe_account(name: str, *, confirm: bool = False) -> None:
+    started_at = time.time()
+    if name in _PROBING_ACCOUNTS:
+        return
+    if confirm:
+        info = STATE["accounts"].get(name, {})
+        if (info.get("auth_failed") or info.get("auth_failures", 0) < 3
+                or started_at - _CONFIRM_TRIED.get(name, 0) < AUTH_PROBE_S):
+            return
+        _CONFIRM_TRIED[name] = started_at
+    _PROBING_ACCOUNTS.add(name)
+    _REFRESH_TRIED[name] = started_at
+    try:
+        request = client.build_request("POST", "/v1/messages", content=REFRESH_BODY, headers={
+            "authorization": f"Bearer {ACCOUNTS[name]['token']}",
+            "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
+            "content-type": "application/json"})
+        r = await asyncio.wait_for(client.send(request, stream=True), PROBE_TIMEOUT_S)
+        try:
+            await note_response(name, r.headers, r.status_code, family=None, policy="observe",
+                                model=REFRESH_MODEL, path="/v1/messages", received_at=time.time(),
+                                started_at=started_at)
+        finally:
+            await r.aclose()
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        print(f"warning: usage refresh of {name} failed ({type(exc).__name__})", file=sys.stderr)
+    finally:
+        _PROBING_ACCOUNTS.discard(name)
 
 
 async def refresh_idle_accounts() -> None:
@@ -1123,26 +1159,21 @@ async def refresh_idle_accounts() -> None:
     stale and quota spent outside the proxy (claude.ai, a direct Claude Code
     login) stays invisible until a switch lands on it. Probe idle accounts for
     quota and check rejected tokens again every five minutes."""
+    probes = []
     for name in ACCOUNTS:
         now = time.time()
         info = STATE["accounts"].get(name, {})
-        interval = AUTH_PROBE_S if info.get("auth_failed") else REFRESH_IDLE_S
+        confirming = not info.get("auth_failed") and info.get("auth_failures", 0) >= 3
+        interval = AUTH_PROBE_S if info.get("auth_failed") or confirming else REFRESH_IDLE_S
         last = _REFRESH_TRIED.get(name, 0)
-        if not info.get("auth_failed"):
+        if confirming:
+            last = _CONFIRM_TRIED.get(name, 0)
+        elif not info.get("auth_failed"):
             last = max(last, info.get("last_seen", 0))
         if disabled(name) or not interval or now - last < interval:
             continue
-        _REFRESH_TRIED[name] = now
-        try:
-            r = await client.post("/v1/messages", content=REFRESH_BODY, headers={
-                "authorization": f"Bearer {ACCOUNTS[name]['token']}",
-                "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
-                "content-type": "application/json"})
-        except httpx.HTTPError as exc:
-            print(f"warning: usage refresh of {name} failed ({type(exc).__name__})", file=sys.stderr)
-            continue
-        await note_response(name, r.headers, r.status_code, family=None, policy="observe",
-                            model=REFRESH_MODEL, path="/v1/messages")
+        probes.append(probe_account(name, confirm=confirming))
+    await asyncio.gather(*probes)
 
 
 async def refresh_loop() -> None:
@@ -2925,13 +2956,16 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
                 retries += 1
             fwd_headers["authorization"] = f"Bearer {token}"
             outbound = client.build_request(method, url, headers=fwd_headers, content=body)
+            started_at = time.time()
             upstream = await client.send(outbound, stream=True)
             received_at = time.time()
             try:
                 verdict = await note_response(account, upstream.headers, upstream.status_code, family=family,
                                               repeated_burst=account in burst_accounts, policy=policy,
                                               model=rec["model"], path=outbound.url.path, rec=rec,
-                                              received_at=received_at)
+                                              received_at=received_at, started_at=started_at)
+                if upstream.status_code == 401 and family is not None:
+                    await probe_account(account, confirm=True)
             except BaseException:
                 await upstream.aclose()
                 raise

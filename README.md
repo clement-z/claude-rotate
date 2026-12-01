@@ -852,10 +852,11 @@ answer. The weekly chart and billing use general weekly quota.
 - A cooldown plus a hysteresis margin stop accounts ping-ponging at the
   threshold; a hard limit (quota actually rejected) always switches
   immediately.
-- **Rejected tokens**: three consecutive upstream 401s from requests or probes
-  remove the account from both automatic routes and fallback routing. The
-  gateway probes it every five minutes and restores eligibility on a non-401
-  answer, subject to its quota. Strict pins still send to the pinned account.
+- **Rejected tokens**: after three upstream 401s on inference or probes, the
+  gateway requires a 401 from its own inference probe before excluding the
+  account from automatic and fallback routing. It checks rejected tokens every
+  five minutes. A 2xx or valid quota headers can restore eligibility, subject
+  to quota. Strict pins still send to the pinned account.
 - **Burst vs quota 429s**: an ambiguous 429 paces that account and family
   using bounded `Retry-After`. A repeated ambiguous Fable 429 can temporarily
   exclude the account for Fable. An unexplained aggregate rejection blocks
@@ -949,12 +950,12 @@ Anthropic). The device's `CLAUDE_CODE_OAUTH_TOKEN` doesn't match any entry in
 `./setup.sh add-device` (standalone) / `sudo claude-rotate-admin add-user`
 (Debian service) and restart.
 
-**Client gets a 401 whose error body comes from Anthropic.** The *account
-token* the proxy swapped in was rejected upstream — on a previously working
-account this almost always means the setup token died (revoked, or hit its
-~1-year expiry). After three consecutive 401s the panel and
+**Client gets a 401 whose error body comes from Anthropic.** Check that the
+client sends `anthropic-beta: oauth-2025-04-20`. After the gateway confirms
+an inference 401 streak with its own probe, the panel and
 `claude-rotate-admin status` show **Token rejected** with the time the streak
-began. Re-mint with `claude setup-token`, then replace
+began. An expired or revoked token can cause this. Re-mint with
+`claude setup-token`, then replace
 `tokens/<name>.token` and restart, or on the Debian service run
 `sudo claude-rotate-admin add-token <name>` for the existing account.
 

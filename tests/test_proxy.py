@@ -47,6 +47,7 @@ def fresh_state(active="a", accounts=None):
     R.STATE = {"active_account": active, "accounts": accounts or {}, "events": [],
                "last_switch_ts": 0}
     R.LAST_BLOCKED_ACCOUNT.clear()
+    R._CONFIRM_TRIED.clear()
     R.LATEST_RATELIMITS.clear()
     R.RATELIMIT_HEADERS_DIRTY = False
     R.AUDIT_PATH.write_text("")
@@ -780,6 +781,121 @@ check("panel refuses to be framed", r.headers["content-security-policy"] == "fra
       and r.headers["x-frame-options"] == "DENY")
 
 # --- 9. idle-account usage refresh -------------------------------------------
+async def probe_race(delayed_headers=False):
+    now = time.time()
+    fresh_state(active="b", accounts={"a": {"last_seen": now}, "b": {"last_seen": now - 3600}})
+    R._REFRESH_TRIED.clear()
+    R.REFRESH_IDLE_S = 1800
+    probe_headers, release_body = asyncio.Event(), asyncio.Event()
+    sent_probe = False
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await release_body.wait()
+            yield b"{}"
+
+    async def upstream(req):
+        nonlocal sent_probe
+        if json.loads(req.content).get("model") == R.REFRESH_MODEL and not sent_probe:
+            sent_probe = True
+            probe_headers.set()
+            if delayed_headers:
+                await release_body.wait()
+            return httpx.Response(200, stream=SlowBody())
+        return httpx.Response(401, json={})
+
+    use_upstream(upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy",
+                                 headers={"authorization": "Bearer devkey-1"}) as client:
+        refresh = asyncio.create_task(R.refresh_idle_accounts())
+        await asyncio.wait_for(probe_headers.wait(), 1)
+        # Give the probe a chance to process already-received headers.
+        await asyncio.sleep(0.01)
+        try:
+            for _ in range(1 if delayed_headers else 3):
+                assert (await client.post("/v1/messages", json={"model": "claude-opus-5"})).status_code == 401
+        finally:
+            release_body.set()
+            await refresh
+        view = (await client.get("/rotate/status")).json()["accounts"]["b"]
+        return view["auth_failures"] == 1 if delayed_headers else view["auth_failed"]
+
+
+check("an older probe's delayed body cannot clear a confirmed rejection", asyncio.run(probe_race()))
+check("a probe started before the latest 401 cannot clear the streak", asyncio.run(probe_race(delayed_headers=True)))
+
+
+async def concurrent_probes():
+    fresh_state(accounts={name: {"auth_failed": True} for name in ("a", "b")})
+    R._REFRESH_TRIED.clear()
+    release_a, seen_b = asyncio.Event(), asyncio.Event()
+
+    async def upstream(req):
+        if req.headers["authorization"] == "Bearer tok-a":
+            await release_a.wait()
+        else:
+            seen_b.set()
+        return httpx.Response(200, json={})
+
+    use_upstream(upstream)
+    refresh = asyncio.create_task(R.refresh_idle_accounts())
+    try:
+        await asyncio.wait_for(seen_b.wait(), 0.2)
+        return True
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        release_a.set()
+        await refresh
+
+
+check("a slow recovery probe does not hold up the other account", asyncio.run(concurrent_probes()))
+
+fresh_state(active="b")
+R._REFRESH_TRIED.clear()
+auth_calls = []
+
+
+def client_auth_upstream(req):
+    model = json.loads(req.content).get("model")
+    controlled = model == R.REFRESH_MODEL and req.headers.get("anthropic-beta") == "oauth-2025-04-20"
+    auth_calls.append((req.url.path, controlled))
+    return httpx.Response(200 if controlled else 401, json={})
+
+
+use_upstream(client_auth_upstream)
+for _ in range(3):
+    assert call("/v1/messages/count_tokens").status_code == 401
+check("a scope-limited endpoint cannot count against the inference token",
+      call("/rotate/status", method="GET").json()["accounts"]["b"]["auth_failures"] == 0
+      and not any(controlled for _, controlled in auth_calls))
+for _ in range(3):
+    assert call().status_code == 401
+check("messages 401s caused by client headers require confirmation and keep the account healthy",
+      auth_calls.count(("/v1/messages", True)) == 1
+      and not call("/rotate/status", method="GET").json()["accounts"]["b"]["auth_failed"])
+
+fresh_state(active="b", accounts={"b": {"auth_failed": True, "auth_failures": 3, "last_401_at": time.time() - 10}})
+with patch.dict(R.CFG, {"account_pins": {"laptop": {"account": "b", "mode": "strict"}}}):
+    for status in (403, 404, 429, 500, 529):
+        use_upstream(lambda req: httpx.Response(status, json={}))
+        assert call().status_code == status
+        check("headerless HTTP " + str(status) + " does not clear a rejected token",
+              call("/rotate/status", method="GET").json()["accounts"]["b"]["auth_failed"])
+    use_upstream(lambda req: httpx.Response(200, json={}))
+    assert call().status_code == 200
+    check("successful proxied inference clears a rejected token",
+          not call("/rotate/status", method="GET").json()["accounts"]["b"]["auth_failed"])
+
+fresh_state(active="b", accounts={"a": {"last_seen": time.time()}})
+R._REFRESH_TRIED.clear()
+use_upstream(lambda req: httpx.Response(401, json={}))
+assert call().status_code == call().status_code == 401
+asyncio.run(R.refresh_idle_accounts())
+view = call("/rotate/status", method="GET").json()["accounts"]["b"]
+check("an idle probe can count toward and confirm the third inference 401",
+      view["auth_failed"] and view["auth_failures"] == 3)
+
 now = time.time()
 fresh_state(active="b", accounts={"a": {"last_seen": now}, "b": {"last_seen": now - 3600}})
 R.REFRESH_IDLE_S = 1800
@@ -797,7 +913,6 @@ fresh_state(active="b", accounts={"a": {"last_seen": now}, "b": {"last_seen": no
 R.STATE["version"] = R.STATE_VERSION
 R.REFRESH_IDLE_S = 1800
 R._REFRESH_TRIED.clear()
-R._REFRESH_TRIED["b"] = now - 30
 auth_calls = []
 
 
@@ -816,11 +931,11 @@ with patch.object(R, "STATE_PATH", tmp / "auth-state.json"), \
         clock.return_value = now + step
         replies.append(call().status_code)
     status = call(path="/rotate/status", method="GET").json()
-    check("three upstream 401s drain both routes while passing the original answers to the caller",
-          replies == [401] * 3 and auth_calls == ["b"] * 3
+    check("three inference 401s and a rejected probe drain both routes without changing the client answers",
+          replies == [401] * 3 and auth_calls == ["b"] * 4
           and status["active_by_family"] == {"default": "a", "fable": "a"}
           and status["accounts"]["b"]["auth_failed"]
-          and status["accounts"]["b"]["auth_failures"] == 3
+          and status["accounts"]["b"]["auth_failures"] == 4
           and status["accounts"]["b"]["auth_failed_since"] == now
           and not any(status["accounts"]["b"]["eligible_by_family"].values())
           and sum(e["type"] == "auth_failed" for e in status["recent_events"]) == 1)
@@ -832,17 +947,18 @@ with patch.object(R, "STATE_PATH", tmp / "auth-state.json"), \
         assert call().status_code == 200 and auth_calls[-1] == "a"
     with patch.dict(R.CFG, {"account_pins": {"laptop": {"account": "b", "mode": "strict"}}}):
         assert call().status_code == 401 and auth_calls[-1] == "b"
-    check("fallback skips an auth-failed account and a strict pin still reaches it", auth_calls == list("bbbab"))
+    check("fallback skips an auth-failed account and a strict pin still reaches it", auth_calls == list("bbbbab"))
 
     probes = []
     use_upstream(lambda req: probes.append(req.headers["authorization"]) or httpx.Response(200, json={}))
-    with patch.object(R.time, "time", return_value=now + 269):
-        asyncio.run(R.refresh_idle_accounts())
-    assert not probes
-    with patch.object(R.time, "time", return_value=now + 270):
-        asyncio.run(R.refresh_idle_accounts())
-        view = call(path="/rotate/status", method="GET").json()["accounts"]["b"]
-    check("a headerless 200 at the five-minute probe clears and restores the account",
+    with patch.object(R, "REFRESH_IDLE_S", 0):
+        with patch.object(R.time, "time", return_value=now + 301):
+            asyncio.run(R.refresh_idle_accounts())
+        assert not probes
+        with patch.object(R.time, "time", return_value=now + 302):
+            asyncio.run(R.refresh_idle_accounts())
+            view = call(path="/rotate/status", method="GET").json()["accounts"]["b"]
+    check("five-minute probes with ordinary idle refresh off still restore rejected tokens on a 200",
           probes == ["Bearer tok-b"] and not view["auth_failed"] and view["auth_failures"] == 0
           and view["auth_failed_since"] is None and all(view["eligible_by_family"].values()))
 
