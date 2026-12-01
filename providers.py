@@ -378,7 +378,7 @@ class OpenAISiwc:
         self.model_collisions: set[str] = set()
         self.advertised_variants: set[str] = set()
         self._saved_catalog = self.load_variant_catalog()
-        self.catalog_etags: tuple[str, str] | None = None
+        self.catalog_etags: dict[str, str] = {}
         # Named after the provider, in a directory of its own: two providers can never
         # hold the same rotating credential, and no other file shares the names.
         self.path = state_dir / "credentials" / f"{name}{self.suffix}"
@@ -416,6 +416,12 @@ class OpenAISiwc:
         if state != self._saved_catalog:
             write_private(self.catalog_path, json.dumps(state) + "\n")
             self._saved_catalog = state
+
+    def remember_catalog_etag(self, upstream: str, gateway: str) -> None:
+        self.catalog_etags.pop(upstream, None)
+        self.catalog_etags[upstream] = gateway
+        if len(self.catalog_etags) > 16:
+            self.catalog_etags.pop(next(iter(self.catalog_etags)))
 
     def add_model_variants(self, catalog) -> dict[str, str]:
         """Append variants of bases in this catalog, keeping all upstream entries."""

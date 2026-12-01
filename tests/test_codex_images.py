@@ -1004,7 +1004,12 @@ async def variant_etag():
         again, _ = await call("GET", "/openai/v1/models")
     check("rewritten catalogs use a stable strong ETag for their actual bytes",
           first.headers.get("etag") == again.headers.get("etag") == f'"{hashlib.sha256(first.content).hexdigest()}"')
-    for header, expected in ((tag, first.headers.get("etag")), ('"new-upstream"', '"new-upstream"')):
+    second_tag = '"other-client"'
+    with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(
+            200, headers={"etag": second_tag}, json={"models": [base | {"display_name": "Second client"}]})):
+        second, _ = await call("GET", "/openai/v1/models?client_version=another")
+    for header, expected in ((tag, first.headers.get("etag")), (second_tag, second.headers.get("etag")),
+                             ('"new-upstream"', '"new-upstream"')):
         def streamed(_):
             return httpx.Response(200, headers={"x-models-etag": header}, stream=Body(b"data: [DONE]\n\n"))
         with patch.object(siwc["openai"], "answer", streamed):

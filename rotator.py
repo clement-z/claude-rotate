@@ -4062,9 +4062,8 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         redaction = "#" if error_secret in "[redacted]" else "[redacted]"
         resp_headers = {name: value.replace(error_secret, redaction) for name, value in resp_headers.items()
                         if error_secret.lower() not in name}
-    if isinstance(prov, providers.OpenAISiwc) and path == "/v1/responses" and prov.catalog_etags:
-        upstream_tag, gateway_tag = prov.catalog_etags
-        if resp_headers.get("x-models-etag") == upstream_tag:
+    if isinstance(prov, providers.OpenAISiwc) and path == "/v1/responses":
+        if gateway_tag := prov.catalog_etags.get(resp_headers.get("x-models-etag")):
             resp_headers["x-models-etag"] = gateway_tag
 
     catalog = variant_catalog and upstream.status_code == 200 and request.method == "GET"
@@ -4155,8 +4154,8 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
                 prov.remember_variant_catalog(advertised)
             except OSError as exc:
                 storage_error("model_variants_write", exc)
-    if catalog:
-        prov.catalog_etags = catalog_etags
+    if catalog_etags:
+        prov.remember_catalog_etag(*catalog_etags)
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
                        request, upstream, omit=catalog_head or error_secret is not None)
