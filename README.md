@@ -760,9 +760,9 @@ stays in the catalog without any variants. The gateway sends the base model
 in upstream JSON requests, preserves upstream response model names, and records
 `model` and `model_variant` in the audit log. Usage totals group by base model,
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
-Request aliases come from the latest catalog served by this gateway process.
-After a restart, fetch the catalog again before using a cached variant. A slug
-seen in an upstream catalog is reserved for the real model until restart.
+Configured aliases work with cached catalogs across restarts. If an upstream
+catalog lists a configured slug as a real model, the gateway reserves that slug
+for upstream and saves the collision in the provider's catalog state.
 
 To verify in a team on the gateway route, run this command and note the
 `thread_id` and the reply `ok`:

@@ -3796,7 +3796,7 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
     if codex and len(body) > 65536:
         # Slugs are ASCII. UTF-16/32 and JSON Unicode escapes need a parse even
         # when the slug does not occur literally in the body.
-        aliases = prov.active_model_variants.keys() - prov.model_collisions
+        aliases = prov.model_variants.keys() - prov.model_collisions
         if not aliases or (b"\x00" not in body[:4] and b"\\u" not in body
                            and not any(slug.encode() in body for slug in aliases)):
             return body, {"model": None}
@@ -3813,7 +3813,8 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
                 slug = holder.get("model")
                 if not isinstance(slug, str):
                     continue
-                base = None if slug in prov.model_collisions else prov.active_model_variants.get(slug)
+                variant = None if slug in prov.model_collisions else prov.model_variants.get(slug)
+                base = variant["base"] if variant else None
                 if model is None:
                     model, primary_base = slug, base
                 if base:
@@ -4070,7 +4071,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         if content != original:
             for name in REPRESENTATION_VALIDATORS:
                 resp_headers.pop(name, None)
-    aliases, catalog_etags = {}, None
+    advertised, catalog_etags = {}, None
     try:
         data = load_model_json(content) if catalog else json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
@@ -4083,13 +4084,19 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
             resp_headers["etag"] = gateway_tag
             if upstream_tag:
                 catalog_etags = upstream_tag, gateway_tag
+            advertised = aliases
     except HTTPException as exc:
         audit(rec | {"status": exc.status_code, "upstream_status": upstream.status_code})
         return refuse(exc.status_code, exc.detail, "api_error")
     except (ValueError, RecursionError):
-        aliases = {}
+        pass
+    finally:
+        if catalog:
+            try:
+                prov.remember_variant_catalog(advertised)
+            except OSError as exc:
+                storage_error("model_variants_write", exc)
     if catalog:
-        prov.active_model_variants = aliases
         prov.catalog_etags = catalog_etags
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),

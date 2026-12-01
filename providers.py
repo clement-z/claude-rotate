@@ -366,8 +366,10 @@ class OpenAISiwc:
     def __init__(self, name: str, spec: dict, state_dir: Path):
         self.name, self.prefix = name, spec["prefix"]
         self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
-        self.active_model_variants: dict[str, str] = {}
+        self.catalog_path = state_dir / f"model_variants.{name}.json"
         self.model_collisions: set[str] = set()
+        self.advertised_variants: set[str] = set()
+        self._saved_catalog = self.load_variant_catalog()
         self.catalog_etags: tuple[str, str] | None = None
         # Named after the provider, in a directory of its own: two providers can never
         # hold the same rotating credential, and no other file shares the names.
@@ -383,6 +385,29 @@ class OpenAISiwc:
         self.quota_history = QuotaHistory()
         self.rec = self._load()
         self.images = CodexLogin(name, state_dir) if spec.get("images") is True else None
+
+    def load_variant_catalog(self) -> dict:
+        if self.model_variants:
+            try:
+                saved = json.loads(self.catalog_path.read_text())
+                if isinstance(saved, dict):
+                    for field, names in (("real", self.model_collisions), ("advertised", self.advertised_variants)):
+                        if isinstance(values := saved.get(field), list):
+                            names.update(value for value in values if isinstance(value, str) and MODEL_SLUG.fullmatch(value))
+                    return saved
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError) as exc:
+                print(f"warning: provider {self.name}: catalog state unreadable ({type(exc).__name__})", file=sys.stderr)
+        return {"real": [], "advertised": []}
+
+    def remember_variant_catalog(self, advertised) -> None:
+        self.advertised_variants.update(advertised)
+        self.advertised_variants.difference_update(self.model_collisions)
+        state = {"real": sorted(self.model_collisions), "advertised": sorted(self.advertised_variants)}
+        if state != self._saved_catalog:
+            write_private(self.catalog_path, json.dumps(state) + "\n")
+            self._saved_catalog = state
 
     def add_model_variants(self, catalog) -> dict[str, str]:
         """Append variants of bases in this catalog, keeping all upstream entries."""

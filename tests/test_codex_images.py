@@ -861,6 +861,34 @@ async def variant_collision():
         check("a colliding upstream model reaches upstream and audit as the real model",
               r.status_code == 200 and siwc["draw"].calls[-1].content == body
               and one(new).get("model") == slug and "model_variant" not in one(new))
+    restarted = P.OpenAISiwc("draw", R.CFG["providers"]["draw"] | {"prefix": "/draw"}, tmp)
+    restarted.client._mounts.clear()
+    restarted.client._transport = httpx.MockTransport(siwc["draw"])
+    async with restarted.client, restarted.auth:
+        with patch.dict(R.PREFIXES, draw=restarted):
+            r, new = await call("POST", "/draw/v1/responses", content=body)
+        check("restart retains an observed real slug without fetching another catalog",
+              r.status_code == 200 and siwc["draw"].calls[-1].content == body
+              and "model_variant" not in one(new))
+
+
+async def variant_restart():
+    restarted = P.OpenAISiwc("openai", R.CFG["providers"]["openai"] | {"prefix": "/openai"}, tmp)
+    restarted.client._mounts.clear()
+    restarted.client._transport = httpx.MockTransport(siwc["openai"])
+    body = js({"model": "gpt-6.2-astra-600k"})
+    async with restarted.client, restarted.auth:
+        with patch.dict(R.PREFIXES, openai=restarted):
+            for catalog in (None, b'{"data":[]}', b"invalid JSON", b'{"models":[]}'):
+                if catalog is not None:
+                    with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(200, content=catalog)):
+                        await call("GET", "/openai/v1/models?client_version=another")
+                r, new = await call("POST", "/openai/v1/responses", content=body)
+                check(f"configured variants survive restart and irrelevant catalog answer {catalog!r}",
+                      r.status_code == 200 and json.loads(siwc["openai"].calls[-1].content)["model"] == "gpt-6.2-astra"
+                      and one(new).get("model_variant") == "gpt-6.2-astra-600k")
+    check("restart and irrelevant replies retain the merged advertised catalog state",
+          {"gpt-6.2-astra-600k", "gpt-6.2-sol-600k"} <= restarted.advertised_variants)
 
 
 async def compressed_variants():
@@ -900,8 +928,8 @@ async def catalog_size_limit():
           r.status_code == 502 and one(new).get("upstream_status") == 200)
     original = js({"model": "gpt-6.2-sol-600k"})
     r, _ = await call("POST", "/openai/v1/responses", content=original)
-    check("a catalog rejected for size never activates its aliases",
-          r.status_code == 200 and siwc["openai"].calls[-1].content == original)
+    check("the configured alias works independently of a catalog rejected for size",
+          r.status_code == 200 and json.loads(siwc["openai"].calls[-1].content)["model"] == "gpt-6.2-sol")
 
 
 async def nested_variants():
@@ -1002,9 +1030,9 @@ async def variant_base_metadata():
               r.status_code == 200 and r.content == raw)
         payload = js({"model": "gpt-6.2-astra-600k"})
         r, new = await call("POST", "/openai/v1/responses", content=payload)
-        check("a skipped variant has no active request mapping",
-              r.status_code == 200 and siwc["openai"].calls[-1].content == payload
-              and "model_variant" not in one(new))
+        check("skipping an entry in the catalog preserves its configured request mapping",
+              r.status_code == 200 and json.loads(siwc["openai"].calls[-1].content)["model"] == "gpt-6.2-astra"
+              and one(new).get("model_variant") == "gpt-6.2-astra-600k")
 
 
 async def main():
@@ -1017,6 +1045,7 @@ async def main():
     await variant_catalog()
     await variant_requests()
     await variant_request_digests()
+    await variant_restart()
     await variant_collision()
     await compressed_variants()
     await catalog_size_limit()
