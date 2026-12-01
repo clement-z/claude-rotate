@@ -19,12 +19,12 @@ import stat
 import sys
 import tempfile
 import time
+import zlib
 from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from backports import zstd
 
 PASS = 0
 
@@ -853,7 +853,7 @@ async def variant_collision():
 async def compressed_variants():
     slug, base = "gpt-6.2-astra-600k", "gpt-6.2-astra"
     data = js({"model": slug, "input": "synthetic"})
-    for encoding, compress in (("zstd", zstd.compress), ("gzip", gzip.compress)):
+    for encoding, compress in (("deflate", zlib.compress), ("gzip", gzip.compress)):
         for path, upstream in (("responses", siwc["openai"]), ("images/edits", backend), ("alpha/search", backend)):
             r, new = await call("POST", f"/openai/v1/{path}", content=compress(data),
                                 headers={"content-type": "application/json", "content-encoding": encoding})
@@ -865,13 +865,16 @@ async def compressed_variants():
                   and one(new).get("model_variant") == slug)
     n = len(siwc["openai"].calls)
     with patch.object(R, "MAX_IMAGE_REQUEST_BYTES", 128):
-        for encoding, wire, status in (("br", data, 415), ("gzip", b"broken gzip", 400),
+        for encoding, wire, status in (("br", data, 415), ("zstd", data, 415), ("gzip, br", data, 415),
+                                       ("gzip", b"broken gzip", 400),
                                        ("gzip", gzip.compress(data + b" " * 128), 413),
-                                       ("zstd", zstd.compress(data)[:-1], 400),
-                                       ("zstd", zstd.compress(data + b" " * 128), 413)):
+                                       ("deflate", zlib.compress(data)[:-1], 400),
+                                       ("deflate", zlib.compress(data) + b"trailing", 400),
+                                       ("deflate", zlib.compress(data + b" " * 128), 413)):
             r, _ = await call("POST", "/openai/v1/responses", content=wire, headers={"content-encoding": encoding})
             check(f"{encoding}: invalid or over-limit body returns {status} before forwarding",
-                  r.status_code == status and len(siwc["openai"].calls) == n)
+                  r.status_code == status and len(siwc["openai"].calls) == n
+                  and (status != 415 or encoding in r.json()["detail"]))
 
 
 async def catalog_size_limit():

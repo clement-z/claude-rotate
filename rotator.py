@@ -53,9 +53,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, unquote_plus
 
 import httpx
-import simplejson
 import uvicorn
-from backports import zstd
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
@@ -2021,11 +2019,20 @@ async def bounded_response(upstream: httpx.Response, limit: int | None = None) -
     return bytes(body)
 
 
+class JsonNumber:
+    """A number token already validated by the JSON decoder."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str):
+        self.text = text
+
+
 def model_json_int(value: str):
     try:
         return int(value)
     except ValueError:
-        return simplejson.RawJSON(value)
+        return JsonNumber(value)
 
 
 def invalid_json_constant(value: str):
@@ -2034,15 +2041,41 @@ def invalid_json_constant(value: str):
 
 def load_model_json(body: bytes):
     # Match the JSON grammar, but keep numbers that cannot round-trip through float or int.
-    return json.loads(body, parse_float=simplejson.RawJSON, parse_int=model_json_int,
+    return json.loads(body, parse_float=JsonNumber, parse_int=model_json_int,
                       parse_constant=invalid_json_constant)
 
 
-def encode_catalog(data: dict) -> bytes:
+def model_json_chunks(value, quote_string):
+    if isinstance(value, dict):
+        yield "{"
+        for i, (key, item) in enumerate(value.items()):
+            if i:
+                yield ","
+            yield quote_string(key)
+            yield ":"
+            yield from model_json_chunks(item, quote_string)
+        yield "}"
+    elif isinstance(value, list):
+        yield "["
+        for i, item in enumerate(value):
+            if i:
+                yield ","
+            yield from model_json_chunks(item, quote_string)
+        yield "]"
+    elif isinstance(value, JsonNumber):
+        yield value.text
+    elif isinstance(value, str):
+        yield quote_string(value)
+    else:
+        yield json.dumps(value, allow_nan=False)
+
+
+def encode_model_json(data: dict, *, ensure_ascii: bool, limit: int | None = None) -> bytes:
     body = bytearray()
-    for chunk in simplejson.JSONEncoder(separators=(",", ":")).iterencode(data):
-        encoded = chunk.encode()
-        if len(body) + len(encoded) > MAX_RESPONSE_BYTES:
+    quote_string = json.encoder.encode_basestring_ascii if ensure_ascii else json.encoder.encode_basestring
+    for chunk in model_json_chunks(data, quote_string):
+        encoded = chunk.encode("utf-8", "backslashreplace")
+        if limit is not None and len(body) + len(encoded) > limit:
             raise HTTPException(status_code=502, detail="rewritten model catalog is too large")
         body.extend(encoded)
     return bytes(body)
@@ -3785,8 +3818,7 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
                     holder["model"] = base
                     changed = True
             if changed:
-                payload = simplejson.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
-                    "utf-8", "backslashreplace")
+                payload = encode_model_json(data, ensure_ascii=False)
                 return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
         except (ValueError, RecursionError):
             pass
@@ -3799,13 +3831,14 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
 def decode_provider_body(body: bytes, encoding: str, limit: int) -> bytes:
     try:
         if encoding == "gzip":
-            stream = gzip.GzipFile(fileobj=io.BytesIO(body))
+            with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+                decoded = stream.read(limit + 1)
         else:
-            options = {zstd.DecompressionParameter.window_log_max: max(23, (limit - 1).bit_length())}
-            stream = zstd.ZstdFile(io.BytesIO(body), options=options)
-        with stream:
-            decoded = stream.read(limit + 1)
-    except (OSError, EOFError, zlib.error, zstd.ZstdError):
+            decoder = zlib.decompressobj()
+            decoded = decoder.decompress(body, limit + 1)
+            if len(decoded) <= limit and (not decoder.eof or decoder.unused_data):
+                raise zlib.error("incomplete stream or trailing data")
+    except (OSError, EOFError, zlib.error):
         raise HTTPException(status_code=400, detail=f"invalid {encoding} request body") from None
     if len(decoded) > limit:
         raise HTTPException(status_code=413, detail="decoded request body too large")
@@ -3829,13 +3862,14 @@ async def provider_proxy(request: Request, prov):
                          and httpx.URL(prov.upstream).raw_path.strip(b"/") != b"")
     search = request.method == "POST" and path == providers.SEARCH_PATH
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
-    body = await bounded_body(request, limit)
+    encoding = ""
     if isinstance(prov, providers.OpenAISiwc):
         encoding = ",".join(request.headers.getlist("content-encoding")).strip().lower()
-        if encoding in ("gzip", "zstd"):
-            body = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
-        elif encoding not in ("", "identity"):
-            raise HTTPException(status_code=415, detail="Content-Encoding must be gzip, zstd or identity")
+        if encoding not in ("", "identity", "gzip", "deflate"):
+            raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
+    body = await bounded_body(request, limit)
+    if encoding in ("gzip", "deflate"):
+        body = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
     if search and images:
         body, model = provider_payload(prov, request, path, body, codex=True)
         return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse)
@@ -3897,7 +3931,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     fwd.pop("authorization", None)
     if isinstance(prov, providers.OpenAISiwc):
         encoding = fwd.pop("content-encoding", "").strip().lower()
-        if encoding in ("gzip", "zstd"):
+        if encoding in ("gzip", "deflate"):
             for name in ("content-digest", "repr-digest", "digest", "content-md5"):
                 fwd.pop(name, None)
     variant_catalog = (isinstance(prov, providers.OpenAISiwc) and bool(prov.model_variants)
@@ -4005,7 +4039,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         data = load_model_json(content) if catalog else json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
         if catalog and (aliases := prov.add_model_variants(data)):
-            content = encode_catalog(data)
+            content = encode_model_json(data, ensure_ascii=True, limit=MAX_RESPONSE_BYTES)
             upstream_tag = resp_headers.get("etag")
             for name in REPRESENTATION_VALIDATORS:
                 resp_headers.pop(name, None)
