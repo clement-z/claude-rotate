@@ -76,8 +76,8 @@ def upgrade_case(name, *, problem):
         python = release / ".venv/bin/python"
         python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         python.chmod(0o700)
-        for source in ("rotator.py", "providers.py", "oai_compat.py", "pricing.py", "quota_rate.py", "statefile.py",
-                       "deploy/claude_rotate_admin.py", "deploy/systemd_runner.py"):
+        for source in ("rotator.py", "providers.py", "api_key_config.py", "oai_compat.py", "pricing.py",
+                       "quota_rate.py", "statefile.py", "deploy/claude_rotate_admin.py", "deploy/systemd_runner.py"):
             shutil.copy(ROOT / source, release / source)
         unit = f.prefix / "etc/systemd/system/claude-rotate.service"
         old_unit = UNIT_LINE + "# previous unit\n"
