@@ -23,8 +23,9 @@ Rules of the road:
 
 - The key is **personal to that device**. Don't share it, don't commit it,
   don't reuse it on a second machine — ask for another key instead.
-- If a machine is lost or the key leaks, tell the admin — revocation is
-  instant and only affects that device.
+- If a machine is lost or the key leaks, tell the admin. Revocation takes effect
+  at once; it restarts the gateway, which drops every device's open connections,
+  so other devices reconnect and retry.
 
 ## For the admin
 

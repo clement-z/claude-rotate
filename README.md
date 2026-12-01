@@ -1150,10 +1150,11 @@ Stated plainly, in the same spirit as the [comparison](#comparison-with-similar-
   in the journal and `/rotate/status` `storage_errors`; requests continue, so
   audit/state persistence can be lost until storage is repaired.
 - **What to back up.** Keep a protected backup of `tokens/` and `config.json`
-  (under `/etc/claude-rotate/` on Debian) and of the state directory's private
-  `credentials/` subdirectory if you use OpenAI. On Debian, back up
-  `/var/lib/claude-rotate/credentials/` for the Sign in with ChatGPT and Codex
-  logins. The proxy can rebuild quota state from upstream responses if
+  (under `/etc/claude-rotate/` on Debian). Skip the state directory's
+  `credentials/`: the proxy rotates the ChatGPT and Codex refresh tokens at every
+  refresh, so a restored copy holds a spent token. After a restore, sign in again
+  (`siwc_login.py`, and `codex login` for images) and install the result with
+  `claude-rotate-admin install-credential`. The proxy can rebuild quota state from upstream responses if
   `state.json` is lost, but the events history goes with it.
   `logs/` and `usage_history.json` are disposable analytics.
   `device_usage.json` is rebuilt from `logs/` if lost,
@@ -1374,7 +1375,7 @@ Load-bearing implementation facts (each was verified empirically — keep them):
 
 Roadmap, in intended order:
 
-- [x] **Tests.** `python3 tests/run_all.py` — 101 offline checks, no network
+- [x] **Tests.** `python3 tests/run_all.py` — the offline suite, no network
       (needs a valid `config.json` to import the module):
       `test_rotator.py` switch logic (consume-first ordering, burst-vs-quota
       429, cooldown, hysteresis, hold/exhausted verdicts, window-reset
@@ -1399,9 +1400,9 @@ Roadmap, in intended order:
       hold). The transparent proxy relays the upstream 429. A strict pin
       relays the first upstream 429 on either endpoint.
 - [x] **Webhook alerts** with JSON and ntfy delivery for [health transitions](#webhook-alerts).
-- [ ] **In-process audit rotation** — roll `logs/audit.jsonl` past a size/age
-      threshold so the Operations section's cron recipe becomes unnecessary,
-      and stop re-reading the whole file per stats call (seek from the tail).
+- [x] **In-process audit rotation.** The audit file rotates by size with
+      backups, and analytics read it incrementally from the last offset (see
+      [Operations](#operations)).
 - [ ] **Dockerfile** (+ compose example) — also enables running as a sidecar
       next to a router in k8s; tokens mounted as secrets.
 - [ ] **Hot config reload** (`SIGHUP` or mtime check) so `add-account` /

@@ -116,9 +116,11 @@ modes above and restarts the service. Do not run `setup.sh` inside
 `/etc/claude-rotate`: its `0600`/`0700` modes make the files unreadable to the
 service account. Relative token paths such as `tokens/acct-1.token` resolve
 against `/etc/claude-rotate`, the directory of the selected config, not the code
-directory. Keep a protected backup of `/etc/claude-rotate` and, if you use
-OpenAI, `/var/lib/claude-rotate/credentials/` for the Sign in with ChatGPT and
-Codex logins. Keep secrets and state outside the release tree and source control.
+directory. Keep a protected backup of `/etc/claude-rotate` (config and account
+tokens). Do not rely on a copy of `/var/lib/claude-rotate/credentials/`: the
+gateway rotates the ChatGPT and Codex refresh tokens at every refresh, so a
+restored copy holds a spent token. After a restore, sign in again and install the
+new credential with `claude-rotate-admin install-credential`. Keep secrets and state outside the release tree and source control.
 Renew an expired or revoked token with `claude-rotate-admin add-token NAME` for
 the existing account. It replaces the token file and restarts the service.
 
@@ -533,6 +535,15 @@ back by stopping, switching `current` to the previous release, restoring the
 compatible unit/config if needed, daemon-reloading after unit changes, and
 starting again. State/config format compatibility must be checked for each
 release.
+
+A release directory does not contain its unit. Until an upgrade made by
+`install.sh` activates, `/opt/claude-rotate/rollback` names the release that ran
+before it and `/opt/claude-rotate/rollback.service` holds that release's unit;
+the installer prints the exact commands when an upgrade fails. Once an upgrade
+activates, both are removed, so for a later rollback across a unit change keep
+your own copy of `/etc/systemd/system/claude-rotate.service` from before the
+upgrade, or take the unit from the matching source checkout
+(`deploy/claude-rotate.service`).
 
 Rolling back to a release from before provider support: such a release refuses
 object-form device entries (`{"key": ..., "providers": [...]}`) and stays in
