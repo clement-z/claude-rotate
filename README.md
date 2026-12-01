@@ -767,7 +767,8 @@ The gateway preserves upstream response model names and records
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
 Configured aliases work with cached catalogs across restarts. If an upstream
 catalog lists a configured slug as a real model, the gateway reserves that slug
-for upstream and saves the collision in the provider's catalog state.
+for upstream and saves the collision in the provider's catalog state. The
+reservation ends when no upstream catalog has listed the slug for 7 days.
 
 To verify in a team on the gateway route, run this command and note the
 `thread_id` and the reply `ok`:

@@ -364,6 +364,14 @@ class QuotaHistory:
         return out
 
 
+RESERVED_SLUG_S = 7 * 86400
+
+
+def catalog_hour() -> int:
+    # Hour granularity: the saved catalog state changes at most hourly.
+    return int(time.time()) // 3600 * 3600
+
+
 class OpenAISiwc:
     kind = "openai-siwc"
     upstream = SIWC_API
@@ -375,7 +383,9 @@ class OpenAISiwc:
         self.name, self.prefix = name, spec["prefix"]
         self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         self.catalog_path = state_dir / f"model_variants.{name}.json"
-        self.model_collisions: set[str] = set()
+        # Variant slugs an upstream catalog listed as real models, with the hour each
+        # was last listed. They stay reserved for upstream until RESERVED_SLUG_S pass.
+        self.model_collisions: dict[str, int] = {}
         self.advertised_variants: set[str] = set()
         self._saved_catalog = self.load_variant_catalog()
         self.catalog_etags: dict[str, str] = {}
@@ -399,9 +409,15 @@ class OpenAISiwc:
             try:
                 saved = json.loads(self.catalog_path.read_text())
                 if isinstance(saved, dict):
-                    for field, names in (("real", self.model_collisions), ("advertised", self.advertised_variants)):
-                        if isinstance(values := saved.get(field), list):
-                            names.update(value for value in values if isinstance(value, str) and MODEL_SLUG.fullmatch(value))
+                    real, advertised = saved.get("real"), saved.get("advertised")
+                    if isinstance(real, list):  # saved before reserved slugs were released
+                        real = {slug: catalog_hour() for slug in real if isinstance(slug, str)}
+                    if isinstance(real, dict):
+                        self.model_collisions.update((slug, seen) for slug, seen in real.items()
+                                                     if MODEL_SLUG.fullmatch(slug) and type(seen) is int)
+                    if isinstance(advertised, list):
+                        self.advertised_variants.update(slug for slug in advertised
+                                                        if isinstance(slug, str) and MODEL_SLUG.fullmatch(slug))
                     return saved
             except FileNotFoundError:
                 pass
@@ -412,7 +428,7 @@ class OpenAISiwc:
     def remember_variant_catalog(self, advertised) -> None:
         self.advertised_variants.update(advertised)
         self.advertised_variants.difference_update(self.model_collisions)
-        state = {"real": sorted(self.model_collisions), "advertised": sorted(self.advertised_variants)}
+        state = {"real": dict(sorted(self.model_collisions.items())), "advertised": sorted(self.advertised_variants)}
         if state != self._saved_catalog:
             write_private(self.catalog_path, json.dumps(state) + "\n")
             self._saved_catalog = state
@@ -429,9 +445,13 @@ class OpenAISiwc:
             return {}
         bases = {entry["slug"]: entry for entry in models
                  if isinstance(entry, dict) and isinstance(entry.get("slug"), str)}
-        # Catalogs can differ by client version. Once known to be real, a slug
-        # stays reserved for upstream even when a later catalog omits it.
-        self.model_collisions.update(bases.keys() & self.model_variants.keys())
+        # Catalogs can differ by client version. A slug known to be real stays
+        # reserved for upstream until no catalog has listed it for RESERVED_SLUG_S.
+        now = catalog_hour()
+        self.model_collisions.update(dict.fromkeys(bases.keys() & self.model_variants.keys(), now))
+        for slug, seen in list(self.model_collisions.items()):
+            if now - seen > RESERVED_SLUG_S:
+                del self.model_collisions[slug]
         added = {}
         windows = set()
         for slug, variant in self.model_variants.items():

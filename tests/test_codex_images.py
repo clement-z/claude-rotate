@@ -870,6 +870,24 @@ async def variant_collision():
         check("restart retains an observed real slug without fetching another catalog",
               r.status_code == 200 and siwc["draw"].calls[-1].content == body
               and "model_variant" not in one(new))
+    for days, released in ((6, False), (8, True)):
+        DRAW.model_collisions[slug] = int(time.time()) - days * 86400
+        with patch.object(siwc["draw"], "answer", lambda _: httpx.Response(200, json={"models": [base]})):
+            r, _ = await call("GET", "/draw/v1/models")
+        r2, new = await call("POST", "/draw/v1/responses", content=body)
+        slugs = [entry["slug"] for entry in r.json()["models"]]
+        check(f"a reserved slug absent from upstream catalogs for {days} days is "
+              + ("released" if released else "still reserved"),
+              r.status_code == r2.status_code == 200 and (slug in slugs) == released
+              and json.loads(siwc["draw"].calls[-1].content)["model"] == ("gpt-6.2-astra" if released else slug)
+              and (one(new).get("model_variant") == slug) == released)
+    saved = json.loads(DRAW.catalog_path.read_text())
+    check("a released slug leaves the saved catalog state", slug not in saved["real"])
+    legacy = Path(tempfile.mkdtemp(dir=tmp))
+    (legacy / DRAW.catalog_path.name).write_text(json.dumps({"real": [slug], "advertised": []}))
+    old = P.OpenAISiwc("draw", R.CFG["providers"]["draw"] | {"prefix": "/draw"}, legacy)
+    async with old.client, old.auth:
+        check("reserved slugs saved as a list before release times still load", slug in old.model_collisions)
 
 
 async def variant_restart():
