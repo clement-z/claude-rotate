@@ -974,6 +974,23 @@ async def large_variant_payloads():
               and R.LARGE_BODIES.held == 0)
 
 
+async def variant_base_metadata():
+    base = {"slug": "gpt-6.2-astra"}
+    for fields in ({"display_name": "Astra"}, {"max_context_window": 872000},
+                   {"max_context_window": 872000, "display_name": " "},
+                   {"max_context_window": True, "display_name": "Astra"}):
+        raw = js({"models": [base | fields]})
+        with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw)):
+            r, _ = await call("GET", "/openai/v1/models")
+        check(f"base entries with incomplete variant metadata {fields!r} pass through unchanged",
+              r.status_code == 200 and r.content == raw)
+        payload = js({"model": "gpt-6.2-astra-600k"})
+        r, new = await call("POST", "/openai/v1/responses", content=payload)
+        check("a skipped variant has no active request mapping",
+              r.status_code == 200 and siwc["openai"].calls[-1].content == payload
+              and "model_variant" not in one(new))
+
+
 async def main():
     global C
     now = time.time()
@@ -991,6 +1008,7 @@ async def main():
     await variant_catalog_head()
     await variant_etag()
     await large_variant_payloads()
+    await variant_base_metadata()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

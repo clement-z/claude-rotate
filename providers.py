@@ -400,7 +400,7 @@ class OpenAISiwc:
             if base is None or slug in self.model_collisions:
                 continue
             ceiling, name = base.get("max_context_window"), base.get("display_name")
-            if type(ceiling) is not int or ceiling <= 0 or not isinstance(name, str):
+            if type(ceiling) is not int or ceiling <= 0 or not isinstance(name, str) or not name.strip():
                 continue
             window = variant["context_window"]
             window = ceiling if window == "max" else min(window, ceiling)

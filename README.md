@@ -754,8 +754,10 @@ Use unique slugs reserved for the gateway and set `base` to an upstream model.
 `max_context_window`, or `"max"` to use that ceiling. The gateway appends
 `display_suffix` verbatim to the base display name. Slugs and display suffixes
 stay fixed as the upstream ceiling changes. If two variants of one base give
-the same usable window, the first configured variant is advertised. The gateway sends the base model in
-upstream JSON requests, preserves upstream response model names, and records
+the same usable window, the first configured variant is advertised. A base
+without a positive integer `max_context_window` or a nonblank `display_name`
+stays in the catalog without any variants. The gateway sends the base model
+in upstream JSON requests, preserves upstream response model names, and records
 `model` and `model_variant` in the audit log. Usage totals group by base model,
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
 Request aliases come from the latest catalog served by this gateway process.
