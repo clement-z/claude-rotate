@@ -62,7 +62,7 @@ def link_current(target):
     return setup
 
 
-def upgrade_case(name, *, invalid_config):
+def upgrade_case(name, *, problem):
     f = Fixture()
     try:
         opt = f.prefix / "opt/claude-rotate"
@@ -77,26 +77,28 @@ def upgrade_case(name, *, invalid_config):
         python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         python.chmod(0o700)
         for source in ("rotator.py", "providers.py", "oai_compat.py", "pricing.py", "quota_rate.py",
-                       "deploy/claude_rotate_admin.py"):
+                       "deploy/claude_rotate_admin.py", "deploy/systemd_runner.py"):
             shutil.copy(ROOT / source, release / source)
         unit = f.prefix / "etc/systemd/system/claude-rotate.service"
         old_unit = UNIT_LINE + "# previous unit\n"
         unit.write_text(old_unit)
-        (f.etc / "fake-account").write_text("fake")
+        if problem != "missing-token":
+            (f.etc / "fake-account").write_text("fake")
         f.config.write_text(json.dumps({
-            "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if invalid_config else 1}],
+            "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if problem == "config" else 1}],
             "devices": {"fixture": "fake-device"},
         }))
+        if problem == "drop-in":
+            drop_ins = unit.with_suffix(".service.d")
+            drop_ins.mkdir()
+            (drop_ins / "override.conf").write_text("[Service]\nEnvironment=CLAUDE_ROTATE_MAX_REQUEST_BYTES=broken\n")
         stubs = {
             "getent": "exit 0",
             "adduser": "exit 9",
             "sha256sum": '[ "$#" -ne 0 ] || cat >/dev/null\nprintf "%s\\n" cccccccccccc',
             "chown": "exit 0",
-            "runuser": '[ "$1 $2 $3" = "-u claude-rotate --" ] || exit 9\n'
-                       f'readlink "$CLAUDE_ROTATE_PREFIX/opt/claude-rotate/current" > "{f.fake / "check-current"}"\n'
-                       'shift 3\nexec "$@"',
         }
-        if not invalid_config:
+        if problem == "startup":
             previous = opt / "releases/recent"
             previous.mkdir()
             stubs["flock"] = f'ln -sfnT -- "{previous}" "{current}"\nexec /usr/bin/flock "$@"'
@@ -116,22 +118,71 @@ for arg in args:
 os.execv('/usr/bin/install', ['install', *safe])
 """)
         (f.bin / "install").chmod(0o700)
-        f.set_active(True)
+        (f.bin / "busctl").write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+if sys.argv[2] == 'call':
+    print(json.dumps({{'data': ['/unit']}}))
+else:
+    assert sys.argv[2] == 'get-property'
+    unit = pathlib.Path({str(unit)!r})
+    paths = [unit, *sorted(unit.with_suffix('.service.d').glob('*.conf'))]
+    env = {{}}
+    for path in paths:
+        for line in path.read_text().splitlines():
+            if line.startswith('Environment='):
+                k, v = line.removeprefix('Environment=').split('=', 1)
+                env[k] = v
+    env['CLAUDE_ROTATE_CONFIG'] = {str(f.config)!r}
+    options = [k + '=' + v for k, v in env.items()] if sys.argv[-1] == 'Environment' else []
+    print(json.dumps({{'data': options}}))
+""")
+        (f.bin / "systemd-run").write_text(f"""#!{sys.executable}
+import os, pathlib, shlex, sys
+assert '--uid=claude-rotate' in sys.argv
+env = {{}}
+args = iter(sys.argv[1:])
+for arg in args:
+    if arg.startswith('--property=EnvironmentFile='):
+        path = pathlib.Path(arg.split('=', 2)[2])
+        assert path.stat().st_mode & 0o777 == 0o600
+        env.update(item.split('=', 1) for item in shlex.split(path.read_text()))
+    elif not arg.startswith('--'):
+        break
+pathlib.Path({str(f.fake / 'check-current')!r}).write_text(os.readlink({str(current)!r}))
+os.execve(arg, [arg, *args], env)
+""")
+        (f.bin / "busctl").chmod(0o700)
+        (f.bin / "systemd-run").chmod(0o700)
+        f.set_active(problem != "missing-token")
         (f.fake / "fail-start").touch()
+        if problem == "interrupted":
+            mv = f.bin / "mv"
+            mv.write_text('#!/bin/sh\ncase "$*" in */.claude-rotate-admin.*) exit 1;; esac\nexec /usr/bin/mv "$@"\n')
+            mv.chmod(0o700)
+            first = subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env,
+                capture_output=True, text=True, timeout=30)
+            assert first.returncode == 1 and current.resolve() == previous, first
+            assert unit.with_suffix(".service.prev").read_text() == old_unit
+            mv.unlink()
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
                            capture_output=True, timeout=30)
-        if invalid_config:
-            assert r.returncode == 1 and "weight must be a number > 0" in r.stderr, r
+        errors = {"config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
+                  "missing-token": "configuration needs setup"}
+        if problem in errors:
+            assert r.returncode == 1 and errors[problem].lower() in r.stderr.lower(), r
             assert current.resolve() == previous and unit.read_text() == old_unit
-            assert not any(line.startswith(("daemon-reload", "restart")) for line in f.calls()), f.calls()
+            assert not any(line.startswith(("start", "restart")) for line in f.calls()), f.calls()
         else:
             assert r.returncode == 1 and "did not start" in r.stderr, r
             assert current.resolve() == release
             assert unit.with_suffix(".service.prev").read_text() == old_unit
             assert f"ln -sfnT -- {previous} {current}" in r.stderr
             assert f"{unit}.prev {unit}" in r.stderr
+            assert "systemd drop-ins" in r.stderr
             assert "restart claude-rotate.service" in f.calls()
-        assert (f.fake / "check-current").read_text().strip() == str(previous)
+        if problem != "missing-token":
+            assert (f.fake / "check-current").read_text().strip() == str(previous)
         print(f"ok   {name}")
     finally:
         f.cleanup()
@@ -185,8 +236,11 @@ def main():
         assert (outside / "sentinel").read_text() == "do not touch"
     finally:
         shutil.rmtree(outside, ignore_errors=True)
-    upgrade_case("invalid gateway config aborts the upgrade before switching current", invalid_config=True)
-    upgrade_case("failed start prints a rollback to the saved release and unit", invalid_config=False)
+    upgrade_case("invalid gateway config aborts the upgrade before switching current", problem="config")
+    upgrade_case("failed start prints a rollback to the saved release and unit", problem="startup")
+    upgrade_case("an invalid effective drop-in aborts the upgrade", problem="drop-in")
+    upgrade_case("a retry after an interrupted wrapper install retains the rollback unit", problem="interrupted")
+    upgrade_case("stopped installations with missing tokens keep their current release", problem="missing-token")
     print("install preflight checks passed")
 
 

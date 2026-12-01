@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 
 import uvicorn
@@ -123,5 +125,44 @@ def record_start_error(root, exc):
         print(f"warning: could not save startup error ({type(error).__name__})", file=sys.stderr)
 
 
+def check_unit_config():
+    root = Path(__file__).resolve().parent.parent
+    manager = "org.freedesktop.systemd1"
+
+    def property_value(*args):
+        data = subprocess.check_output(["busctl", "--json=short", *args], text=True)
+        return json.loads(data)["data"]
+
+    try:
+        path, = property_value("call", manager, "/org/freedesktop/systemd1", manager + ".Manager",
+                               "LoadUnit", "s", "claude-rotate.service")
+
+        def service_setting(name):
+            return property_value("get-property", manager, path, manager + ".Service", name)
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="claude-rotate-check-") as env:
+            for assignment in service_setting("Environment"):
+                name, value = assignment.split("=", 1)
+                value = value.replace("\\", "\\\\").replace('"', '\\"')
+                env.write(f'{name}="{value}"\n')
+            env.flush()
+            # Let systemd apply its normal file precedence and final environment removals.
+            properties = [f"EnvironmentFile={env.name}"]
+            properties.extend(f"EnvironmentFile={'-' if optional else ''}{file}"
+                              for file, optional in service_setting("EnvironmentFiles"))
+            for name in ("PassEnvironment", "UnsetEnvironment"):
+                properties.append(f"{name}=" + " ".join(json.dumps(item, ensure_ascii=False)
+                                                         for item in service_setting(name)))
+            return subprocess.call(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                                    "--uid=claude-rotate", f"--working-directory={root}",
+                                    "--property=RuntimeMaxSec=30s", *["--property=" + p for p in properties],
+                                    sys.executable, "-B", str(root / "rotator.py"), "--check-config"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        print("could not check the effective systemd service environment", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-unit"]:
+        sys.exit(check_unit_config())
     asyncio.run(run())

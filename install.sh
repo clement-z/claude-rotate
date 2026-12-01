@@ -202,32 +202,48 @@ case "$init_rc" in
     0|3) ;;
     *) die "configuration check failed (exit $init_rc); fix $ETC/config.json and rerun" ;;
 esac
-if [ "$init_rc" -eq 0 ]; then
-    # Match the unit's resource overrides without inheriting the caller's environment.
-    mapfile -t unit_limits < <(sed -n 's/^Environment=\(CLAUDE_ROTATE_[A-Z0-9_]*=[0-9][0-9]*\)$/\1/p' \
-        "$SRC/deploy/claude-rotate.service")
-    if ! runuser -u "$SERVICE_USER" -- env -i "CLAUDE_ROTATE_CONFIG=$ETC/config.json" "${unit_limits[@]}" \
-            "$release/.venv/bin/python" -B "$release/rotator.py" --check-config; then
-        die "gateway configuration check failed; fix $ETC/config.json and rerun"
-    fi
-elif [ -n "$current_target" ] && systemctl is-active --quiet claude-rotate.service; then
-    die "configuration needs setup; leaving the running release in place"
+if [ "$init_rc" -eq 3 ] && [ -n "$current_target" ]; then
+    die "configuration needs setup; leaving the current release in place"
 fi
 
 # --- unit, admin command, current symlink -------------------------------------------------------
-saved_unit=0
+saved_unit="$UNIT.prev"
+saved_for="$saved_unit.release"
+unit_changed=0
+had_unit=0
+if [ -f "$UNIT" ]; then had_unit=1; fi
+has_rollback_unit() {
+    [ -f "$saved_unit" ] && [ -f "$saved_for" ] && [ "$(cat -- "$saved_for")" = "$current_target" ]
+}
 if [ -f "$UNIT" ] && cmp -s -- "$SRC/deploy/claude-rotate.service" "$UNIT"; then
     say "unit already installed"
 else
-    if [ -f "$UNIT" ]; then
+    if [ "$had_unit" -eq 1 ] && ! has_rollback_unit; then
         unit_tmp=$(mktemp -- "${UNIT}.prev.XXXXXX")
         install -o root -g root -m 0644 -- "$UNIT" "$unit_tmp"
-        mv -Tf -- "$unit_tmp" "$UNIT.prev"
-        saved_unit=1
+        mv -Tf -- "$unit_tmp" "$saved_unit"
+        release_tmp=$(mktemp -- "${saved_for}.XXXXXX")
+        printf '%s\n' "$current_target" > "$release_tmp"
+        mv -Tf -- "$release_tmp" "$saved_for"
     fi
     install -o root -g root -m 0644 -- "$SRC/deploy/claude-rotate.service" "$UNIT"
+    unit_changed=1
     say "installed $UNIT"
 fi
+
+# Reload the candidate unit so the check sees its effective environment and drop-ins.
+if ! systemctl daemon-reload || { [ "$init_rc" -eq 0 ] && ! "$release/.venv/bin/python" -IB \
+        "$release/deploy/systemd_runner.py" --check-unit; }; then
+    if has_rollback_unit; then
+        install -o root -g root -m 0644 -- "$saved_unit" "$UNIT"
+        systemctl daemon-reload || say "could not reload the restored unit"
+    elif [ "$unit_changed" -eq 1 ] && [ "$had_unit" -eq 0 ]; then
+        rm -f -- "$UNIT"
+        systemctl daemon-reload || say "could not reload systemd after removing the candidate unit"
+    fi
+    die "gateway configuration check failed; check $ETC/config.json and systemd drop-ins, then rerun"
+fi
+
 install -d -o root -g root -m 0755 -- "$WRAPPER_DIR"
 wrapper_tmp=$(mktemp -- "$WRAPPER_DIR/.claude-rotate-admin.XXXXXX")
 cat > "$wrapper_tmp" <<EOF
@@ -254,13 +270,14 @@ if [ "$current_target" != "$release" ]; then
 fi
 
 rollback_hint() {
-    if [ -d "$current_target" ] && { [ "$current_target" != "$release" ] || [ "$saved_unit" -eq 1 ]; }; then
+    if [ -d "$current_target" ] && { [ "$current_target" != "$release" ] || has_rollback_unit; }; then
         echo "Rollback to the previous release:" >&2
         echo "  sudo systemctl stop claude-rotate.service" >&2
         printf '  sudo ln -sfnT -- %q %q\n' "$current_target" "$CURRENT" >&2
-        if [ "$saved_unit" -eq 1 ]; then
-            printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$UNIT.prev" "$UNIT" >&2
+        if has_rollback_unit; then
+            printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$saved_unit" "$UNIT" >&2
         fi
+        echo "  Review systemd drop-ins for compatibility: sudo systemctl cat claude-rotate.service" >&2
         echo "  sudo systemctl daemon-reload" >&2
         echo "  sudo systemctl start claude-rotate.service" >&2
     fi
@@ -273,11 +290,6 @@ if [ -z "$P" ] && command -v systemd-analyze >/dev/null 2>&1; then
         die "unit verification failed"
     fi
 fi
-if ! systemctl daemon-reload; then
-    rollback_hint
-    die "systemd daemon-reload failed"
-fi
-
 # --- activation -------------------------------------------------------------------------------
 set +e
 CLAUDE_ROTATE_PREFIX="$P" "$WRAPPER" activate

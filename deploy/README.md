@@ -23,14 +23,14 @@ instead), reuses or creates the `claude-rotate` system user, builds a root-owned
 release at `/opt/claude-rotate/releases/<id>` (`<id>` is derived from the source
 files, so identical source reuses its complete release and an interrupted build
 is rebuilt), creates `/etc/claude-rotate/config.json` with no accounts or devices
-or adopts an existing one (ownership and modes normalized, JSON validated),
-checks a complete configuration using the new gateway as the service user
-before switching `current`. It saves any unit it replaces as
-`claude-rotate.service.prev`, installs the unit and admin command, switches
-`current` atomically, verifies the unit, and runs `claude-rotate-admin activate`.
-When no enabled account token and device key exist yet, the unit is left
-disabled and stopped and the script prints `installed: setup needed`; otherwise
-the service is enabled and started, or restarted into the new release.
+or adopts an existing one (ownership and modes normalized, JSON validated).
+It saves any unit it replaces as `claude-rotate.service.prev`, reloads the new
+unit, and checks the configuration as the service user with the unit's
+environment, including drop-ins. Once the check passes, it installs the admin
+command, switches `current` atomically, verifies the unit, and activates the
+release. An incomplete configuration leaves an existing release in place. On
+a first install, the unit is left disabled and stopped and the script prints
+`installed: setup needed`.
 
 The release marker `.claude-rotate-release` identifies directories the installer
 built; `.claude-rotate-building` marks a build in progress. The active release is
@@ -429,8 +429,9 @@ following by hand, planning a short outage:
 new release and venv at a new final path, records resolved dependency versions
 in `installed-requirements.txt`, switches `current` atomically and restarts the
 service. If activation fails after the switch, the installer prints commands
-to restore the previous release and the unit it replaced. Never `git pull` or
-`pip install` into the active release. Update
+to restore the previous release and the unit it replaced. Review systemd
+drop-ins before starting the restored release. Never `git pull` or `pip install`
+into the active release. Update
 config separately with the admin command; restart is required for
 configuration/token changes.
 
