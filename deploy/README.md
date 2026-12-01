@@ -235,6 +235,14 @@ is sufficient as an emergency buffer, but heavy swapping makes streaming and the
 watchdog less reliable. Check RSS and restart counts under your actual workload
 before raising limits. The CPU limit is often the tighter constraint on a one-vCPU host.
 
+On an OpenAI provider without `"images": true`, the 4 MiB unit limit can reject
+requests under the `-828k` variant's token ceiling. At 828,400 usable tokens it
+allows about 5.06 bytes per token before JSON overhead. A request averaging six
+bytes per token already needs 4,970,400 bytes (about 4.74 MiB) before tool schemas,
+JSON escaping, or attachments. Size a systemd `CLAUDE_ROTATE_MAX_REQUEST_BYTES`
+override to the largest serialized body your workload sends. For example,
+8 MiB is `8388608` bytes. The token window alone does not bound the wire size.
+
 The 48-request admission limit covers the whole proxy request lifetime,
 including body receive, holding, and SSE streaming; admin routes are excluded.
 Every running agent holds about one request at a time. The runner's independent
