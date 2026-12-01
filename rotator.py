@@ -3866,13 +3866,33 @@ def request_model(request: Request, body: bytes) -> str | None:
     return None
 
 
-# Number values are never used, and large integers exceed int()'s digit limit.
-REQUEST_JSON = json.JSONDecoder(parse_int=JsonNumber, parse_constant=invalid_json_constant)
+class JsonShape:
+    """Stands for a parsed value that is never read, so a parse keeps no copy of it."""
+
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+
+JSON_OBJECT, JSON_ARRAY, JSON_NUMBER = JsonShape("object"), JsonShape("array"), JsonShape("number")
+# Objects and numbers collapse into shared markers while the C decoder runs, so a large
+# body never becomes a tree of Python objects; large integers would also exceed int()'s
+# digit limit.
+REQUEST_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
+                                parse_float=lambda _: JSON_NUMBER, parse_constant=invalid_json_constant)
 JSON_SPACE = json.decoder.WHITESPACE.match
 
 
+def json_shape(key: str, value):
+    # Keep model and type strings; of anything else only whether it was an object or array.
+    if key in ("model", "type") or value is JSON_OBJECT:
+        return value
+    return JSON_ARRAY if isinstance(value, list) else None
+
+
 def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]], int]:
-    """Members of the JSON object starting at text[idx] as (key, value, start, end) in
+    """Members of the JSON object starting at text[idx] as (key, shape, start, end) in
     document order, so a value can be replaced without re-encoding the rest, and the
     index after the object."""
     if text[idx:idx + 1] != "{":
@@ -3889,7 +3909,8 @@ def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]
             raise ValueError("expected ':' in a JSON object")
         start = JSON_SPACE(text, idx + 1).end()
         value, end = REQUEST_JSON.raw_decode(text, start)
-        members.append((key, value, start, end))
+        members.append((key, json_shape(key, value), start, end))
+        del value
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "}":
             return members, idx + 1
@@ -3898,17 +3919,19 @@ def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]
         idx = JSON_SPACE(text, idx + 1).end()
 
 
-def json_items(text: str, idx: int) -> list[tuple[object, int]]:
-    """Elements of the JSON array starting at text[idx]: (value, start)."""
-    items, idx = [], JSON_SPACE(text, idx + 1).end()
+def json_object_starts(text: str, idx: int) -> list[int]:
+    """Where the objects among the elements of the JSON array at text[idx] start."""
+    starts, idx = [], JSON_SPACE(text, idx + 1).end()
     if text[idx:idx + 1] == "]":
-        return items
+        return starts
     while True:
         value, end = REQUEST_JSON.raw_decode(text, idx)
-        items.append((value, idx))
+        if value is JSON_OBJECT:
+            starts.append(idx)
+        del value
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "]":
-            return items
+            return starts
         if text[idx:idx + 1] != ",":
             raise ValueError("expected ',' in a JSON array")
         idx = JSON_SPACE(text, idx + 1).end()
@@ -3938,7 +3961,7 @@ def model_holders(text: str, path: str):
     def descend(members, keys, kept):
         last = {key: i for i, (key, *_) in enumerate(members)}
         for i, (key, value, at, _) in enumerate(members):
-            if key == keys[0] and isinstance(value, dict):
+            if key == keys[0] and value is JSON_OBJECT:
                 inner, _ = json_members(text, at)
                 if len(keys) == 1:
                     yield inner, kept and last[key] == i
@@ -3950,13 +3973,18 @@ def model_holders(text: str, path: str):
     if path == "/v1/responses":
         last = {key: i for i, (key, *_) in enumerate(top)}
         for i, (key, value, at, _) in enumerate(top):
-            if key == "tools" and isinstance(value, list):
-                for tool, tool_at in json_items(text, at):
-                    if isinstance(tool, dict):
-                        members, _ = json_members(text, tool_at)
-                        types = [v for k, v, *_ in members if k == "type"]
-                        if types and types[-1] == "image_generation":
-                            yield members, last[key] == i
+            if key == "tools" and value is JSON_ARRAY:
+                for tool_at in json_object_starts(text, at):
+                    members, _ = json_members(text, tool_at)
+                    types = [v for k, v, *_ in members if k == "type"]
+                    if types and types[-1] == "image_generation":
+                        yield members, last[key] == i
+
+
+def utf8_length(text: str, start: int, end: int) -> int:
+    """Bytes of text[start:end] in UTF-8, encoded a slice at a time."""
+    return sum(len(text[at:min(at + (1 << 20), end)].encode("utf-8", "surrogatepass"))
+               for at in range(start, end, 1 << 20))
 
 
 def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: set):
@@ -3979,14 +4007,25 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
                 spans.append((start, end, base))
     if not spans:
         return None, model, primary_base
-    pieces, done = [], 0
-    for start, end, base in sorted(spans):
-        pieces += (text[done:start], json.encoder.encode_basestring(base))
+    spans.sort()
+    if encoding != "utf-8":
+        # A BOM or a UTF-16/32 body: send UTF-8, with lone surrogates as JSON escapes.
+        pieces, done = [], 0
+        for start, end, base in spans:
+            pieces += (text[done:start], json.encoder.encode_basestring(base))
+            done = end
+        pieces.append(text[done:])
+        return "".join(pieces).encode("utf-8", "backslashreplace"), model, primary_base
+    # Splice the original bytes, so the only new copy is the payload itself.
+    ascii_only, wire = body.isascii(), memoryview(body)
+    pieces, done, offset = [], 0, 0
+    for start, end, base in spans:
+        head = start - done if ascii_only else utf8_length(text, done, start)
+        pieces += (wire[offset:offset + head], json.encoder.encode_basestring(base).encode())
+        offset += head + (end - start if ascii_only else utf8_length(text, start, end))
         done = end
-    pieces.append(text[done:])
-    # Lone surrogates come from escapes or a UTF-16/32 body; keep them valid JSON.
-    errors = "surrogatepass" if encoding == "utf-8" else "backslashreplace"
-    return "".join(pieces).encode("utf-8", errors), model, primary_base
+    pieces.append(wire[offset:])
+    return b"".join(pieces), model, primary_base
 
 
 def variant_slug_named(body: bytes, aliases) -> bool:
@@ -4015,18 +4054,16 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
         args = (body, unquote(path), dict(prov.model_variants), set(prov.model_collisions))
         try:
             if large:
-                # The C decoder holds the GIL, so a thread alone does not free the loop:
-                # one large parse at a time, with scratch for the decoded JSON text (up to
-                # four bytes per char) and the spliced text and bytes.
+                # The C decoder holds the GIL, so a thread alone does not free the loop.
+                # One large parse runs at a time, which also bounds its memory: about
+                # twice the body for text and images, more for many tiny values.
                 async with LARGE_PARSE:
-                    scratch = LARGE_BODIES.take(6 * len(body), scratch=True)
                     parse = asyncio.ensure_future(asyncio.to_thread(rewrite_variant_models, *args))
                     try:
                         result = await asyncio.shield(parse)
                     finally:
-                        # A cancelled request leaves its thread running: hold both until it ends.
+                        # A cancelled request leaves its thread running: hold the slot until it ends.
                         await asyncio.wait((parse,))
-                        scratch.release()
                         parse.exception()  # retrieved, so an abandoned parse logs nothing
             else:
                 result = rewrite_variant_models(*args)

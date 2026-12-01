@@ -759,8 +759,9 @@ without a positive integer `max_context_window` or a nonblank `display_name`
 stays in the catalog without any variants. In upstream JSON requests the gateway
 replaces the variant slug with the base model and keeps every other byte of the
 body. A request that may name a variant but nests too deeply to parse gets 413.
-Bodies over 64 KiB are parsed one at a time, and each parse reserves six times
-the body size under `max_image_bytes_in_flight` (503 when that is full).
+Bodies over 64 KiB are parsed one at a time, outside `max_image_bytes_in_flight`.
+A parse takes about twice the body size in memory, three times for non-ASCII
+text, and up to about ten times for an array of millions of short strings.
 The gateway decodes gzip and deflate bodies to map a variant and forwards other
 encodings as received, so a variant in a zstd or brotli body reaches upstream
 and fails there as an unknown model.

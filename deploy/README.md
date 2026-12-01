@@ -227,7 +227,8 @@ body (up to the 4 MiB limit) until its stream ends, so 48 requests can hold up t
 192 MiB of bodies on top of the process; typical Claude Code bodies are much
 smaller. Under a provider with `"images": true` a body may reach
 `max_image_request_bytes` (32 MiB, set in `config.json`), and the bodies above
-4 MiB held at once are capped by `max_image_bytes_in_flight` (256 MiB), so the
+4 MiB held at once are capped by `max_image_bytes_in_flight` (256 MiB). One
+model variant rewrite at a time adds about two to three times its body, so the
 worst case stays inside the 768M limit. Codex web search uses the ordinary
 request limit. With `"images": true`, it buffers Codex login replies up to
 4 MiB or the configured response limit, whichever is lower. Existing swap
