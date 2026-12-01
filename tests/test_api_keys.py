@@ -94,9 +94,11 @@ def answer(req):
             return httpx.Response(status, headers=headers | {"content-type": "text/event-stream"},
                                   stream=EchoedError(f"data: rejected Bearer {key}\n\n"))
         if req.headers["x-mock-echo-key"] == "partial":
-            return httpx.Response(status, headers={"www-authenticate": f'Bearer error="key ...{key[-7:]}"'},
+            return httpx.Response(status, headers={"www-authenticate": f'Bearer error="key ...{key[-7:]}"',
+                                                   "x-error-key": f"{key[:9]}***{key[-4:]}"},
                                   json={"error": f"Incorrect API key provided: {key[:5]}{'*' * 20}{key[-6:]}. "
-                                                 f"Not a marker: ...{key[-3:]}, {key[-6:]}"})
+                                                 f"Not a marker: ...{key[-3:]}, {key[-6:]}, {key[:3]}***, "
+                                                 f"{key[1:6]}***"})
         return httpx.Response(status, headers=headers, json={"error": f"rejected Bearer {key}"})
     if req.url.host == "api.anthropic.com":
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
@@ -259,9 +261,11 @@ async def main():
         response = await client.post("/openai/v1/responses", content=body,
                                      headers=headers | {"x-mock-echo-key": "partial"})
         key = seen[-1].headers["authorization"].removeprefix("Bearer ")
-        assert response.json()["error"] == (f"Incorrect API key provided: {key[:5]}{'*' * 20}[redacted]. "
-                                            f"Not a marker: ...{key[-3:]}, {key[-6:]}"), response.text
+        assert response.json()["error"] == (f"Incorrect API key provided: [redacted]{'*' * 20}[redacted]. "
+                                            f"Not a marker: ...{key[-3:]}, {key[-6:]}, {key[:3]}***, "
+                                            f"{key[1:6]}***"), response.text
         assert response.headers["www-authenticate"] == 'Bearer error="key ...[redacted]"'
+        assert response.headers["x-error-key"] == "[redacted]***[redacted]"
         before = len(seen)
         response = await client.post("/openai/v1/responses", content=body,
                                      headers={"authorization": "Bearer fake-unavailable-key"})

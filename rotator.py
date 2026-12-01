@@ -4158,21 +4158,32 @@ REDACTION_MARKS = {str: re.compile(REDACTION_MARK), bytes: re.compile(REDACTION_
 
 
 def mask_key_echo(text, secret, redaction):
-    """Mask the key, and a tail of 4 or more of its last characters that follows a
-    redaction marker, as in a provider's "sk-...abcd" or "sk-****abcd". A tail
-    without a marker is left alone: it cannot be told apart from other text."""
+    """Mask the key, and the parts of it a provider shows around a redaction marker:
+    a run of 4 or more of its first characters right before the marker and of its
+    last characters right after it, as in "sk-AbCd...wxyz" or "sk-****wxyz". Such a
+    run without a marker is left alone: it cannot be told apart from other text."""
     text = text.replace(secret, redaction)
     pieces, done = [], 0
     for mark in REDACTION_MARKS[type(text)].finditer(text):
-        at = mark.end()
-        if mark.start() < done or len(head := text[at:at + 4]) < 4:
+        start, at = mark.span()
+        if start < done:
             continue
-        i = secret.find(head)
-        while i != -1 and not text.startswith(secret[i:], at):
-            i = secret.find(head, i + 1)
-        if i != -1:
-            pieces += (text[done:at], redaction)
-            done = at + len(secret) - i
+        # Longest start of the key that ends right before the marker.
+        if start - done >= 4:
+            i = secret.rfind(text[start - 4:start])
+            while i != -1 and (i + 4 > start - done or not text.startswith(secret[:i + 4], start - i - 4)):
+                i = secret.rfind(text[start - 4:start], 0, i + 3)
+            if i != -1:
+                pieces += (text[done:start - i - 4], redaction)
+                done = start
+        # Longest end of the key that starts right after it.
+        if len(head := text[at:at + 4]) == 4:
+            i = secret.find(head)
+            while i != -1 and not text.startswith(secret[i:], at):
+                i = secret.find(head, i + 1)
+            if i != -1:
+                pieces += (text[done:at], redaction)
+                done = at + len(secret) - i
     pieces.append(text[done:])
     return text[:0].join(pieces)
 
