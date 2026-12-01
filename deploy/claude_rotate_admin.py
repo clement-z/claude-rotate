@@ -1589,8 +1589,10 @@ def cmd_status(args) -> int:
     for name, bill in report["provider_billing"].items():
         out(diagnostic_text(f"  provider {name}: configured plan {bill['plan']}, ${bill['price']:g}/mo"))
     if live:
-        errors = live.get("storage_errors") or {}
-        out("live /rotate/status: reachable; storage_errors: " + (json.dumps(errors) if errors else "none"))
+        errors = [f"{entry_text(op, 64)} {entry['count']} failures, last {fmt_time(state_number(entry.get('last_failure')))}"
+                  for op, entry in object_fields(live.get("storage_errors")).items()
+                  if isinstance(entry, dict) and type(entry.get("count")) is int]
+        out("live /rotate/status: reachable; storage errors: " + ("; ".join(errors) if errors else "none"))
         for name, p in (live.get("providers") or {}).items():
             if isinstance(p, dict):
                 out(f"  provider {name} ({p.get('kind')}, {p.get('prefix')}): {p.get('state')}"

@@ -366,6 +366,7 @@ STORAGE_ERRORS: dict = {}
 STORAGE_ERRORS_PATH = STATE_PATH.with_name("storage_errors.json")
 STORAGE_ERRORS_DIRTY = False
 MAX_STORAGE_ERRORS = 32
+STORAGE_ERROR_MAX_AGE_S = 7 * 86400  # history older than this is dropped
 
 
 def storage_error(operation: str, error: Exception) -> None:
@@ -402,12 +403,18 @@ def load_storage_errors() -> None:
     valid = {key: {field: value[field] for field in ("count", "last_failure", "last_warning")}
              for key, value in table.items() if re.fullmatch(r"[a-z_][a-z0-9_]{0,63}", key)
              and isinstance(value, dict) and type(value.get("count")) is int and value["count"] > 0
-             and all(providers.number(value.get(field)) for field in ("last_failure", "last_warning"))}
+             and all(providers.number(value.get(field)) for field in ("last_failure", "last_warning"))
+             and time.time() - value["last_failure"] < STORAGE_ERROR_MAX_AGE_S}
     STORAGE_ERRORS.update(sorted(valid.items(), key=lambda item: item[1]["last_failure"])[-MAX_STORAGE_ERRORS:])
 
 
 def save_storage_errors() -> None:
     global STORAGE_ERRORS_DIRTY
+    now = time.time()
+    for operation in [op for op, entry in STORAGE_ERRORS.items()
+                      if now - entry["last_failure"] >= STORAGE_ERROR_MAX_AGE_S]:
+        del STORAGE_ERRORS[operation]
+        STORAGE_ERRORS_DIRTY = True
     if not STORAGE_ERRORS_DIRTY:
         return
     try:

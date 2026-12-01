@@ -356,7 +356,7 @@ def test_status_live_query_uses_header(f):
     original_config = f.config.read_bytes()
     original_state = f.state.read_bytes() if f.state.exists() else None
     live_payload = {"active_account": active["default"], "active_by_family": active,
-                    "storage_errors": {"state_write": {"count": 3}},
+                    "storage_errors": {"state_write": {"count": 3, "last_failure": now - 60}},
                     "accounts": {"acct-1": {"claims": live_claims, "eligible_by_family": available, "last_seen": now}},
                     "device_pins": {device: {"account_pin": None, "source": "runtime"}}}
 
@@ -398,9 +398,11 @@ def test_status_live_query_uses_header(f):
         assert disk["claims"]["5h"]["freshness"] == "awaiting_reading" and TOKEN not in r.stdout
         assert report["device_pins"][device] == {"account_pin": pin, "source": "config"}
         assert report["live"]["device_pins"][device] == {"account_pin": None, "source": "runtime"}
-        assert report["live"]["storage_errors"] == {"state_write": {"count": 3}}
+        assert report["live"]["storage_errors"] == {"state_write": {"count": 3, "last_failure": now - 60}}
         human = f.run("status")
-        assert "storage_errors" in human.stdout and seen["auth"][7:] not in human.stdout
+        assert seen["auth"][7:] not in human.stdout
+        assert f"storage errors: state_write 3 failures, last {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now - 60))}" in human.stdout, \
+            human.stdout
         for text in (human.stdout, offline.stdout):
             assert "default acct-1, fable acct-2" in text
             assert "    7d: 42% used, resets in 60 min" in text

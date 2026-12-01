@@ -118,21 +118,38 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(blocks["fable"].get("quota"))
             self.assertNotIn("quota", blocks["default"])
 
+    def test_storage_errors_expire_after_a_week(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "storage_errors.json"
+            now = time.time()
+            old = {"count": 1, "last_failure": now - 8 * 86400, "last_warning": now - 8 * 86400}
+            new = {"count": 2, "last_failure": now - 60, "last_warning": now - 60}
+            with patch.multiple(R, STORAGE_ERRORS={"old_op": dict(old), "new_op": dict(new)},
+                                STORAGE_ERRORS_DIRTY=False, STORAGE_ERRORS_PATH=path):
+                R.save_storage_errors()
+                self.assertEqual(set(R.STORAGE_ERRORS), {"new_op"})
+                self.assertEqual(set(json.loads(path.read_text())), {"new_op"})
+            path.write_text(json.dumps({"old_op": old, "new_op": new}))
+            with patch.multiple(R, STORAGE_ERRORS={}, STORAGE_ERRORS_PATH=path):
+                R.load_storage_errors()
+                self.assertEqual(set(R.STORAGE_ERRORS), {"new_op"})
+
     def test_recent_storage_errors_are_bounded_and_survive_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"
             with patch.multiple(R, STORAGE_ERRORS={}, STORAGE_ERRORS_DIRTY=False,
                                 STORAGE_ERRORS_PATH=Path(tmp) / "storage_errors.json", create=True), \
                     redirect_stderr(io.StringIO()):
+                base = int(time.time()) - 100
                 for i in range(40):
-                    with patch.object(R.time, "time", return_value=1000 + i):
+                    with patch.object(R.time, "time", return_value=base + i):
                         R.storage_error(f"example_{i}", OSError())
                 R.save_storage_errors()
                 R.STORAGE_ERRORS.clear()
             result = subprocess.run(
                 [sys.executable, "-c",
                  "import rotator as r; assert len(r.STORAGE_ERRORS) == 32;"
-                 "assert r.STORAGE_ERRORS['example_39']['last_failure'] == 1039;"
+                 f"assert r.STORAGE_ERRORS['example_39']['last_failure'] == {base + 39};"
                  "assert 'example_0' not in r.STORAGE_ERRORS"],
                 cwd=ROOT, env=dict(os.environ, CLAUDE_ROTATE_STATE=str(state),
                                    CLAUDE_ROTATE_AUDIT=str(state.with_suffix(".log"))),

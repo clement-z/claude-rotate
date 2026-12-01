@@ -1107,7 +1107,9 @@ only when delivery starts failing and when it recovers. Open alerts are saved in
 `open_alerts.json` next to `state.json`: after a restart, a condition that is
 still active is not sent again, and one that ended is sent as `cleared`.
 Storage error history keeps the last 32 failing operations in
-`storage_errors.json` next to `state.json` so counts survive a restart.
+`storage_errors.json` next to `state.json` so counts survive a restart. An
+operation that has not failed for seven days is dropped.
+`claude-rotate-admin status` shows each one with its count and last failure time.
 
 ## Comparison with similar projects
 
