@@ -52,6 +52,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, unquote_plus
 
 import httpx
+import simplejson
 import uvicorn
 from backports import zstd
 from fastapi import FastAPI, HTTPException, Request
@@ -2018,9 +2019,26 @@ async def bounded_response(upstream: httpx.Response, limit: int | None = None) -
     return bytes(body)
 
 
+def model_json_int(value: str):
+    try:
+        return int(value)
+    except ValueError:
+        return simplejson.RawJSON(value)
+
+
+def invalid_json_constant(value: str):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def load_model_json(body: bytes):
+    # Match the JSON grammar, but keep numbers that cannot round-trip through float or int.
+    return json.loads(body, parse_float=simplejson.RawJSON, parse_int=model_json_int,
+                      parse_constant=invalid_json_constant)
+
+
 def encode_catalog(data: dict) -> bytes:
     body = bytearray()
-    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(data):
+    for chunk in simplejson.JSONEncoder(separators=(",", ":")).iterencode(data):
         encoded = chunk.encode()
         if len(body) + len(encoded) > MAX_RESPONSE_BYTES:
             raise HTTPException(status_code=502, detail="rewritten model catalog is too large")
@@ -3740,7 +3758,7 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
     model = None
     if body:
         try:
-            data = json.loads(body)
+            data = load_model_json(body)
             changed = False
             primary_base = None
             for holder in model_fields(data, unquote(path)) if isinstance(data, dict) else ():
@@ -3754,7 +3772,8 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
                     holder["model"] = base
                     changed = True
             if changed:
-                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+                payload = simplejson.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8", "backslashreplace")
                 return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
         except (ValueError, RecursionError):
             pass
@@ -3959,7 +3978,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
     aliases = {}
     try:
-        data = json.loads(content)
+        data = load_model_json(content) if catalog else json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
         if catalog and (aliases := prov.add_model_variants(data)):
             content = encode_catalog(data)

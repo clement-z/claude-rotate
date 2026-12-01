@@ -895,6 +895,22 @@ async def nested_variants():
           and one(new).get("model") == "gpt-6.2-sol" and "model_variant" not in one(new))
 
 
+async def variant_numbers():
+    numbers = (b"1e400", b"-3.141592653589793238462643383", b"1.2E-00009", b"8" * 4500)
+    field = b'"numbers":[' + b",".join(numbers) + b"]"
+    model = b'{"slug":"gpt-6.2-astra","display_name":"Astra","max_context_window":872000,' + field + b"}"
+    raw = b'{"models":[' + model + b"]}"
+    with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw)):
+        r, _ = await call("GET", "/openai/v1/models")
+    check("rewritten catalog preserves all JSON numbers in the base and its variants",
+          r.status_code == 200 and r.content.count(field) == 3 and b"Infinity" not in r.content)
+    body = b'{"model":"gpt-6.2-astra-600k",' + field + b"}"
+    r, _ = await call("POST", "/openai/v1/responses", content=body)
+    check("rewritten requests preserve arbitrary-precision numbers and exponents",
+          r.status_code == 200 and siwc["openai"].calls[-1].content
+          == b'{"model":"gpt-6.2-astra",' + field + b"}")
+
+
 async def main():
     global C
     now = time.time()
@@ -908,6 +924,7 @@ async def main():
     await compressed_variants()
     await catalog_size_limit()
     await nested_variants()
+    await variant_numbers()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
