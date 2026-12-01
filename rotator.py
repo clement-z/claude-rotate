@@ -3711,7 +3711,29 @@ def request_model(request: Request, body: bytes) -> str | None:
     return None
 
 
-def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[bytes, dict]:
+def model_fields(data: dict, path: str):
+    """Objects whose model field selects an upstream model, in audit priority order."""
+    yield data
+    nested = ()
+    if path == "/v1/realtime/client_secrets":
+        nested = (("session",), ("session", "audio", "input", "transcription"))
+    elif re.fullmatch(r"/v1/realtime/calls/[^/]+/accept", path):
+        nested = (("audio", "input", "transcription"),)
+    elif path in ("/v1/realtime/sessions", "/v1/realtime/transcription_sessions"):
+        nested = (("input_audio_transcription",),)
+    elif re.fullmatch(r"/v1/evals/[^/]+/runs", path):
+        nested = (("data_source",),)
+    for keys in nested:
+        holder = data
+        for key in keys:
+            holder = holder.get(key) if isinstance(holder, dict) else None
+        if isinstance(holder, dict):
+            yield holder
+    if path == "/v1/responses" and isinstance(tools := data.get("tools"), list):
+        yield from (t for t in tools if isinstance(t, dict) and t.get("type") == "image_generation")
+
+
+def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool) -> tuple[bytes, dict]:
     if not isinstance(prov, providers.OpenAISiwc) or not prov.model_variants:
         model = request_model(request, body) if not codex or len(body) <= 65536 else None
         return body, {"model": model}
@@ -3719,12 +3741,21 @@ def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[
     if body:
         try:
             data = json.loads(body)
-            model = data.get("model") if isinstance(data, dict) else None
-            if (isinstance(model, str) and model not in prov.model_collisions
-                    and (base := prov.active_model_variants.get(model))):
-                data["model"] = base
+            changed = False
+            primary_base = None
+            for holder in model_fields(data, unquote(path)) if isinstance(data, dict) else ():
+                slug = holder.get("model")
+                if not isinstance(slug, str):
+                    continue
+                base = None if slug in prov.model_collisions else prov.active_model_variants.get(slug)
+                if model is None:
+                    model, primary_base = slug, base
+                if base:
+                    holder["model"] = base
+                    changed = True
+            if changed:
                 payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
-                return payload, {"model": base, "model_variant": model}
+                return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
         except (ValueError, RecursionError):
             pass
     return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
@@ -3771,7 +3802,7 @@ async def provider_proxy(request: Request, prov):
         elif encoding not in ("", "identity"):
             raise HTTPException(status_code=415, detail="Content-Encoding must be gzip, zstd or identity")
     if search and images:
-        body, model = provider_payload(prov, request, body, codex=True)
+        body, model = provider_payload(prov, request, path, body, codex=True)
         return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse)
     endpoint = None
     if images and request.method == "POST":
@@ -3779,7 +3810,7 @@ async def provider_proxy(request: Request, prov):
     hold = LARGE_BODIES.take(len(body))
     streaming = False
     try:
-        body, model = provider_payload(prov, request, body, codex=endpoint is not None)
+        body, model = provider_payload(prov, request, path, body, codex=endpoint is not None)
         if endpoint:
             response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold)
         else:

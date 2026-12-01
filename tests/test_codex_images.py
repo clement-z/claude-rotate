@@ -877,6 +877,24 @@ async def catalog_size_limit():
           r.status_code == 200 and siwc["openai"].calls[-1].content == original)
 
 
+async def nested_variants():
+    slug, base = "gpt-6.2-astra-600k", "gpt-6.2-astra"
+    for route, key in (("realtime/client_secrets", "session"), ("evals/eval_1/runs", "data_source")):
+        item = {"model": slug, "type": "responses" if key == "data_source" else "realtime"}
+        data = {key: item, "metadata": {"model": slug}, "input": {"model": slug}}
+        r, new = await call("POST", f"/openai/v1/{route}", content=js(data))
+        check(f"{route}: only documented selectors are rewritten and the primary model is audited",
+              r.status_code == 200 and json.loads(siwc["openai"].calls[-1].content) == data | {key: item | {"model": base}}
+              and one(new).get("model") == base and one(new).get("model_variant") == slug)
+    data = {"model": "gpt-6.2-sol", "tools": [{"type": "image_generation", "model": slug},
+                                            {"type": "function", "model": slug}]}
+    r, new = await call("POST", "/openai/v1/responses", content=js(data))
+    check("responses maps the image tool's model while preserving function fields and the primary audit model",
+          r.status_code == 200 and json.loads(siwc["openai"].calls[-1].content)["tools"]
+          == [data["tools"][0] | {"model": base}, data["tools"][1]]
+          and one(new).get("model") == "gpt-6.2-sol" and "model_variant" not in one(new))
+
+
 async def main():
     global C
     now = time.time()
@@ -889,6 +907,7 @@ async def main():
     await variant_collision()
     await compressed_variants()
     await catalog_size_limit()
+    await nested_variants()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
