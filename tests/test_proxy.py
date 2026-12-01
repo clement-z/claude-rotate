@@ -80,7 +80,9 @@ def call(path="/v1/messages", key="devkey-1", body=None, headers=None, method="P
             hdrs = {"authorization": f"Bearer {key}"} if key else {}
             hdrs.update(headers or {})
             content = json.dumps(body or {"model": "claude-opus-5", "messages": []})
-            return await ac.request(method, path, content=content, headers=hdrs)
+            reply = await ac.request(method, path, content=content, headers=hdrs)
+            await asyncio.gather(*R._CONFIRM_TASKS.values())
+            return reply
     return asyncio.run(_go())
 
 
@@ -818,6 +820,7 @@ async def probe_race(delayed_headers=False):
         finally:
             release_body.set()
             await refresh
+            await asyncio.gather(*R._CONFIRM_TASKS.values())
         view = (await client.get("/rotate/status")).json()["accounts"]["b"]
         return view["auth_failures"] == 1 if delayed_headers else view["auth_failed"]
 

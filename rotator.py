@@ -90,6 +90,7 @@ async def lifespan(app):
         yield
     finally:
         quota_stop.set()
+        tasks.extend(_CONFIRM_TASKS.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1188,7 +1189,7 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
                 STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "auth_failed",
                                         "account": account, "reason": "401 confirmed by gateway probe"})
                 STATE["events"] = STATE["events"][-200:]
-        elif (status != 401 and (200 <= status < 300 or has_claims)
+        elif (status != 401 and (has_claims or ((family is not None or probe) and 200 <= status < 300))
               and started >= last_401):
             for key in ("auth_failed", "auth_failures", "auth_failed_since", "last_401_at"):
                 info.pop(key, None)
@@ -1251,18 +1252,20 @@ REFRESH_BODY = json.dumps({"model": REFRESH_MODEL, "max_tokens": 1,
                            "messages": [{"role": "user", "content": "."}]}).encode()
 _REFRESH_TRIED: dict = {}
 _CONFIRM_TRIED: dict = {}
+_CONFIRM_TASKS: dict[str, asyncio.Task] = {}
 _PROBING_ACCOUNTS: set[str] = set()
 PROBE_TIMEOUT_S = 5
+CONFIRM_RETRY_S = 5
 
 
 async def probe_account(name: str, *, confirm: bool = False) -> None:
     started_at = time.time()
     if name in _PROBING_ACCOUNTS:
         return
+    info = STATE["accounts"].get(name, {})
     if confirm:
-        info = STATE["accounts"].get(name, {})
         if (info.get("auth_failed") or info.get("auth_failures", 0) < 3
-                or started_at - _CONFIRM_TRIED.get(name, 0) < AUTH_PROBE_S):
+                or started_at - _CONFIRM_TRIED.get(name, 0) < CONFIRM_RETRY_S):
             return
         _CONFIRM_TRIED[name] = started_at
     _PROBING_ACCOUNTS.add(name)
@@ -1272,7 +1275,10 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
             "authorization": f"Bearer {ACCOUNTS[name]['token']}",
             "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
             "content-type": "application/json"})
-        r = await asyncio.wait_for(client.send(request, stream=True), PROBE_TIMEOUT_S)
+        if confirm or info.get("auth_failed"):
+            r = await asyncio.wait_for(client.send(request, stream=True), PROBE_TIMEOUT_S)
+        else:
+            r = await client.send(request, stream=True)
         try:
             await note_response(name, r.headers, r.status_code, family=None, policy="observe",
                                 model=REFRESH_MODEL, path="/v1/messages", received_at=time.time(),
@@ -1285,6 +1291,21 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
         _PROBING_ACCOUNTS.discard(name)
 
 
+def queue_auth_confirmation(name: str) -> None:
+    info = STATE["accounts"].get(name, {})
+    if (info.get("auth_failed") or info.get("auth_failures", 0) < 3 or name in _CONFIRM_TASKS
+            or name in _PROBING_ACCOUNTS or time.time() - _CONFIRM_TRIED.get(name, 0) < CONFIRM_RETRY_S):
+        return
+
+    def done(task: asyncio.Task) -> None:
+        _CONFIRM_TASKS.pop(name, None)
+        if not task.cancelled() and (exc := task.exception()):
+            print(f"warning: auth confirmation failed ({type(exc).__name__})", file=sys.stderr)
+
+    task = _CONFIRM_TASKS[name] = asyncio.create_task(probe_account(name, confirm=True))
+    task.add_done_callback(done)
+
+
 async def refresh_idle_accounts() -> None:
     """Usage headers only arrive with traffic, so an idle account's numbers go
     stale and quota spent outside the proxy (claude.ai, a direct Claude Code
@@ -1295,7 +1316,7 @@ async def refresh_idle_accounts() -> None:
         now = time.time()
         info = STATE["accounts"].get(name, {})
         confirming = not info.get("auth_failed") and info.get("auth_failures", 0) >= 3
-        interval = AUTH_PROBE_S if info.get("auth_failed") or confirming else REFRESH_IDLE_S
+        interval = CONFIRM_RETRY_S if confirming else AUTH_PROBE_S if info.get("auth_failed") else REFRESH_IDLE_S
         last = _REFRESH_TRIED.get(name, 0)
         if confirming:
             last = _CONFIRM_TRIED.get(name, 0)
@@ -1304,7 +1325,9 @@ async def refresh_idle_accounts() -> None:
         if disabled(name) or not interval or now - last < interval:
             continue
         probes.append(probe_account(name, confirm=confirming))
-    await asyncio.gather(*probes)
+    for result in await asyncio.gather(*probes, return_exceptions=True):
+        if isinstance(result, Exception):
+            raise result
 
 
 LAST_LOOP_OK: float | None = None
@@ -3222,7 +3245,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
                                               model=rec["model"], path=outbound.url.path, rec=rec,
                                               received_at=received_at, started_at=started_at)
                 if upstream.status_code == 401 and family is not None:
-                    await probe_account(account, confirm=True)
+                    queue_auth_confirmation(account)
             except BaseException:
                 await upstream.aclose()
                 raise
