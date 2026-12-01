@@ -1961,7 +1961,7 @@ def note_burn(rec: dict, now: float | None = None) -> None:
     """Remember a request's estimated cost by device, for each source's device shares."""
     now = time.time() if now is None else now
     device, provider = rec.get("device"), rec.get("provider")
-    if not isinstance(device, str):
+    if not isinstance(device, str) or "api_key_set" in rec:  # an API key spends no plan quota
         return
     if provider is None:
         source = (ANTHROPIC, model_family(rec.get("model")))

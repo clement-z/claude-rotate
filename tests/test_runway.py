@@ -128,6 +128,8 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(R, "api_cost", side_effect=[cost for _, cost in records]):
             for rec, _ in records:
                 R.note_burn(rec, self.now)
+        # A request paid with an API key spends no subscription quota.
+        R.note_burn({"device": "keyed", "provider": "chatgpt", "model": "gpt-5", "api_key_set": "work"}, self.now)
         R.RUNWAY_BURNS.appendleft((self.now - 2000, ("anthropic", "default"), "old", 50.0))
         self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(0.9, self.now + 3600)
         report = R.runway_report(self.now)
