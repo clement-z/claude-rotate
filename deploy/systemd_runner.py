@@ -49,6 +49,12 @@ class SystemdServer(uvicorn.Server):
         self.watchdog_interval = None
         self.next_watchdog = 0.0
         self.ready = False
+        self.stop_requested = False
+
+    def handle_exit(self, sig, frame):
+        # A stop before readiness is an operator action, not a start failure.
+        self.stop_requested = True
+        super().handle_exit(sig, frame)
 
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
@@ -56,6 +62,7 @@ class SystemdServer(uvicorn.Server):
             self.watchdog_interval = self.notifier.watchdog_interval()
             self.notifier.notify("READY=1")
             self.ready = True
+            clear_start_error(Path(__file__).resolve().parent.parent)
 
     async def on_tick(self, counter):
         # uvicorn calls this from its own main loop. A blocked ASGI loop stops
@@ -104,19 +111,30 @@ async def run():
         )
         server = SystemdServer(config, SystemdNotifier())
         await server.serve()
-        if not server.ready:
+        if not server.ready and not server.stop_requested:
             raise SystemExit("uvicorn stopped before reporting readiness")
     except (SystemExit, Exception) as exc:
-        if server is None or not server.ready:
+        if server is None or not (server.ready or server.stop_requested):
             record_start_error(root, exc)
         raise
+
+
+def start_error_path(root):
+    return Path(os.environ.get("CLAUDE_ROTATE_STATE", root / "state.json")).with_name("startup_error.json")
+
+
+def clear_start_error(root):
+    try:
+        start_error_path(root).unlink(missing_ok=True)
+    except OSError as error:
+        print(f"warning: could not clear the last startup error ({type(error).__name__})", file=sys.stderr)
 
 
 def record_start_error(root, exc):
     # Configuration messages are explicit exits. Leave unexpected exception details in the journal.
     message = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, str) else (
         f"{type(exc).__name__} during startup. See the service journal.")
-    path = Path(os.environ.get("CLAUDE_ROTATE_STATE", root / "state.json")).with_name("startup_error.json")
+    path = start_error_path(root)
     try:
         from providers import write_private
 

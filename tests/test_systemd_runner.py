@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -92,7 +93,71 @@ class StartupTests(unittest.TestCase):
                     self.assertIn(field, message)
 
 
+# Runs the runner against a stand-in application whose lifespan startup takes
+# argv[2] seconds. A no-op SIGTERM handler keeps uvicorn's re-raised signal from
+# killing the process, so the test sees what run() itself does after a stop.
+STAND_IN = r'''
+import asyncio, importlib.util, signal, sys, types
+spec = importlib.util.spec_from_file_location("systemd_runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+async def app(scope, receive, send):
+    await receive()
+    print("lifespan", flush=True)
+    await asyncio.sleep(float(sys.argv[2]))
+    await send({"type": "lifespan.startup.complete"})
+    await receive()
+    await send({"type": "lifespan.shutdown.complete"})
+
+sys.modules["rotator"] = types.SimpleNamespace(CFG={"port": 0}, app=app)
+signal.signal(signal.SIGTERM, lambda *_: None)
+asyncio.run(runner.run())
+'''
+
+
+class StopBeforeReadyTests(unittest.TestCase):
+    def test_a_stop_during_startup_is_not_a_start_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, CLAUDE_ROTATE_STATE=str(root / "state.json"))
+            env.pop("NOTIFY_SOCKET", None)
+            proc = subprocess.Popen([sys.executable, "-I", "-c", STAND_IN, str(ROOT / "deploy/systemd_runner.py"), "2"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "lifespan")
+                proc.send_signal(signal.SIGTERM)
+                _, stderr = proc.communicate(timeout=10)
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertFalse((root / "startup_error.json").exists())
+
+
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_readiness_clears_the_last_start_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error_path = Path(tmp) / "startup_error.json"
+            error_path.write_text(json.dumps({"at": 1, "message": "an earlier failure"}))
+
+            async def app(scope, receive, send):
+                pass
+
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            server = runner.SystemdServer(uvicorn.Config(app, log_level="error", lifespan="off"),
+                                          runner.SystemdNotifier())
+            with patch.dict(os.environ, {"CLAUDE_ROTATE_STATE": str(Path(tmp) / "state.json")}):
+                task = asyncio.create_task(server.serve(sockets=[sock]))
+                try:
+                    while not server.ready:
+                        await asyncio.sleep(0.01)
+                    self.assertFalse(error_path.exists())
+                finally:
+                    server.should_exit = True
+                    await asyncio.wait_for(task, 3)
+
     async def test_ready_watchdog_and_stopping(self):
         with tempfile.TemporaryDirectory() as tmp:
             address = str(Path(tmp) / 'notify')

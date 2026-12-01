@@ -270,7 +270,8 @@ are denied. OOM recovery terminates the service's remaining processes together.
 crashes, watchdog failures, OOM exits, and startup errors. An explicit operator
 `systemctl stop` stays stopped. Bad config can therefore cause repeated startup
 failures. `claude-rotate-admin status` shows the last recorded startup error
-and its time. See the journal for details. Graceful stop
+and its time until a later start reports readiness. A stop before readiness is
+not recorded as an error. See the journal for details. Graceful stop
 reports `STOPPING`, allows uvicorn 30 seconds to drain, then systemd force-kills
 any remaining processes by 40 seconds. Streams/held requests can be cut off.
 No zero-downtime or exactly-once guarantee is provided.
