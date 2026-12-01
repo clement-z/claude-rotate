@@ -849,6 +849,17 @@ def test_api_key_admin(f):
     path = f.tokens / "api-key.first.token"
     assert path.read_text().strip() == secret and mode(path) == 0o600
     assert secret not in add.stdout + add.stderr + f.config.read_text()
+    key_owner = path.stat().st_uid
+    f.reset_calls()
+    assert f.run("init").returncode == 0
+    assert path.stat().st_uid == key_owner and mode(path) == 0o600
+    assert f.run("activate").returncode == 0
+    assert "restart claude-rotate.service" in f.calls() and not any("disable --now" in c for c in f.calls())
+    startup = subprocess.run([sys.executable, "-c", "import rotator"], cwd=ROOT, capture_output=True,
+                             env=f.env | {"CLAUDE_ROTATE_CONFIG": str(f.config),
+                                          "CLAUDE_ROTATE_STATE": str(f.state),
+                                          "CLAUDE_ROTATE_AUDIT": str(f.tmp / "audit.jsonl")}, timeout=15)
+    assert startup.returncode == 0, startup.stderr
     assert f.run("add-api-key", "paid", "second", input=secret + "-second").returncode == 0
     assert f.cfg()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
     assert f.run("pin-api-key-set", "paid-test-device", "paid").returncode == 0

@@ -702,7 +702,7 @@ def ensure_tree(cfg_required=False):
         st = os.lstat(entry)
         if stat.S_ISLNK(st.st_mode):
             out(f"warning: {entry} is a symbolic link; left unchanged")
-        elif stat.S_ISREG(st.st_mode):
+        elif stat.S_ISREG(st.st_mode) and not api_key_config.is_token_name(entry.name):
             os.chown(entry, uid, gid)
             os.chmod(entry, 0o640)
 

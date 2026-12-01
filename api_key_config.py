@@ -17,6 +17,11 @@ def token_name(key: str) -> str:
     return f"api-key.{key}.token"
 
 
+def is_token_name(filename: str) -> bool:
+    return (filename.startswith("api-key.") and filename.endswith(".token")
+            and NAME.fullmatch(filename[8:-6]) is not None)
+
+
 def valid_upstream(value) -> bool:
     if not isinstance(value, str) or re.search(r"[\s?#@\\]", value):
         return False
