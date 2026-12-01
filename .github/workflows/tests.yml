@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
     branches: [main]
 
@@ -13,6 +13,14 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.12", "3.14"]
+        requirements: [requirements.txt]
+        include:
+          # The Debian 12 deployment: its CPython and the pinned set install.sh uses.
+          - python-version: "3.11"
+            requirements: requirements.lock
+    env:
+      # The panel JavaScript checks fail instead of skipping when Node.js is missing.
+      CLAUDE_ROTATE_REQUIRE_NODE: "1"
     steps:
       - uses: actions/checkout@v5
 
@@ -20,9 +28,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: ${{ matrix.requirements }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r ${{ matrix.requirements }}
 
       - name: Create test fixture config
         # Importing rotator needs a config.json with at least one account

@@ -1,6 +1,7 @@
 """Render the actual panel JavaScript with a tiny DOM sink harness (Node optional)."""
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,9 @@ def main():
         "the tooltip must be outside the chart so its taps do not reach the chart"
     node = shutil.which("node")
     if not node:
+        # CI sets this so the JavaScript checks cannot pass as a skip.
+        if os.environ.get("CLAUDE_ROTATE_REQUIRE_NODE") == "1":
+            raise SystemExit("FAIL panel JavaScript execution: Node.js is required but not installed")
         print("SKIP panel JavaScript execution: Node.js is not installed")
         return
     script = panel.split("<script>", 1)[1].split("</script>", 1)[0]
