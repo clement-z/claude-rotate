@@ -78,6 +78,7 @@ HOP = {
     "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding",
 }
+REPRESENTATION_VALIDATORS = ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5")
 # These belong to the local browser or reverse-proxy trust boundary.
 # x-openai-actor-authorization is a switch between Codex and this gateway (it turns on
 # Codex's image tool for a custom provider); an upstream could read it as a credential.
@@ -3646,14 +3647,14 @@ def upstream_query(request: Request) -> str:
     return "?" + query if query else ""
 
 
-def head_length(response: Response, request: Request, upstream: httpx.Response) -> Response:
+def head_length(response: Response, request: Request, upstream: httpx.Response, *, omit=False) -> Response:
     """A HEAD answer carries the length the upstream gave for the body it left out, or
     none: not the 0 Starlette computes from the empty body. A Connection-nominated
     length is hop-by-hop and is not passed on."""
     if request.method == "HEAD":
         length = upstream.headers.get("content-length")
         del response.headers["content-length"]
-        if length is not None and "content-length" not in connection_nominated(upstream.headers):
+        if not omit and length is not None and "content-length" not in connection_nominated(upstream.headers):
             response.headers["content-length"] = length
     return response
 
@@ -3884,9 +3885,9 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         if encoding in ("gzip", "zstd"):
             for name in ("content-digest", "repr-digest", "digest", "content-md5"):
                 fwd.pop(name, None)
-    catalog = (isinstance(prov, providers.OpenAISiwc) and prov.model_variants
-               and request.method == "GET" and path == "/v1/models")
-    if catalog:
+    variant_catalog = (isinstance(prov, providers.OpenAISiwc) and bool(prov.model_variants)
+                       and request.method in ("GET", "HEAD") and path == "/v1/models")
+    if variant_catalog:
         # A client may still have validators from before the gateway rewrote the list.
         fwd.pop("if-none-match", None)
         fwd.pop("if-modified-since", None)
@@ -3926,7 +3927,11 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     resp_headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'none'"
     resp_headers["x-rotate-provider"] = prov.name
 
-    catalog = catalog and upstream.status_code == 200
+    catalog = variant_catalog and upstream.status_code == 200 and request.method == "GET"
+    catalog_head = variant_catalog and upstream.status_code == 200 and request.method == "HEAD"
+    if catalog_head:
+        for name in REPRESENTATION_VALIDATORS:
+            resp_headers.pop(name, None)
     # Buffer the catalog for rewriting, as well as sized answers. Other replies
     # stream: OpenAI's /v1/responses streams can arrive without Content-Type.
     if not catalog and request.method != "HEAD" and (
@@ -3982,7 +3987,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         rec["usage"] = providers.usage_of(data, **metering)
         if catalog and (aliases := prov.add_model_variants(data)):
             content = encode_catalog(data)
-            for name in ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5"):
+            for name in REPRESENTATION_VALIDATORS:
                 resp_headers.pop(name, None)
     except HTTPException as exc:
         audit(rec | {"status": exc.status_code, "upstream_status": upstream.status_code})
@@ -3993,7 +3998,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         prov.active_model_variants = aliases
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
-                       request, upstream)
+                       request, upstream, omit=catalog_head)
 
 
 async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: str, body: bytes,

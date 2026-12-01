@@ -911,6 +911,17 @@ async def variant_numbers():
           == b'{"model":"gpt-6.2-astra",' + field + b"}")
 
 
+async def variant_catalog_head():
+    headers = {"etag": '"upstream"', "content-length": "7000", "last-modified": "Sun, 29 Nov 2026 00:00:00 GMT",
+               "content-digest": "digest", "content-type": "application/json"}
+    for name, mutates in (("openai", True), ("plain", False)):
+        with patch.object(siwc[name], "answer", lambda _: httpx.Response(200, headers=headers, content=b"")):
+            r, _ = await call("HEAD", f"/{name}/v1/models")
+        check(f"{name}: HEAD omits representation metadata only on variant-enabled catalogs",
+              r.status_code == 200 and r.content == b"" and r.headers["content-type"] == headers["content-type"]
+              and all(r.headers.get(h) == (None if mutates else headers[h]) for h in headers if h != "content-type"))
+
+
 async def main():
     global C
     now = time.time()
@@ -925,6 +936,7 @@ async def main():
     await catalog_size_limit()
     await nested_variants()
     await variant_numbers()
+    await variant_catalog_head()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
