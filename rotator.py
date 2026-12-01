@@ -4144,8 +4144,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
                 catalog_etags = upstream_tag, gateway_tag
             advertised = aliases
     except HTTPException as exc:
-        audit(rec | {"status": exc.status_code, "upstream_status": upstream.status_code})
-        return refuse(exc.status_code, exc.detail, "api_error")
+        rec["catalog_variant_error"] = exc.detail
     except (ValueError, RecursionError):
         pass
     finally:

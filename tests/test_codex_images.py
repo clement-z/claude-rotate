@@ -939,10 +939,15 @@ async def catalog_size_limit():
     sol = {"slug": "gpt-6.2-sol", "display_name": "Sol", "max_context_window": 872000}
     raw = js({"models": [sol]})
     with patch.object(R, "MAX_RESPONSE_BYTES", len(raw) + 1), patch.object(
-            siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw)):
+            siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw, headers={"etag": '"original"'})):
         r, new = await call("GET", "/openai/v1/models")
-    check("catalog that grows past the response limit returns a gateway error",
-          r.status_code == 502 and one(new).get("upstream_status") == 200)
+    check("catalog that grows past the response limit falls back to the upstream representation",
+          r.status_code == 200 and r.content == raw and r.headers["etag"] == '"original"'
+          and one(new).get("catalog_variant_error") == "rewritten model catalog is too large")
+    with patch.object(R, "MAX_RESPONSE_BYTES", len(raw) - 1), patch.object(
+            siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw)):
+        r, _ = await call("GET", "/openai/v1/models")
+    check("the upstream catalog itself still has to fit the response limit", r.status_code == 502)
     original = js({"model": "gpt-6.2-sol-600k"})
     r, _ = await call("POST", "/openai/v1/responses", content=original)
     check("the configured alias works independently of a catalog rejected for size",
