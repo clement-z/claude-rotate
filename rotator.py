@@ -1303,7 +1303,8 @@ _REFRESH_TRIED: dict = {}
 _CONFIRM_TRIED: dict = {}
 _CONFIRM_TASKS: dict[str, asyncio.Task] = {}
 _PROBING_ACCOUNTS: set[str] = set()
-PROBE_TIMEOUT_S = 5
+PROBE_TIMEOUT_S = 5  # auth probes: a client's 401 confirmation should not wait long
+REFRESH_PROBE_TIMEOUT_S = 60  # ordinary idle refreshes: well below the client's 600 s read timeout
 CONFIRM_RETRY_S = 5
 
 
@@ -1324,10 +1325,8 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
             "authorization": f"Bearer {ACCOUNTS[name]['token']}",
             "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
             "content-type": "application/json"})
-        if confirm or info.get("auth_failed"):
-            r = await asyncio.wait_for(client.send(request, stream=True), PROBE_TIMEOUT_S)
-        else:
-            r = await client.send(request, stream=True)
+        deadline = PROBE_TIMEOUT_S if confirm or info.get("auth_failed") else REFRESH_PROBE_TIMEOUT_S
+        r = await asyncio.wait_for(client.send(request, stream=True), deadline)
         try:
             await note_response(name, r.headers, r.status_code, family=None, policy="observe",
                                 model=REFRESH_MODEL, path="/v1/messages", received_at=time.time(),
@@ -1394,26 +1393,48 @@ def refresh_done(task: asyncio.Task) -> None:
         print(f"error: refresh loop stopped ({reason})", file=sys.stderr)
 
 
+REFRESH_SWEEP_WAIT_S = 15  # then save anyway; a stalled probe must not hold the saves
+
+
 async def refresh_loop() -> None:
+    sweep = None
+    try:
+        while True:
+            sweep = await refresh_cycle(sweep)
+            await asyncio.sleep(REFRESH_LOOP_INTERVAL)
+    finally:
+        if sweep is not None:
+            sweep.cancel()
+
+
+async def refresh_cycle(sweep: asyncio.Task | None) -> asyncio.Task | None:
+    """One maintenance cycle. Returns the probe sweep if it is still running; the next
+    cycle waits for it again instead of starting another."""
     global LAST_LOOP_OK
-    while True:
-        ok = True
+    ok = True
+    if sweep is None:
+        sweep = asyncio.create_task(refresh_idle_accounts())
+    try:
+        await asyncio.wait_for(asyncio.shield(sweep), REFRESH_SWEEP_WAIT_S)
+    except asyncio.TimeoutError:
+        pass
+    except Exception as exc:
+        ok = False
+        print(f"warning: refresh_idle_accounts failed ({type(exc).__name__})", file=sys.stderr)
+    if sweep.done():
+        sweep = None
+    now = time.time()
+    for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()),
+                       (save_quotas, ()), (save_quota_history, (now,)), (save_ratelimit_headers, ()),
+                       (save_storage_errors, ())):
         try:
-            await refresh_idle_accounts()
+            step(*args)
         except Exception as exc:
             ok = False
-            print(f"warning: refresh_idle_accounts failed ({type(exc).__name__})", file=sys.stderr)
-        now = time.time()
-        for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()), (save_quotas, ()),
-                           (save_quota_history, (now,)), (save_ratelimit_headers, ()), (save_storage_errors, ())):
-            try:
-                step(*args)
-            except Exception as exc:
-                ok = False
-                print(f"warning: {step.__name__} failed ({type(exc).__name__})", file=sys.stderr)
-        if ok:
-            LAST_LOOP_OK = time.time()
-        await asyncio.sleep(REFRESH_LOOP_INTERVAL)
+            print(f"warning: {step.__name__} failed ({type(exc).__name__})", file=sys.stderr)
+    if ok:
+        LAST_LOOP_OK = time.time()
+    return sweep
 
 
 WEBHOOK_POLL_S = 30

@@ -85,6 +85,45 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             await R.refresh_idle_accounts()
         self.assertEqual(R.STATE["accounts"]["a"]["util_7d"], 0.42)
 
+    async def test_ordinary_idle_refresh_has_its_own_deadline(self):
+        async def upstream(_):
+            await asyncio.sleep(5)
+            return httpx.Response(200)
+
+        self.upstream(upstream)
+        with patch.object(R, "REFRESH_PROBE_TIMEOUT_S", 0.05, create=True):
+            await asyncio.wait_for(R.refresh_idle_accounts(), 1)
+        self.assertNotIn("a", R._PROBING_ACCOUNTS)
+
+    async def test_saves_run_while_a_probe_sweep_is_pending(self):
+        started, cancelled = [], asyncio.Event()
+
+        async def sweep():
+            started.append(1)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        sleeps = []
+
+        async def sleep(_seconds):
+            sleeps.append(1)
+            if len(sleeps) == 2:
+                raise asyncio.CancelledError
+
+        steps = {name: Mock(__name__=name) for name in (
+            "record_history", "record_runway", "flush_state", "save_rollup", "save_quotas",
+            "save_quota_history", "save_ratelimit_headers", "save_storage_errors")}
+        with patch.multiple(R, refresh_idle_accounts=sweep, LAST_LOOP_OK=None, REFRESH_SWEEP_WAIT_S=0.01,
+                            create=True, **steps), patch.object(R.asyncio, "sleep", sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(R.refresh_loop(), 2)
+            self.assertEqual(steps["flush_state"].call_count, 2)
+            self.assertEqual(len(started), 1, "a pending sweep is not started again")
+            self.assertIsNotNone(R.LAST_LOOP_OK)
+            await asyncio.wait_for(cancelled.wait(), 1)
+
     async def test_metadata_success_leaves_auth_rejection_in_place_until_inference(self):
         info = {"auth_failed": True, "auth_failures": 3, "last_401_at": time.time() - 10}
         R.STATE["accounts"]["a"] = info
