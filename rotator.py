@@ -87,6 +87,8 @@ async def lifespan(app):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        save_rollup()
+        save_quotas()
         save_quota_history(time.time())
         save_ratelimit_headers()
 
@@ -248,12 +250,14 @@ class RequestAdmission:
 app.add_middleware(RequestAdmission, limit=MAX_CONCURRENT_REQUESTS)
 app.add_middleware(PrivateResponseHeaders)
 DEVICE_BY_KEY = {v: k for k, v in CFG["devices"].items()}
-PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
-PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
-for _device, _names in CFG.get("device_grants", {}).items():
-    if set(_names) - {ANTHROPIC} - set(PROVIDERS):
-        raise SystemExit(f"device '{_device}': unknown provider(s) "
-                         + ", ".join(sorted(set(_names) - {ANTHROPIC} - set(PROVIDERS))))
+
+
+def check_device_grants(provider_names) -> None:
+    for device, names in CFG.get("device_grants", {}).items():
+        if missing := set(names) - {ANTHROPIC} - set(provider_names):
+            raise SystemExit(f"device '{device}': unknown provider(s) " + ", ".join(sorted(missing)))
+
+
 DEVICE_GRANTS = {d: frozenset(n) for d, n in CFG.get("device_grants", {}).items()}
 DEVICE_PIN_OVERRIDES: dict = {}
 
@@ -279,11 +283,23 @@ CF_MARGIN_S = CFG.get("consume_first_margin_s", 3600)
 HOLD_MAX_S = CFG.get("hold_max_s", 0)  # 0 = return 429 when every account is spent
 REFRESH_IDLE_S = resource_limit("refresh_idle_s", 1800, allow_zero=True)
 PANEL_TAILNET = CFG.get("panel_tailnet", False)
+if not isinstance(CFG.get("bind", "127.0.0.1"), str):
+    raise SystemExit("bind must be a string")
+if type(CFG.get("port", 8484)) is not int or not 0 <= CFG.get("port", 8484) <= 65535:
+    raise SystemExit("port must be an integer between 0 and 65535")
 if type(PANEL_TAILNET) is not bool:
     raise SystemExit("panel_tailnet must be true or false")
 if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "localhost"):
     raise SystemExit("panel_tailnet needs bind 127.0.0.1 behind Tailscale Serve: on any other "
                      "address a client could send Tailscale-User-Login itself and skip the key")
+
+if __name__ == "__main__" and sys.argv[1:] == ["--check-config"]:
+    check_device_grants(providers.provider_specs(CFG))
+    sys.exit(0)
+
+PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
+check_device_grants(PROVIDERS)
+PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
 STORAGE_ERRORS: dict = {}
 
 
@@ -356,23 +372,72 @@ def seed_routes(state: dict) -> None:
 
 
 def write_state(state: dict) -> None:
-    # Write-then-rename so a crash mid-write can never leave a truncated
-    # state.json (which would refuse to parse on the next start).
-    tmp = STATE_PATH.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(state, indent=2))
-        tmp.replace(STATE_PATH)
+        providers.write_private(STATE_PATH, json.dumps(state, indent=2), backup=False)
     except OSError as exc:
         storage_error("state_write", exc)
 
 
+def read_saved_state() -> dict | None:
+    try:
+        state = json.loads(STATE_PATH.read_text())
+        if (not isinstance(state, dict) or not isinstance(state.get("accounts"), dict)
+                or any(not isinstance(info, dict) for info in state["accounts"].values())
+                or not isinstance(state.get("events"), list)
+                or any(not isinstance(event, dict) for event in state["events"])):
+            raise ValueError("invalid accounts or events")
+        if state.get("active_account") is not None and not isinstance(state["active_account"], str):
+            raise ValueError("invalid active account")
+        for info in state["accounts"].values():
+            claims = info.get("claims", {})
+            blocks = info.get("blocks_by_family", {})
+            learned = info.get("learned_claims", {})
+            if (not isinstance(claims, dict)
+                    or any(not isinstance(reading, dict) or any(
+                        field in reading and not providers.number(reading[field])
+                        for field in ("reset", "utilization", "recheck_at")) for reading in claims.values())
+                    or not isinstance(blocks, dict)
+                    or any(not isinstance(block, dict) or not providers.number(block.get("until"))
+                           for block in blocks.values())
+                    or not isinstance(learned, dict)
+                    or any(not isinstance(ids, list) or any(not isinstance(claim, str) for claim in ids)
+                           for ids in learned.values())
+                    or not isinstance(info.get("last_success_claims", {}), dict)
+                    or not providers.number(info.get("last_seen", 0))
+                    or type(info.get("auth_failures", 0)) is not int):
+                raise ValueError("invalid account readings")
+        audit_claim_ids = state.get("audit_claim_ids", {})
+        if not isinstance(audit_claim_ids, dict) or any(not isinstance(ids, dict) for ids in audit_claim_ids.values()):
+            raise ValueError("invalid audit claim IDs")
+        if "version" in state and (type(state["version"]) is not int or state["version"] != STATE_VERSION):
+            raise ValueError("unsupported state version")
+        if "routes" in state or "version" in state:
+            routes = state.get("routes")
+            if (not isinstance(routes, dict) or not all(f in routes for f in MODEL_FAMILIES)
+                    or any(not isinstance(route, dict) or not isinstance(route.get("active_account"), str)
+                           for route in routes.values())):
+                raise ValueError("invalid routes")
+        return state
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError) as exc:
+        storage_error("state_load", exc)
+        backup = STATE_PATH.with_name(f"{STATE_PATH.name}.corrupt-{time.time_ns()}")
+        try:
+            STATE_PATH.rename(backup)
+        except OSError as error:
+            storage_error("state_quarantine", error)
+            print(f"error: corrupt {STATE_PATH} could not be quarantined; using defaults", file=sys.stderr)
+        else:
+            print(f"error: corrupt {STATE_PATH} moved to {backup}; using defaults", file=sys.stderr)
+        return None
+
+
 def load_state() -> dict:
-    exists = STATE_PATH.exists()
-    state = json.loads(STATE_PATH.read_text()) if exists else {
-        "active_account": next(iter(ACCOUNTS)),
-        "accounts": {name: {} for name in ACCOUNTS},
-        "events": [],
-    }
+    state = read_saved_state()
+    exists = state is not None
+    if not exists:
+        state = {"active_account": next(iter(ACCOUNTS)), "accounts": {name: {} for name in ACCOUNTS}, "events": []}
     state.pop("latest_ratelimits", None)
     if "version" not in state:
         now = time.time()
@@ -853,7 +918,10 @@ def save_ratelimit_headers() -> None:
                                          prefix=".ratelimit_headers.", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
             json.dump(LATEST_RATELIMITS, f)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(RATELIMIT_HEADERS_PATH)
+        providers.fsync_directory(RATELIMIT_HEADERS_PATH.parent)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         storage_error("ratelimit_headers_write", exc)
         if tmp is not None:
@@ -1119,10 +1187,8 @@ def save_quotas() -> None:
     text = json.dumps(quota_figures())
     if text == QUOTAS_SAVED["text"]:
         return
-    tmp = QUOTAS_PATH.with_suffix(".json.tmp")
     try:
-        tmp.write_text(text)
-        tmp.replace(QUOTAS_PATH)
+        providers.write_private(QUOTAS_PATH, text, backup=False)
         QUOTAS_SAVED["text"] = text
     except OSError as exc:
         storage_error("quotas_write", exc)
@@ -1187,7 +1253,10 @@ def save_quota_history(now: float) -> None:
                                          prefix=".provider_quota_history.", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
             json.dump({"version": QUOTA_HISTORY_VERSION, "providers": quota_history_snapshot(now)}, f)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(QUOTA_HISTORY_PATH)
+        providers.fsync_directory(QUOTA_HISTORY_PATH.parent)
     except OSError as exc:
         storage_error("quota_history_write", exc)
         if tmp is not None:
@@ -1244,10 +1313,8 @@ def record_history(now: float) -> None:
     HISTORY.append(sample)
     while HISTORY[0]["ts"] < now - HISTORY_DAYS * 86400:
         HISTORY.pop(0)
-    tmp = HISTORY_PATH.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(HISTORY))
-        tmp.replace(HISTORY_PATH)
+        providers.write_private(HISTORY_PATH, json.dumps(HISTORY), backup=False)
     except OSError as exc:
         storage_error("history_write", exc)
 
@@ -1974,10 +2041,8 @@ def save_rollup() -> None:
     for kind in ("accounts", "providers", "quota", "blocked"):
         for day in [d for d in ROLLUP.get(kind, {}) if d < cutoff]:
             del ROLLUP[kind][day]
-    tmp = USAGE_PATH.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(ROLLUP))
-        tmp.replace(USAGE_PATH)
+        providers.write_private(USAGE_PATH, json.dumps(ROLLUP), backup=False)
         ROLLUP_DIRTY = False
     except OSError as exc:
         storage_error("usage_write", exc)

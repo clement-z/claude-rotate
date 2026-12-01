@@ -6,10 +6,12 @@ without reading credentials. Access logging stays disabled: URLs may hold keys.
 """
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import socket
 import sys
+import time
 
 import uvicorn
 
@@ -44,12 +46,14 @@ class SystemdServer(uvicorn.Server):
         self.notifier = notifier
         self.watchdog_interval = None
         self.next_watchdog = 0.0
+        self.ready = False
 
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
         if self.started and not self.should_exit:
             self.watchdog_interval = self.notifier.watchdog_interval()
             self.notifier.notify("READY=1")
+            self.ready = True
 
     async def on_tick(self, counter):
         # uvicorn calls this from its own main loop. A blocked ASGI loop stops
@@ -78,23 +82,45 @@ LIMIT_CONCURRENCY = 96
 
 async def run():
     # An absolute script path puts deploy/, not the application root, on sys.path.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from rotator import CFG, app
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root))
+    server = None
+    try:
+        from rotator import CFG, app
 
-    config = uvicorn.Config(
-        app,
-        host=CFG.get("bind", "127.0.0.1"),
-        port=CFG.get("port", 8484),
-        loop="asyncio",
-        http="h11",
-        workers=1,
-        limit_concurrency=LIMIT_CONCURRENCY,
-        access_log=False,
-        log_level="warning",
-        timeout_graceful_shutdown=30,
-    )
-    server = SystemdServer(config, SystemdNotifier())
-    await server.serve()
+        config = uvicorn.Config(
+            app,
+            host=CFG.get("bind", "127.0.0.1"),
+            port=CFG.get("port", 8484),
+            loop="asyncio",
+            http="h11",
+            workers=1,
+            limit_concurrency=LIMIT_CONCURRENCY,
+            access_log=False,
+            log_level="warning",
+            timeout_graceful_shutdown=30,
+        )
+        server = SystemdServer(config, SystemdNotifier())
+        await server.serve()
+        if not server.ready:
+            raise SystemExit("uvicorn stopped before reporting readiness")
+    except (SystemExit, Exception) as exc:
+        if server is None or not server.ready:
+            record_start_error(root, exc)
+        raise
+
+
+def record_start_error(root, exc):
+    # Configuration messages are explicit exits. Leave unexpected exception details in the journal.
+    message = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, str) else (
+        f"{type(exc).__name__} during startup. See the service journal.")
+    path = Path(os.environ.get("CLAUDE_ROTATE_STATE", root / "state.json")).with_name("startup_error.json")
+    try:
+        from providers import write_private
+
+        write_private(path, json.dumps({"at": time.time(), "message": message[:512]}), backup=False)
+    except (OSError, ImportError) as error:
+        print(f"warning: could not save startup error ({type(error).__name__})", file=sys.stderr)
 
 
 if __name__ == "__main__":

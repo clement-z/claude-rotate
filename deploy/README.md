@@ -24,8 +24,10 @@ release at `/opt/claude-rotate/releases/<id>` (`<id>` is derived from the source
 files, so identical source reuses its complete release and an interrupted build
 is rebuilt), creates `/etc/claude-rotate/config.json` with no accounts or devices
 or adopts an existing one (ownership and modes normalized, JSON validated),
-installs the unit and `/usr/local/sbin/claude-rotate-admin`, switches `current`
-atomically, verifies the unit, and finally runs `claude-rotate-admin activate`.
+checks a complete configuration using the new gateway as the service user
+before switching `current`. It saves any unit it replaces as
+`claude-rotate.service.prev`, installs the unit and admin command, switches
+`current` atomically, verifies the unit, and runs `claude-rotate-admin activate`.
 When no enabled account token and device key exist yet, the unit is left
 disabled and stopped and the script prints `installed: setup needed`; otherwise
 the service is enabled and started, or restarted into the new release.
@@ -267,10 +269,16 @@ are denied. OOM recovery terminates the service's remaining processes together.
 `Restart=always` with a 10-second delay and disabled start-rate limiting retries
 crashes, watchdog failures, OOM exits, and startup errors. An explicit operator
 `systemctl stop` stays stopped. Bad config can therefore cause repeated startup
-failures; inspect the journal rather than waiting indefinitely. Graceful stop
+failures. `claude-rotate-admin status` shows the last recorded startup error
+and its time. See the journal for details. Graceful stop
 reports `STOPPING`, allows uvicorn 30 seconds to drain, then systemd force-kills
 any remaining processes by 40 seconds. Streams/held requests can be cut off.
 No zero-downtime or exactly-once guarantee is provided.
+
+An invalid `state.json` is moved to `state.json.corrupt-<timestamp>` in the
+state directory. The gateway logs the move and starts with default routing
+state. State writes sync the file and parent directory. Graceful shutdown
+flushes the usage rollup and OpenAI quota data.
 
 ```sh
 journalctl -u claude-rotate.service -n 100 --no-pager
@@ -394,7 +402,9 @@ following by hand, planning a short outage:
 `sudo ./install.sh` from a newer reviewed checkout is the upgrade: it builds the
 new release and venv at a new final path, records resolved dependency versions
 in `installed-requirements.txt`, switches `current` atomically and restarts the
-service. Never `git pull` or `pip install` into the active release. Update
+service. If activation fails after the switch, the installer prints commands
+to restore the previous release and the unit it replaced. Never `git pull` or
+`pip install` into the active release. Update
 config separately with the admin command; restart is required for
 configuration/token changes.
 

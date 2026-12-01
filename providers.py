@@ -109,10 +109,8 @@ class ClientGone(Exception):
     """The caller disconnected before the request was sent or replayed."""
 
 
-def load_providers(cfg: dict, config_dir: Path, state_dir: Path) -> dict:
-    """Validate cfg["providers"] and build one provider object per entry. A broken
-    entry stops startup, like the rest of the config; a missing credential only
-    marks that provider down."""
+def provider_specs(cfg: dict) -> dict:
+    """Validate provider configuration without loading credentials."""
     specs = cfg.get("providers", {})
     if not isinstance(specs, dict):
         raise SystemExit("providers must map names to provider objects")
@@ -147,10 +145,14 @@ def load_providers(cfg: dict, config_dir: Path, state_dir: Path) -> dict:
                                  "an optional port from 1 to 65535, and no user info, query or fragment")
             if not isinstance(spec.get("token_file"), str) or not spec["token_file"].strip():
                 raise SystemExit(f"provider '{name}': static-bearer needs a token_file")
-            table[name] = StaticBearer(name, spec, config_dir)
-        else:
-            table[name] = OpenAISiwc(name, spec, state_dir)
+        table[name] = spec
     return table
+
+
+def load_providers(cfg: dict, config_dir: Path, state_dir: Path) -> dict:
+    return {name: (StaticBearer(name, spec, config_dir) if spec["kind"] == "static-bearer"
+                   else OpenAISiwc(name, spec, state_dir))
+            for name, spec in provider_specs(cfg).items()}
 
 
 async def maintain_loop(table: dict) -> None:
@@ -869,8 +871,8 @@ def earliest_refresh(rec: dict) -> int:
     return int(value) if number(value) else 0
 
 
-def write_private(path: Path, text: str) -> None:
-    """Atomic owner-only write. The file it replaces is kept as <name>.prev."""
+def write_private(path: Path, text: str, *, backup: bool = True) -> None:
+    """Atomic owner-only write. By default the old file is kept as <name>.prev."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.unlink(missing_ok=True)  # left by a crash of an earlier process with this pid
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -879,7 +881,7 @@ def write_private(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        if path.exists():
+        if backup and path.exists():
             prev = path.with_name(path.name + ".prev")
             prev.unlink(missing_ok=True)
             try:
@@ -893,7 +895,11 @@ def write_private(path: Path, text: str) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    fsync_directory(path.parent)
+
+
+def fsync_directory(path: Path) -> None:
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dfd)
     finally:

@@ -1,15 +1,18 @@
-"""install.sh preflight under a temporary prefix: unknown deployments are refused untouched.
+"""install.sh preflight and activation under a temporary prefix with fake systemd.
 
   python3 tests/test_install_preflight.py
 
-Only the checks that run before any system change are exercised; the build itself
-needs root, apt and network and is covered by the container lifecycle run.
+Activation tests reuse a staged release with the test interpreter, so no build or network is needed.
 """
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from test_admin import Fixture
 
 ROOT = Path(__file__).resolve().parent.parent
 UNIT_LINE = "ExecStart=/opt/claude-rotate/current/.venv/bin/python /opt/claude-rotate/current/deploy/systemd_runner.py\n"
@@ -59,6 +62,81 @@ def link_current(target):
     return setup
 
 
+def upgrade_case(name, *, invalid_config):
+    f = Fixture()
+    try:
+        opt = f.prefix / "opt/claude-rotate"
+        current = opt / "current"
+        previous = opt / "releases/old"
+        release = opt / "releases/cccccccccccc"
+        for path in (previous, release / ".venv/bin", release / "deploy", f.tokens):
+            path.mkdir(parents=True)
+        current.symlink_to(previous)
+        (release / ".claude-rotate-release").touch()
+        python = release / ".venv/bin/python"
+        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        python.chmod(0o700)
+        for source in ("rotator.py", "providers.py", "oai_compat.py", "pricing.py", "quota_rate.py",
+                       "deploy/claude_rotate_admin.py"):
+            shutil.copy(ROOT / source, release / source)
+        unit = f.prefix / "etc/systemd/system/claude-rotate.service"
+        old_unit = UNIT_LINE + "# previous unit\n"
+        unit.write_text(old_unit)
+        (f.etc / "fake-account").write_text("fake")
+        f.config.write_text(json.dumps({
+            "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if invalid_config else 1}],
+            "devices": {"fixture": "fake-device"},
+        }))
+        stubs = {
+            "getent": "exit 0",
+            "adduser": "exit 9",
+            "sha256sum": '[ "$#" -ne 0 ] || cat >/dev/null\nprintf "%s\\n" cccccccccccc',
+            "chown": "exit 0",
+            "runuser": '[ "$1 $2 $3" = "-u claude-rotate --" ] || exit 9\n'
+                       f'readlink "$CLAUDE_ROTATE_PREFIX/opt/claude-rotate/current" > "{f.fake / "check-current"}"\n'
+                       'shift 3\nexec "$@"',
+        }
+        if not invalid_config:
+            previous = opt / "releases/recent"
+            previous.mkdir()
+            stubs["flock"] = f'ln -sfnT -- "{previous}" "{current}"\nexec /usr/bin/flock "$@"'
+        for tool, code in stubs.items():
+            path = f.bin / tool
+            path.write_text(f"#!/bin/sh\n{code}\n")
+            path.chmod(0o700)
+        (f.bin / "install").write_text(f"""#!{sys.executable}
+import os, sys
+args = iter(sys.argv[1:])
+safe = []
+for arg in args:
+    if arg in ('-o', '-g'):
+        next(args)
+    else:
+        safe.append(arg)
+os.execv('/usr/bin/install', ['install', *safe])
+""")
+        (f.bin / "install").chmod(0o700)
+        f.set_active(True)
+        (f.fake / "fail-start").touch()
+        r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
+                           capture_output=True, timeout=30)
+        if invalid_config:
+            assert r.returncode == 1 and "weight must be a number > 0" in r.stderr, r
+            assert current.resolve() == previous and unit.read_text() == old_unit
+            assert not any(line.startswith(("daemon-reload", "restart")) for line in f.calls()), f.calls()
+        else:
+            assert r.returncode == 1 and "did not start" in r.stderr, r
+            assert current.resolve() == release
+            assert unit.with_suffix(".service.prev").read_text() == old_unit
+            assert f"ln -sfnT -- {previous} {current}" in r.stderr
+            assert f"{unit}.prev {unit}" in r.stderr
+            assert "restart claude-rotate.service" in f.calls()
+        assert (f.fake / "check-current").read_text().strip() == str(previous)
+        print(f"ok   {name}")
+    finally:
+        f.cleanup()
+
+
 def main():
     outside = Path(tempfile.mkdtemp(prefix="claude-rotate-unrelated-"))
     try:
@@ -106,8 +184,9 @@ def main():
         case("well-formed-layout-passes-preflight", well_formed, False, "group claude-rotate is missing")
         assert (outside / "sentinel").read_text() == "do not touch"
     finally:
-        import shutil
         shutil.rmtree(outside, ignore_errors=True)
+    upgrade_case("invalid gateway config aborts the upgrade before switching current", invalid_config=True)
+    upgrade_case("failed start prints a rollback to the saved release and unit", invalid_config=False)
     print("install preflight checks passed")
 
 

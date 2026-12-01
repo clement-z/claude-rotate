@@ -88,7 +88,8 @@ class StorageTests(unittest.TestCase):
     def test_storage_failure_does_not_break_proxy_accounting(self):
         import errno
         error = OSError(errno.ENOSPC, 'test disk full')
-        with patch.object(Path, 'write_text', side_effect=error):
+        with patch.object(R, 'STATE_PATH', Path(self.temp.name) / 'state.json'), \
+                patch.object(os, 'fsync', side_effect=error):
             R.save_state()
         with patch.object(Path, 'open', side_effect=error):
             R.audit(self.row(1))

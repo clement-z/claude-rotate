@@ -960,6 +960,14 @@ with patch.object(R, "RATELIMIT_HEADERS_PATH", snapshot_path), patch.object(R, "
         asyncio.run(shutdown())
     check("snapshot load prunes removed accounts and shutdown retries a failed save",
           json.loads(snapshot_path.read_text()) == {"a": models} and not R.RATELIMIT_HEADERS_DIRTY)
+    with patch.multiple(R, ROLLUP={"days": {}}, ROLLUP_DIRTY=True, USAGE_PATH=tmp / "shutdown-usage.json",
+                        QUOTAS_PATH=tmp / "shutdown-quotas.json", QUOTAS_SAVED={"text": None},
+                        PROVIDERS={"test": SimpleNamespace(quotas={"codex": {"seen_at": 1}})},
+                        save_quota_history=lambda now: None, refresh_loop=idle_task), \
+         patch.object(R.providers, "maintain_loop", idle_task):
+        asyncio.run(shutdown())
+        check("shutdown writes the dirty usage rollup and latest provider quotas",
+              R.USAGE_PATH.exists() and not R.ROLLUP_DIRTY and R.QUOTAS_PATH.exists())
     R.remember_ratelimits("a", "claude-tick", "/v1/messages", 200, {}, time.time())
     sleeps = []
 

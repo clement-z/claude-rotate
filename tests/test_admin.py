@@ -299,6 +299,19 @@ def test_status_has_no_secrets(f):
     assert "token validity is only visible through real upstream traffic" in human.stdout
 
 
+def test_status_reports_last_start_error(f):
+    f.state_dir.mkdir(parents=True, exist_ok=True)
+    marker = f.state_dir / "startup_error.json"
+    error = {"at": time.time(), "message": "max_request_bytes must be an integer"}
+    marker.write_text(json.dumps(error))
+    try:
+        status = f.run("status")
+        assert "last start error" in status.stdout and error["message"] in status.stdout
+        assert json.loads(f.run("status", "--json").stdout)["last_start_error"] == error
+    finally:
+        marker.unlink()
+
+
 def test_status_provider_billing(f):
     f.set_active(False)
     original = f.config.read_bytes()
@@ -826,7 +839,7 @@ def main():
              "test_add_token_and_renewal", "test_add_user_activation_and_duplicates",
              "test_readiness_needs_enabled_nonempty_token", "test_inherited_lock_descriptor",
              "test_restart_failure_is_reported", "test_concurrent_add_users_are_serialized",
-             "test_status_has_no_secrets", "test_status_provider_billing",
+             "test_status_has_no_secrets", "test_status_reports_last_start_error", "test_status_provider_billing",
              "test_status_live_query_uses_header", "test_status_reports_malformed_config_pin",
              "test_ratelimits_live_offline_and_rotated",
              "test_rotate_rejections_do_not_mutate", "test_rotate_refuses_split_route_noop",

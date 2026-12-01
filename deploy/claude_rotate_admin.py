@@ -46,6 +46,7 @@ CONFIG = ETC / "config.json"
 TOKENS = ETC / "tokens"
 STATE_DIR = P("/var/lib/claude-rotate")
 STATE = STATE_DIR / "state.json"
+STARTUP_ERROR = STATE_DIR / "startup_error.json"
 RATELIMIT_HEADERS = STATE_DIR / "ratelimit_headers.json"
 RATELIMIT_HEADERS_MAX_BYTES = 8 * 1024 * 1024
 AUDIT_PATH = P("/var/log/claude-rotate/audit.jsonl")
@@ -1360,8 +1361,25 @@ def pin_view(pin, source):
             "source": source if source in ("config", "runtime", "automatic") else "unknown"}
 
 
+def last_start_error():
+    try:
+        with os.fdopen(os.open(STARTUP_ERROR, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            data = f.read(4097)
+        if len(data) <= 4096:
+            error = object_fields(json.loads(data))
+            if (at := state_number(error.get("at"))) and (message := entry_text(error.get("message"), 512)):
+                return {"at": at, "message": message}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 def collect_status():
     report = {"unit_installed": unit_installed(), "unit": unit_properties(), **release_info()}
+    if error := last_start_error():
+        report["last_start_error"] = error
     try:
         cfg = load_config()
     except Refused as exc:
@@ -1498,6 +1516,8 @@ def cmd_status(args) -> int:
         f"enabled: {unit.get('UnitFileState', 'unknown')}; restarts: {unit.get('NRestarts', '?')}")
     out(f"release: {report.get('current') or 'none'}"
         + (f" (installed {report['release'].get('installed_at')})" if report.get("release") else ""))
+    if failure := report.get("last_start_error"):
+        out(f"last start error at {fmt_time(failure['at'])}: {diagnostic_text(failure['message'])}")
     if "config_error" in report:
         out(f"config: ERROR {report['config_error']}")
         return EXIT_REFUSED

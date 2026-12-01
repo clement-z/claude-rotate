@@ -85,24 +85,27 @@ if [ -L "$WRAPPER" ] || { [ -e "$WRAPPER" ] && ! { [ -f "$WRAPPER" ] && grep -qx
 fi
 # current must be a symlink to a direct child of releases/ (canonical paths); anything
 # else is another deployment and is never overwritten or deleted.
-current_target=""
-if [ -L "$CURRENT" ]; then
-    raw_target=$(readlink -- "$CURRENT")
-    case "$raw_target" in /*) target_path="$raw_target" ;; *) target_path="$OPT/$raw_target" ;; esac
-    [ -L "$target_path" ] && die "$CURRENT points at a symbolic link ($raw_target); not a layout install.sh manages"
-    canon_target=$(realpath -m -- "$target_path")
-    canon_releases=$(realpath -m -- "$RELEASES")
-    case "$canon_target" in
-        "$canon_releases"/*) target_name="${canon_target#"$canon_releases"/}" ;;
-        *) die "$CURRENT points outside $RELEASES ($raw_target); not a layout install.sh manages" ;;
-    esac
-    case "$target_name" in
-        ""|.|..|*/*) die "$CURRENT must point at a direct child of $RELEASES (found $raw_target)" ;;
-    esac
-    current_target="$canon_target"
-elif [ -e "$CURRENT" ]; then
-    die "$CURRENT exists and is not a symbolic link; this is not a layout install.sh manages"
-fi
+read_current_target() {
+    local raw_target target_path canon_target canon_releases target_name
+    if [ -L "$CURRENT" ]; then
+        raw_target=$(readlink -- "$CURRENT")
+        case "$raw_target" in /*) target_path="$raw_target" ;; *) target_path="$OPT/$raw_target" ;; esac
+        [ -L "$target_path" ] && die "$CURRENT points at a symbolic link ($raw_target); not a layout install.sh manages"
+        canon_target=$(realpath -m -- "$target_path")
+        canon_releases=$(realpath -m -- "$RELEASES")
+        case "$canon_target" in
+            "$canon_releases"/*) target_name="${canon_target#"$canon_releases"/}" ;;
+            *) die "$CURRENT points outside $RELEASES ($raw_target); not a layout install.sh manages" ;;
+        esac
+        case "$target_name" in
+            ""|.|..|*/*) die "$CURRENT must point at a direct child of $RELEASES (found $raw_target)" ;;
+        esac
+        printf '%s\n' "$canon_target"
+    elif [ -e "$CURRENT" ]; then
+        die "$CURRENT exists and is not a symbolic link; this is not a layout install.sh manages"
+    fi
+}
+read_current_target >/dev/null
 
 # --- prerequisites ------------------------------------------------------------------
 need_pkgs=()
@@ -129,6 +132,7 @@ install -d -m 0755 -- "$P/run"
 [ -L "$LOCK" ] && die "$LOCK is a symbolic link"
 exec 9>>"$LOCK"
 flock -w 120 9 || die "another claude-rotate install/uninstall/admin command is running"
+current_target=$(read_current_target)
 # The admin reuses this held descriptor instead of taking a second lock on the same file.
 export CLAUDE_ROTATE_LOCK_FD=9
 
@@ -198,11 +202,29 @@ case "$init_rc" in
     0|3) ;;
     *) die "configuration check failed (exit $init_rc); fix $ETC/config.json and rerun" ;;
 esac
+if [ "$init_rc" -eq 0 ]; then
+    # Match the unit's resource overrides without inheriting the caller's environment.
+    mapfile -t unit_limits < <(sed -n 's/^Environment=\(CLAUDE_ROTATE_[A-Z0-9_]*=[0-9][0-9]*\)$/\1/p' \
+        "$SRC/deploy/claude-rotate.service")
+    if ! runuser -u "$SERVICE_USER" -- env -i "CLAUDE_ROTATE_CONFIG=$ETC/config.json" "${unit_limits[@]}" \
+            "$release/.venv/bin/python" -B "$release/rotator.py" --check-config; then
+        die "gateway configuration check failed; fix $ETC/config.json and rerun"
+    fi
+elif [ -n "$current_target" ] && systemctl is-active --quiet claude-rotate.service; then
+    die "configuration needs setup; leaving the running release in place"
+fi
 
 # --- unit, admin command, current symlink -------------------------------------------------------
+saved_unit=0
 if [ -f "$UNIT" ] && cmp -s -- "$SRC/deploy/claude-rotate.service" "$UNIT"; then
     say "unit already installed"
 else
+    if [ -f "$UNIT" ]; then
+        unit_tmp=$(mktemp -- "${UNIT}.prev.XXXXXX")
+        install -o root -g root -m 0644 -- "$UNIT" "$unit_tmp"
+        mv -Tf -- "$unit_tmp" "$UNIT.prev"
+        saved_unit=1
+    fi
     install -o root -g root -m 0644 -- "$SRC/deploy/claude-rotate.service" "$UNIT"
     say "installed $UNIT"
 fi
@@ -230,11 +252,31 @@ if [ "$current_target" != "$release" ]; then
     mv -Tf -- "$link_tmp" "$CURRENT"
     say "current -> $release"
 fi
+
+rollback_hint() {
+    if [ -d "$current_target" ] && { [ "$current_target" != "$release" ] || [ "$saved_unit" -eq 1 ]; }; then
+        echo "Rollback to the previous release:" >&2
+        echo "  sudo systemctl stop claude-rotate.service" >&2
+        printf '  sudo ln -sfnT -- %q %q\n' "$current_target" "$CURRENT" >&2
+        if [ "$saved_unit" -eq 1 ]; then
+            printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$UNIT.prev" "$UNIT" >&2
+        fi
+        echo "  sudo systemctl daemon-reload" >&2
+        echo "  sudo systemctl start claude-rotate.service" >&2
+    fi
+}
+
 # Verify only once the ExecStart path exists through the current symlink.
 if [ -z "$P" ] && command -v systemd-analyze >/dev/null 2>&1; then
-    systemd-analyze verify "$UNIT"
+    if ! systemd-analyze verify "$UNIT"; then
+        rollback_hint
+        die "unit verification failed"
+    fi
 fi
-systemctl daemon-reload
+if ! systemctl daemon-reload; then
+    rollback_hint
+    die "systemd daemon-reload failed"
+fi
 
 # --- activation -------------------------------------------------------------------------------
 set +e
@@ -251,6 +293,7 @@ case "$activate_rc" in
         echo "  sudo claude-rotate-admin add-user alice-laptop"
         ;;
     *)
+        rollback_hint
         die "installed, but the service did not start (exit $activate_rc); see journalctl -u claude-rotate -n 50 --no-pager"
         ;;
 esac

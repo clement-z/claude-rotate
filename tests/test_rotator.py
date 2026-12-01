@@ -1,6 +1,9 @@
 """Offline tests for claude-rotate switch logic (pick_account / note_response)."""
 import asyncio
 import json
+import os
+import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -228,6 +231,26 @@ v = run(R.note_response("a", headers(u5=1.0, r5=now + 600, status="rejected"), 4
 check("the pin ends at quota exhaustion without a switch", v == "exhausted" and "pinned" not in R.STATE)
 
 # 13. Old files migrate atomically and can be loaded again without rewriting.
+for label, corrupt in (
+        ("empty", b""),
+        ("wrong-shaped", b'{"version":1,"accounts":{"a":[]},"events":[],"routes":{}}'),
+        ("malformed claims", b'{"accounts":{"a":{"claims":[]}},"events":[]}')):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state.json"
+        path.write_bytes(corrupt)
+        result = subprocess.run(
+            [sys.executable, "-c", "import rotator as r; "
+             "assert r.STATE['active_account'] == next(iter(r.ACCOUNTS)); "
+             "assert not r.STATE['events']; assert r.STORAGE_ERRORS['state_load']['count'] == 1"],
+            cwd=Path(R.__file__).parent,
+            env=dict(os.environ, CLAUDE_ROTATE_STATE=str(path), CLAUDE_ROTATE_AUDIT=str(path.with_suffix(".log"))),
+            capture_output=True, text=True, timeout=10,
+        )
+        backups = list(path.parent.glob("state.json.corrupt-*"))
+        check(f"startup quarantines state with {label} and uses defaults",
+              result.returncode == 0 and "state.json.corrupt-" in result.stderr
+              and len(backups) == 1 and backups[0].read_bytes() == corrupt)
+
 legacy = {"active_account": "a", "pinned": "a", "last_switch_ts": now - 100,
           "events": [{"type": "switch", "to": "a"}], "other": {"keep": True},
           "accounts": {"a": {"util_5h": 0.3, "reset_5h": now + 1000, "util_7d": 0.69,
@@ -237,7 +260,13 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "state.json"
     path.write_text(json.dumps(legacy))
     with patch.object(R, "STATE_PATH", path):
-        migrated = R.load_state()
+        synced = []
+        def track_sync(fd):
+            synced.append((stat.S_ISDIR(os.fstat(fd).st_mode), json.loads(path.read_text()).get("version")))
+        with patch.object(R.os, "fsync", side_effect=track_sync):
+            migrated = R.load_state()
+        check("state writes sync the file before replacing it and the directory after",
+              synced == [(False, None), (True, R.STATE_VERSION)])
         check("legacy state migrates once to general claims and both family routes",
               migrated == json.loads(path.read_text()) and migrated["version"] == R.STATE_VERSION
               and migrated["accounts"]["a"]["claims"] == {

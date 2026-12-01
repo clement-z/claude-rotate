@@ -1,9 +1,11 @@
 """Real local sockets verify readiness, watchdog notifications and shutdown."""
 import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,10 +13,56 @@ from unittest.mock import patch
 
 import uvicorn
 
-spec = importlib.util.spec_from_file_location('systemd_runner',
-    Path(__file__).resolve().parent.parent / 'deploy/systemd_runner.py')
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('systemd_runner', ROOT / 'deploy/systemd_runner.py')
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
+
+
+class StartupTests(unittest.TestCase):
+    def test_check_uses_gateway_validation_without_opening_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            state = root / "state.json"
+            state.mkdir()  # A normal state load must fail.
+            (root / "fake-account").write_text("fake")
+            cfg = {"accounts": [{"name": "fixture", "token_file": "fake-account"}],
+                   "devices": {"test": "fake-device"}, "refresh_idle_s": 0}
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config), CLAUDE_ROTATE_STATE=str(state),
+                       CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            for edits, error in (({}, None), ({"max_image_request_bytes": 0}, "max_image_request_bytes"),
+                                 ({"providers": {"other": {"kind": "invalid"}}}, "kind must be"),
+                                 ({"port": "not a port"}, "port must be")):
+                with self.subTest(edits=edits):
+                    config.write_text(json.dumps(cfg | edits))
+                    result = subprocess.run([sys.executable, str(ROOT / "rotator.py"), "--check-config"],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
+                    if error:
+                        self.assertIn(error, result.stderr)
+                    self.assertNotIn("state.json", result.stderr)
+                    self.assertTrue(state.is_dir())
+
+    def test_runner_records_the_last_start_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "accounts": [{"name": "fixture", "token_file": "unused", "weight": 0}],
+                "devices": {"test": "fake-device"},
+            }))
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config),
+                       CLAUDE_ROTATE_STATE=str(root / "state.json"), CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            result = subprocess.run([sys.executable, str(ROOT / "deploy/systemd_runner.py")], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            error_path = root / "startup_error.json"
+            self.assertTrue(error_path.is_file(), result.stderr)
+            error = json.loads(error_path.read_text())
+            self.assertIn("weight must be a number > 0", error["message"])
+            self.assertGreater(error["at"], 0)
+            self.assertEqual(error_path.stat().st_mode & 0o777, 0o600)
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -82,6 +130,8 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         seen = {}
 
         class FakeServer:
+            ready = True
+
             def __init__(self, config, notifier):
                 seen['config'] = config
 
