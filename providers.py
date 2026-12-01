@@ -383,9 +383,10 @@ class OpenAISiwc:
         self.name, self.prefix = name, spec["prefix"]
         self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         self.catalog_path = state_dir / f"model_variants.{name}.json"
-        # Variant slugs an upstream catalog listed as real models, with the hour each
-        # was last listed. They stay reserved for upstream until RESERVED_SLUG_S pass.
-        self.model_collisions: dict[str, int] = {}
+        # Variant slugs an upstream catalog listed as real models: [hour last listed,
+        # hour a catalog first omitted it since, or None]. Each stays reserved for
+        # upstream until catalogs have omitted it for RESERVED_SLUG_S.
+        self.model_collisions: dict[str, list] = {}
         self.advertised_variants: set[str] = set()
         self._saved_catalog = self.load_variant_catalog()
         self.catalog_etags: dict[str, str] = {}
@@ -413,8 +414,11 @@ class OpenAISiwc:
                     if isinstance(real, list):  # saved before reserved slugs were released
                         real = {slug: catalog_hour() for slug in real if isinstance(slug, str)}
                     if isinstance(real, dict):
-                        self.model_collisions.update((slug, seen) for slug, seen in real.items()
-                                                     if MODEL_SLUG.fullmatch(slug) and type(seen) is int)
+                        for slug, times in real.items():
+                            times = [times, None] if type(times) is int else times
+                            if (MODEL_SLUG.fullmatch(slug) and isinstance(times, list) and len(times) == 2
+                                    and type(times[0]) is int and (times[1] is None or type(times[1]) is int)):
+                                self.model_collisions[slug] = times
                     if isinstance(advertised, list):
                         self.advertised_variants.update(slug for slug in advertised
                                                         if isinstance(slug, str) and MODEL_SLUG.fullmatch(slug))
@@ -446,11 +450,18 @@ class OpenAISiwc:
         bases = {entry["slug"]: entry for entry in models
                  if isinstance(entry, dict) and isinstance(entry.get("slug"), str)}
         # Catalogs can differ by client version. A slug known to be real stays
-        # reserved for upstream until no catalog has listed it for RESERVED_SLUG_S.
+        # reserved for upstream until catalogs seen over RESERVED_SLUG_S omit it, so
+        # one catalog after a long gap does not release it.
         now = catalog_hour()
-        self.model_collisions.update(dict.fromkeys(bases.keys() & self.model_variants.keys(), now))
-        for slug, seen in list(self.model_collisions.items()):
-            if now - seen > RESERVED_SLUG_S:
+        listed = bases.keys() & self.model_variants.keys()
+        for slug in listed:
+            self.model_collisions[slug] = [now, None]
+        for slug, (seen, omitted) in list(self.model_collisions.items()):
+            if slug in listed:
+                continue
+            if omitted is None:
+                self.model_collisions[slug] = [seen, now]
+            elif now - omitted >= RESERVED_SLUG_S:
                 del self.model_collisions[slug]
         added = {}
         windows = set()
