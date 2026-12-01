@@ -162,6 +162,10 @@ os.execve(arg, [arg, *args], env)
         (f.bin / "systemd-run").chmod(0o700)
         f.set_active(problem not in ("missing-token", "missing-token-config"))
         (f.fake / "fail-start").touch()
+        if problem == "reload":
+            (f.fake / "fail-reload").touch()
+        if problem == "no-manager":
+            (f.bin / "busctl").write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n")
         if problem == "interrupted":
             mv = f.bin / "mv"
             mv.write_text('#!/bin/sh\ncase "$*" in */.claude-rotate-admin.*) exit 1;; esac\nexec /usr/bin/mv "$@"\n')
@@ -174,11 +178,13 @@ os.execve(arg, [arg, *args], env)
             mv.unlink()
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
                            capture_output=True, timeout=30)
-        if problem != "missing-token-running":
+        if problem not in ("missing-token-running", "reload", "no-manager"):
             assert (f.fake / "check-current").read_text().strip() == str(previous)
         errors = {"config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
                   "missing-token-running": "leaving the running release in place",
-                  "missing-token-config": "weight must be a number > 0"}
+                  "missing-token-config": "weight must be a number > 0",
+                  "reload": "systemctl daemon-reload failed",
+                  "no-manager": "could not read the service environment from systemd"}
         if problem == "missing-token":
             # A stopped install that still needs setup upgrades like a first install.
             assert r.returncode == 0 and "setup needed" in r.stdout, r
@@ -265,6 +271,8 @@ def main():
     upgrade_case("failed start prints a rollback to the saved release and unit", problem="startup")
     upgrade_case("an invalid effective drop-in aborts the upgrade", problem="drop-in")
     upgrade_case("a retry after an interrupted wrapper install retains the rollback unit", problem="interrupted")
+    upgrade_case("a failed daemon-reload is reported as such", problem="reload")
+    upgrade_case("an unreachable service manager is not reported as a config error", problem="no-manager")
     upgrade_case("a stopped installation that needs setup is checked and upgraded", problem="missing-token")
     upgrade_case("a running installation that needs setup keeps its release", problem="missing-token-running")
     upgrade_case("a config error still blocks an upgrade that needs setup", problem="missing-token-config")

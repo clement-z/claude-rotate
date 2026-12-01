@@ -286,8 +286,20 @@ else
 fi
 
 # Reload the candidate unit so the check sees its effective environment and drop-ins.
-if ! systemctl daemon-reload || ! "$release/.venv/bin/python" -IB \
-        "$release/deploy/systemd_runner.py" --check-unit ${check_args[@]+"${check_args[@]}"}; then
+check_failure=""
+if ! systemctl daemon-reload; then
+    check_failure="systemctl daemon-reload failed; see the systemd journal"
+else
+    check_rc=0
+    "$release/.venv/bin/python" -IB "$release/deploy/systemd_runner.py" --check-unit \
+        ${check_args[@]+"${check_args[@]}"} || check_rc=$?
+    case "$check_rc" in
+        0) ;;
+        2) check_failure="could not read the service environment from systemd (busctl); is the manager running?" ;;
+        *) check_failure="gateway configuration check failed; check $ETC/config.json and systemd drop-ins" ;;
+    esac
+fi
+if [ -n "$check_failure" ]; then
     if [ -n "$undo_unit" ]; then
         install -o root -g root -m 0644 -- "$undo_unit" "$UNIT"
         rm -f -- "$undo_unit"
@@ -296,7 +308,7 @@ if ! systemctl daemon-reload || ! "$release/.venv/bin/python" -IB \
         rm -f -- "$UNIT"
         systemctl daemon-reload || say "could not reload systemd after removing the candidate unit"
     fi
-    die "gateway configuration check failed; check $ETC/config.json and systemd drop-ins, then rerun"
+    die "$check_failure, then rerun"
 fi
 [ -z "$undo_unit" ] || rm -f -- "$undo_unit"
 # From here on the unit or current may differ from what ran before: any failure,

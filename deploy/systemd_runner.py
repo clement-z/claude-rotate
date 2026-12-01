@@ -177,8 +177,9 @@ def check_unit_config(incomplete=False):
                                     sys.executable, "-B", str(root / "rotator.py"), "--check-config",
                                     *(["--incomplete"] if incomplete else [])])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        # Exit 2: the environment could not be read, which is not a configuration error.
         print("could not check the effective systemd service environment", file=sys.stderr)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

@@ -45,7 +45,8 @@ case "$1" in
     echo inactive > "$d/active" ;;
   disable) echo disabled > "$d/enabled"; case "$*" in *--now*) echo inactive > "$d/active" ;; esac ;;
   show) printf 'ActiveState=%s\nSubState=running\nNRestarts=0\nUnitFileState=%s\nMainPID=0\n' "$(state)" "$(enabled)" ;;
-  daemon-reload|reset-failed) ;;
+  daemon-reload) if [ -e "$d/fail-reload" ]; then exit 1; fi ;;
+  reset-failed) ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 9 ;;
 esac
 """
