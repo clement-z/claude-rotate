@@ -1079,6 +1079,7 @@ snapshot_path = tmp / "ratelimit_headers.json"
 with patch.object(R, "STATE_PATH", tmp / "diagnostic-state.json"), patch.object(R, "RATELIMIT_HEADERS_PATH", snapshot_path), \
      patch.object(R, "save_state", lambda: R.write_state(R.STATE)):
     call("/v1/messages?ignore=query-marker", body={"model": long_model})
+    R.flush_state()
     saved = json.loads(R.STATE_PATH.read_text())
     check("answer writes do not save the latest table in either state or the snapshot",
           "latest_ratelimits" not in saved and not snapshot_path.exists() and R.RATELIMIT_HEADERS_DIRTY)

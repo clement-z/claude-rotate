@@ -93,6 +93,7 @@ async def lifespan(app):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        flush_state()
         save_rollup()
         save_quotas()
         save_quota_history(time.time())
@@ -467,11 +468,13 @@ def seed_routes(state: dict) -> None:
                                 "manual_account": manual} for family in MODEL_FAMILIES}
 
 
-def write_state(state: dict) -> None:
+def write_state(state: dict) -> bool:
     try:
         providers.write_private(STATE_PATH, json.dumps(state, indent=2), backup=False)
     except OSError as exc:
         storage_error("state_write", exc)
+        return False
+    return True
 
 
 def read_saved_state() -> dict | None:
@@ -596,10 +599,17 @@ def load_state() -> dict:
 
 
 STATE = load_state()
+STATE_DIRTY = False
 
 
 def save_state() -> None:
-    write_state(STATE)
+    global STATE_DIRTY
+    STATE_DIRTY = not write_state(STATE)
+
+
+def flush_state() -> None:
+    if STATE_DIRTY:
+        save_state()
 
 
 def audit(rec: dict) -> None:
@@ -1156,8 +1166,10 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
                         model=None, path: str | None = None, rec: dict | None = None,
                         received_at: float | None = None, started_at: float | None = None) -> str | None:
     """Observe headers once and classify an automatic 429 for its own family."""
+    global STATE_DIRTY
     async with state_lock:
         info = STATE["accounts"].setdefault(account, {})
+        was_auth_failed = bool(info.get("auth_failed"))
         now = time.time()
         at = now if received_at is None else received_at
         claims = account_claims(info)
@@ -1176,9 +1188,6 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
                 STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "auth_failed",
                                         "account": account, "reason": "401 confirmed by gateway probe"})
                 STATE["events"] = STATE["events"][-200:]
-                for route_family in MODEL_FAMILIES:
-                    if family_route(route_family)["active_account"] == account:
-                        select_account(route_family, now)
         elif (status != 401 and (200 <= status < 300 or has_claims)
               and started >= last_401):
             for key in ("auth_failed", "auth_failures", "auth_failed_since", "last_401_at"):
@@ -1198,10 +1207,16 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
             info.pop("answers_without_quota_headers", None)
         elif (family is not None or probe) and (200 <= status < 300 or status == 429):
             info["answers_without_quota_headers"] = info.get("answers_without_quota_headers", 0) + 1
+        STATE_DIRTY = True
+        if bool(info.get("auth_failed")) != was_auth_failed:
+            if info.get("auth_failed"):
+                for route_family in MODEL_FAMILIES:
+                    if family_route(route_family)["active_account"] == account:
+                        select_account(route_family, now)
+            flush_state()
         if policy == "observe":
             if not has_claims:
                 print(f"warning: usage refresh of {account}: HTTP {status} without usage headers", file=sys.stderr)
-            save_state()
             return None
         family = family or "default"
         if status == 429 and blocker_deadline(account, family, now) <= now:
@@ -1216,20 +1231,15 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
                     pace = 15
                 pace = min(max(pace, 0), 60) if providers.number(pace) else 15
                 info.setdefault("pace_by_family", {})[family] = now + pace
-                save_state()
                 return "burst"
         if status == 429:
             if policy == "strict":
-                save_state()
                 return "strict"
             target = select_account(family, now, update=policy == "automatic")
-            save_state()
             return "switched" if target is not None and target != account else "exhausted"
         if policy == "automatic" and family_route(family)["active_account"] == account:
             target = select_account(family, now)
-            save_state()
             return "switched" if target is not None and target != account else None
-        save_state()
         return None
 
 
@@ -1322,7 +1332,7 @@ async def refresh_loop() -> None:
             ok = False
             print(f"warning: refresh_idle_accounts failed ({type(exc).__name__})", file=sys.stderr)
         now = time.time()
-        for step, args in ((record_history, (now,)), (save_rollup, ()), (save_quotas, ()),
+        for step, args in ((record_history, (now,)), (flush_state, ()), (save_rollup, ()), (save_quotas, ()),
                            (save_quota_history, (now,)), (save_ratelimit_headers, ()), (save_storage_errors, ())):
             try:
                 step(*args)
@@ -3140,6 +3150,7 @@ def add_claude_audit_fields(rec: dict, upstream: httpx.Response, account: str, r
 async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, rec: dict,
                         request: Request | None = None, *, family: str | None = None):
     """Choose an account on every attempt and observe its headers before handing off the body."""
+    global STATE_DIRTY
     route_family = family or "default"
     hold_deadline = time.monotonic() + HOLD_MAX_S
     retries = 0
@@ -3182,7 +3193,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
                             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "hold", "family": route_family,
                             "from": source, "to": source, "reason": f"all accounts spent; holding {round(wait)}s"})
                         STATE["events"] = STATE["events"][-200:]
-                        save_state()
+                        STATE_DIRTY = True
                     else:
                         account = next_blocked_account(family, enabled, now)
                 elif policy != "strict":

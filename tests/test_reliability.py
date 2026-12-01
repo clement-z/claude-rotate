@@ -96,6 +96,22 @@ class StorageTests(unittest.TestCase):
         self.assertGreaterEqual(R.STORAGE_ERRORS['state_write']['count'], 1)
         self.assertGreaterEqual(R.STORAGE_ERRORS['audit_write']['count'], 1)
 
+    def test_quota_observations_share_one_durable_state_flush(self):
+        path = Path(self.temp.name) / 'state.json'
+        account = next(iter(R.ACCOUNTS))
+        state = {'active_account': account, 'accounts': {}, 'events': []}
+        with patch.object(R, 'STATE_PATH', path), patch.object(R, 'STATE', state), \
+                patch.object(os, 'fsync', wraps=os.fsync) as sync:
+            for util in ('0.1', '0.2', '0.3'):
+                headers = httpx.Headers({'anthropic-ratelimit-unified-7d-utilization': util})
+                asyncio.run(R.note_response(account, headers, 200, policy='strict'))
+            self.assertFalse(path.exists())
+            self.assertEqual(sync.call_count, 0)
+            R.flush_state()
+            R.flush_state()
+            self.assertEqual(sync.call_count, 2)
+            self.assertEqual(json.loads(path.read_text())['accounts'][account]['util_7d'], 0.3)
+
     def test_recent_rotation_explicitly_marks_partial_history(self):
         for i in range(40):
             R.audit(self.row(i, 'x' * 100))

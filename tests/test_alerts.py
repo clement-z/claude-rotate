@@ -33,7 +33,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
         with patch.multiple(R, LAST_LOOP_OK=None, refresh_idle_accounts=AsyncMock(side_effect=[RuntimeError(), None]),
                             record_history=Mock(__name__="record_history", side_effect=[ValueError(), None]), save_rollup=Mock(),
                             save_quotas=Mock(), save_quota_history=Mock(), save_ratelimit_headers=Mock(),
-                            save_storage_errors=Mock(), create=True), patch.object(R.asyncio, "sleep", sleep), \
+                            save_storage_errors=Mock(), flush_state=Mock(), create=True), patch.object(R.asyncio, "sleep", sleep), \
                 redirect_stderr(io.StringIO()) as logs:
             with self.assertRaises(asyncio.CancelledError):
                 await R.refresh_loop()
@@ -53,7 +53,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.multiple(R, refresh_loop=dead_loop, REFRESH_LOOP_DEAD=False, start_quota_rate_worker=Mock(),
                             save_rollup=Mock(), save_quotas=Mock(), save_quota_history=Mock(),
-                            save_ratelimit_headers=Mock(), save_storage_errors=Mock(), create=True), \
+                            save_ratelimit_headers=Mock(), save_storage_errors=Mock(), flush_state=Mock(), create=True), \
                 patch.object(R.providers, "maintain_loop", idle), redirect_stderr(io.StringIO()) as logs:
             async with R.lifespan(None):
                 await asyncio.sleep(0)
