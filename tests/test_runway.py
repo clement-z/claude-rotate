@@ -61,7 +61,11 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(default["next_reset"], self.now + WEEK / 3)
         self.assertEqual(default["accounts"], 2)
         fable = report["anthropic"]["fable"]
-        self.assertEqual((fable["minutes_left"], fable["next_reset"], fable["accounts"]), (80, self.now + 3600, 1))
+        # b has no Fable reading yet: its allowance counts as full and unknown, so 7d binds.
+        self.assertEqual((fable["claim"], fable["minutes_left"]), ("7d", 240))
+        self.assertEqual(fable["claims"]["7d_oi"]["minutes_left"], 280)
+        self.assertEqual(fable["claims"]["7d_oi"]["unknown_accounts"], 1)
+        self.assertEqual(fable["claims"]["7d_oi"]["next_reset"], self.now + 3600)
         codex = report["chatgpt"]["codex"]
         self.assertEqual((codex["minutes_left"], codex["next_reset"], codex["window_minutes"]),
                          (180, self.now + 2 * 86400, 10080))
@@ -76,12 +80,12 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.set_util("a", "5h", 0.7)
         R.record_runway(self.now + 1200)
         claude = R.runway_report(self.now + 1200)["anthropic"]
-        # 5h: 20 % in 20 minutes with 110 % left; 7d: 240 minutes; 7d_oi: 6 %/h with 88 % left.
+        # 5h: 20 % in 20 minutes with 110 % left; 7d: 240 minutes; 7d_oi: 6 %/h with 188 % left.
         self.assertEqual((claude["default"]["claim"], claude["default"]["minutes_left"]), ("5h", 110))
         self.assertEqual(claude["default"]["next_reset"], self.now + 3 * 3600)
         self.assertEqual(set(claude["default"]["claims"]), {"7d", "5h"})
         self.assertEqual((claude["fable"]["claim"], claude["fable"]["minutes_left"]), ("7d", 240))
-        self.assertEqual(claude["fable"]["claims"]["7d_oi"]["minutes_left"], 880)
+        self.assertEqual(claude["fable"]["claims"]["7d_oi"]["minutes_left"], 1880)  # b's allowance unknown
         self.assertEqual(set(claude["fable"]["claims"]), {"7d_oi", "7d"})
 
     def test_a_new_window_counts_its_usage_and_a_rejected_token_leaves_the_pool(self):
@@ -113,6 +117,7 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
             for rec, _ in records:
                 R.note_burn(rec, self.now)
         R.RUNWAY_BURNS.appendleft((self.now - 2000, ("anthropic", "default"), "old", 50.0))
+        self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(0.9, self.now + 3600)
         report = R.runway_report(self.now)
         # The default family binds on 7d, which every Claude request spends; Fable on 7d_oi.
         self.assertEqual(report["anthropic"]["default"]["claim"], "7d")
@@ -123,6 +128,7 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
 
     def test_runway_low_alert_respects_threshold_and_an_earlier_reset(self):
         self.set_util("a", "7d_oi", 0.5, self.now + 86400)
+        self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(1.0, self.now + 86400)
         R.record_runway(self.now)
         self.set_util("a", "7d", 0.3)
         self.set_util("a", "7d_oi", 0.6)
@@ -141,6 +147,23 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
                           low["runway_low", "anthropic/fable"]["family"]), (80, "fable"))
         self.set_util("a", "7d_oi", 0.6, self.now + 3600)  # a reset in 40 minutes comes first
         self.assertEqual(alerts(), {})
+
+    def test_runway_low_waits_while_a_member_is_unknown(self):
+        self.set_util("a", "7d_oi", 0.5, self.now + 86400)
+        R.record_runway(self.now)
+        self.set_util("a", "7d_oi", 0.9)  # 40 % in 20 minutes on the one account with a reading
+        R.record_runway(self.now + 1200)
+
+        def low():
+            with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                                STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
+                return {key for key in R.webhook_alerts(self.now + 1200) if key[0] == "runway_low"}
+
+        fable = R.runway_report(self.now + 1200)["anthropic"]["fable"]
+        self.assertEqual((fable["claim"], fable["minutes_left"], fable["unknown_accounts"]), ("7d_oi", 55, 1))
+        self.assertEqual(low(), set())
+        self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(0.9, self.now + 86400)
+        self.assertEqual(low(), {("runway_low", "anthropic/fable")})
 
     async def test_status_reports_runway(self):
         R.record_runway(self.now)

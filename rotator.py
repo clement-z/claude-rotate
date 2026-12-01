@@ -1497,8 +1497,10 @@ def webhook_alerts(now: float) -> dict:
     for provider, families in runway_report(now).items():
         for family, entry in families.items():
             minutes, reset = entry["minutes_left"], entry["next_reset"]
-            # A reset that comes before the runway ends is relief, not a shortfall.
-            if minutes is not None and minutes < threshold and not (reset and reset <= now + minutes * 60):
+            # A reset that comes before the runway ends is relief, not a shortfall. An account
+            # whose allowance is unknown may hold plenty: wait until every one has a reading.
+            if (minutes is not None and minutes < threshold and not (reset and reset <= now + minutes * 60)
+                    and not entry.get("unknown_accounts")):
                 alerts["runway_low", f"{provider}/{family}"] = {
                     "provider": provider, "family": family, "minutes_left": minutes, "next_reset": reset,
                     "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."}
@@ -1877,15 +1879,21 @@ def runway_members(now: float) -> dict:
     limit's weekly window, else its longest."""
     members = {}
     for claim in dict.fromkeys(c for claims in CLAUDE_FAMILY_CLAIMS.values() for c in claims):
-        group = {}
+        group, unknown = {}, {}
         for name in ACCOUNTS:
+            if not routable(name):
+                continue
             reading = claim_reading(name, claim)
             u, reset = reading.get("utilization"), reading.get("reset")
-            if routable(name) and providers.number(u) and providers.number(reset):
+            if providers.number(u) and providers.number(reset):
                 group[name] = {"u": 0.0 if reset <= now else min(max(u, 0.0), 1.0), "reset": reset,
                                "w": weight(name)}
+            else:
+                # No reading yet (idle probes use Haiku, so an unused account has no Fable
+                # reading): count its allowance as full, and as unknown.
+                unknown[name] = {"u": 0.0, "reset": None, "w": weight(name), "unknown": True}
         if group:
-            members[ANTHROPIC, claim] = group
+            members[ANTHROPIC, claim] = group | unknown
     for name, prov in PROVIDERS.items():
         if not isinstance(prov, providers.OpenAISiwc):
             continue
@@ -1909,6 +1917,8 @@ def runway_accumulate(members: dict, seen: dict, spent: dict) -> None:
         last = seen.setdefault(source, {})
         total = spent.get(source, 0.0)
         for member, m in group.items():
+            if m.get("unknown"):
+                continue
             u, reset = m["u"], m["reset"]
             if member in last:
                 prev_u, prev_reset = last[member]
@@ -1962,10 +1972,12 @@ def device_shares(now: float, sources) -> dict:
 
 
 def runway_entry(source: tuple, group: dict, spent: dict, base, now: float) -> dict:
-    resets = [m["reset"] for m in group.values() if m["reset"] > now]
+    resets = [m["reset"] for m in group.values() if m["reset"] is not None and m["reset"] > now]
     left = sum(m["w"] * (1 - m["u"]) for m in group.values())
     entry = {"minutes_left": None, "next_reset": min(resets) if resets else None,
              "rate_per_hour": None, "left_percent": round(left * 100, 1)}
+    if source[0] == ANTHROPIC:
+        entry["unknown_accounts"] = sum(1 for m in group.values() if m.get("unknown"))
     if base is None or now - base[0] < RUNWAY_MIN_SPAN_S or source not in base[1]:
         entry["note"] = "collecting: the burn rate needs 10 minutes of readings"
         return entry
