@@ -1100,8 +1100,10 @@ Omit `events` to receive all six signals.
 
 The evaluator checks every 30 seconds, starting two minutes after the gateway
 starts so that providers have refreshed expired access tokens. It sends one `active` notification and
-one `cleared` notification per condition, at least 60 seconds apart. It retries
-failed deliveries and coalesces quick transitions. Open alerts are saved in
+one `cleared` notification per condition, at least 60 seconds apart. It coalesces
+quick transitions. After a failed delivery it waits 60 seconds before trying
+again, doubling the wait after each further failure up to 15 minutes, and logs
+only when delivery starts failing and when it recovers. Open alerts are saved in
 `open_alerts.json` next to `state.json`: after a restart, a condition that is
 still active is not sent again, and one that ended is sent as `cleared`.
 Storage error history keeps the last 32 failing operations in

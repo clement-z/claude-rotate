@@ -214,7 +214,8 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 R, STATE={"accounts": {"a": {"auth_failed": True, "answers_without_quota_headers": 5}}},
                 ACCOUNTS={"a": {}}, PROVIDERS={}, STORAGE_ERRORS={}, REFRESH_LOOP_DEAD=True,
                 ALERT_CFG={"webhook": {"url": receiver.url, "format": "ntfy", "events": ["auth_failed"]},
-                           "missing_quota_headers_after": 5}), redirect_stderr(io.StringIO()) as logs:
+                           "missing_quota_headers_after": 5}), redirect_stderr(io.StringIO()) as logs, \
+                patch.dict(R.WEBHOOK_DELIVERY, failures=0, failed_at=0):
             async with httpx.AsyncClient(trust_env=False) as client:
                 opened, attempts = {}, {}
                 now = time.time()
@@ -226,6 +227,8 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(opened)
                 with patch.object(R, "WEBHOOK_MIN_INTERVAL_S", 0):
                     await R.deliver_webhook_alerts(client, opened, attempts, now + 2)
+                    self.assertEqual(len(receiver.requests), 1)  # the first backoff is 60 s
+                    await R.deliver_webhook_alerts(client, opened, attempts, now + 61)
                 self.assertEqual(len(receiver.requests), 2)
                 headers, body = receiver.requests[-1]
                 self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
@@ -234,6 +237,29 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(headers["Tags"], "warning")
                 self.assertIn(b"account a", body)
                 self.assertNotIn(receiver.url, logs.getvalue())
+
+    async def test_a_dead_webhook_backs_off_and_logs_state_changes(self):
+        with Receiver() as receiver, patch.multiple(
+                R, STATE={"accounts": {"a": {"auth_failed": True}}}, ACCOUNTS={"a": {}}, PROVIDERS={},
+                STORAGE_ERRORS={}, REFRESH_LOOP_DEAD=False, LAST_LOOP_OK=time.time() + 3600, WEBHOOK_MIN_INTERVAL_S=0,
+                ALERT_CFG={"webhook": {"url": receiver.url, "format": "json"}, "missing_quota_headers_after": 5}), \
+                patch.dict(R.WEBHOOK_DELIVERY, failures=0, failed_at=0), redirect_stderr(io.StringIO()) as logs:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                opened, attempts = {}, {}
+                now = time.time()
+                receiver.status = 503
+                sent = []
+                for offset in (0, 59, 61, 61 + 119, 61 + 121, 181 + 241, 181 + 900, 181 + 900 + 899, 181 + 1801):
+                    before = len(receiver.requests)
+                    await R.deliver_webhook_alerts(client, opened, attempts, now + offset)
+                    sent.append(len(receiver.requests) - before)
+                self.assertEqual(sent, [1, 0, 1, 0, 1, 1, 1, 0, 1])  # 60 s doubling to at most 15 min
+                self.assertEqual(logs.getvalue().count("webhook delivery failing"), 1)
+                receiver.status = 204
+                await R.deliver_webhook_alerts(client, opened, attempts, now + 181 + 1801 + 900)
+                self.assertTrue(opened)
+                self.assertEqual(logs.getvalue().count("webhook delivery recovered"), 1)
+                self.assertEqual(R.WEBHOOK_DELIVERY["failures"], 0)
 
     async def test_first_evaluation_waits_for_provider_maintenance(self):
         events = []

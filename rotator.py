@@ -1366,6 +1366,10 @@ WEBHOOK_TIMEOUT_S = 5
 # Two provider maintenance cycles: a stored access token that expired while the gateway
 # was down reads unavailable until maintain_loop refreshes it.
 WEBHOOK_STARTUP_GRACE_S = 120
+# After a failed delivery, wait 60 s, doubling per further failure, up to 15 min.
+WEBHOOK_BACKOFF_S = 60
+WEBHOOK_MAX_BACKOFF_S = 900
+WEBHOOK_DELIVERY = {"failures": 0, "failed_at": 0.0}
 STORAGE_ALERT_QUIET_S = 300
 
 
@@ -1419,6 +1423,10 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
     webhook = ALERT_CFG["webhook"]
     current = {key: details for key, details in webhook_alerts(now).items()
                if key[0] in webhook.get("events", WEBHOOK_EVENTS)}
+    delivery = WEBHOOK_DELIVERY
+    if delivery["failures"] and now - delivery["failed_at"] < min(
+            WEBHOOK_BACKOFF_S * 2 ** (delivery["failures"] - 1), WEBHOOK_MAX_BACKOFF_S):
+        return
     for key in sorted(current.keys() ^ opened.keys()):
         clock = time.monotonic()
         if clock - attempts.get(key, -float("inf")) < WEBHOOK_MIN_INTERVAL_S:
@@ -1433,8 +1441,15 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
         try:
             await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-            print(f"warning: webhook delivery failed for {key[0]} ({type(exc).__name__})", file=sys.stderr)
+            if not delivery["failures"]:
+                print(f"warning: webhook delivery failing ({type(exc).__name__}); retrying with backoff",
+                      file=sys.stderr)
+            delivery.update(failures=min(delivery["failures"] + 1, 32), failed_at=now)
+            break
         else:
+            if delivery["failures"]:
+                print(f"webhook delivery recovered after {delivery['failures']} failed attempts", file=sys.stderr)
+                delivery.update(failures=0, failed_at=0.0)
             if active:
                 opened[key] = details
             else:
