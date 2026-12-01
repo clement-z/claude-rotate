@@ -1557,6 +1557,10 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
         if not active:
             payload["detail"] = "Condition cleared."
             payload.pop("earliest_relief", None)
+            if key[0] == "runway_low":  # today's figures, not those from when it opened
+                provider, _, family = key[1].partition("/")
+                entry = runway_report(now).get(provider, {}).get(family, {})
+                payload.update(minutes_left=entry.get("minutes_left"), next_reset=entry.get("next_reset"))
         try:
             await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
@@ -3586,7 +3590,7 @@ async function refresh(){
   const runway=[];
   for(const [p,fams] of Object.entries(st.runway||{}))for(const [f,e] of Object.entries(fams||{}))
     if(e&&typeof e.minutes_left==='number')runway.push((p==='anthropic'?(f==='fable'?'Fable':'Claude'):p+' '+f)+' '+dur(e.minutes_left*60));
-  $('hero-runway').textContent=runway.length?'Runway at the 30-min rate: '+runway.join(' · '):'';
+  $('hero-runway').textContent=runway.length?'Runway at the last 30 min rate (headline: 24 h): '+runway.join(' · '):'';
   $('k-left').textContent=last?Math.round(last[2]-last[1])+'%':'–'; $('k-left-sub').textContent=`of ${wk.capacity||0}% · ${accts.length} accounts`;
   $('k-rate').textContent=wk.rate_per_day!=null?wk.rate_per_day+'%':'–';
   $('k-req').textContent=fmt(sum(stats.by_device,b=>b.requests)); $('k-req-sub').textContent=fmt(sum(stats.by_device,tok))+' tokens';

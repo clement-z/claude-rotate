@@ -120,7 +120,7 @@ elements.tip.parentNode=new Element();
 (async()=>{
   vm.runInContext(script,context,{timeout:1000});
   await timers.get(10000)();
-  assert.equal(elements['hero-runway'].textContent,'Runway at the 30-min rate: Claude 4.0 h · '+value+' codex 1.5 h');
+  assert.equal(elements['hero-runway'].textContent,'Runway at the last 30 min rate (headline: 24 h): Claude 4.0 h · '+value+' codex 1.5 h');
   assert.equal(elements['hero-runway'].innerHTML||'','','the runway line is text, not markup');
   assert(replaced.every(url=>!url.includes('key=')));
   assert(urls.every(({url,opts})=>!url.includes('key=')&&opts.headers.Authorization==='Bearer fake-viewer-key'&&opts.cache==='no-store'));

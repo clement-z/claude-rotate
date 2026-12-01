@@ -312,6 +312,23 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
             record = json.loads(receiver.requests[0][1])
             self.assertEqual((record["event"], record["state"], record["time"]), ("auth_failed", "cleared", now))
 
+    async def test_a_cleared_runway_alert_carries_current_figures(self):
+        now = time.time()
+        stored = {"provider": "anthropic", "family": "fable", "minutes_left": 80, "next_reset": now + 60,
+                  "detail": "fake"}
+        current = {"anthropic": {"fable": {"minutes_left": 200, "next_reset": now + 7200, "unknown_accounts": 0}}}
+        with Receiver() as receiver, patch.multiple(
+                R, STATE={"accounts": {}}, ACCOUNTS={"a": {}}, PROVIDERS={}, STORAGE_ERRORS={},
+                REFRESH_LOOP_DEAD=False, LAST_LOOP_OK=now + 3600,
+                ALERT_CFG={"webhook": {"url": receiver.url, "format": "json"}, "missing_quota_headers_after": 5,
+                           "runway_low_minutes": 60}), \
+                patch.object(R, "runway_report", return_value=current), \
+                patch.dict(R.WEBHOOK_DELIVERY, failures=0, failed_at=0):
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await R.deliver_webhook_alerts(client, {("runway_low", "anthropic/fable"): stored}, {}, now)
+            record = json.loads(receiver.requests[0][1])
+        self.assertEqual((record["state"], record["minutes_left"], record["next_reset"]), ("cleared", 200, now + 7200))
+
     async def test_first_evaluation_waits_for_provider_maintenance(self):
         events = []
 
