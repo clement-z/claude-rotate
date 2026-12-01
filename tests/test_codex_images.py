@@ -11,6 +11,7 @@ temporary directory, and the JWTs are made here.
 """
 import asyncio
 import base64
+import gzip
 import json
 import os
 import stat
@@ -22,6 +23,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from backports import zstd
 
 PASS = 0
 
@@ -837,6 +839,30 @@ async def variant_collision():
               and one(new).get("model") == slug and "model_variant" not in one(new))
 
 
+async def compressed_variants():
+    slug, base = "gpt-6.2-astra-600k", "gpt-6.2-astra"
+    data = js({"model": slug, "input": "synthetic"})
+    for encoding, compress in (("zstd", zstd.compress), ("gzip", gzip.compress)):
+        for path, upstream in (("responses", siwc["openai"]), ("images/edits", backend), ("alpha/search", backend)):
+            r, new = await call("POST", f"/openai/v1/{path}", content=compress(data),
+                                headers={"content-type": "application/json", "content-encoding": encoding})
+            sent = upstream.calls[-1]
+            check(f"{path}: {encoding} body is decoded, mapped and sent with the decoded length",
+                  r.status_code == 200 and "content-encoding" not in sent.headers
+                  and int(sent.headers["content-length"]) == len(sent.content)
+                  and json.loads(sent.content) == {"model": base, "input": "synthetic"}
+                  and one(new).get("model_variant") == slug)
+    n = len(siwc["openai"].calls)
+    with patch.object(R, "MAX_IMAGE_REQUEST_BYTES", 128):
+        for encoding, wire, status in (("br", data, 415), ("gzip", b"broken gzip", 400),
+                                       ("gzip", gzip.compress(data + b" " * 128), 413),
+                                       ("zstd", zstd.compress(data)[:-1], 400),
+                                       ("zstd", zstd.compress(data + b" " * 128), 413)):
+            r, _ = await call("POST", "/openai/v1/responses", content=wire, headers={"content-encoding": encoding})
+            check(f"{encoding}: invalid or over-limit body returns {status} before forwarding",
+                  r.status_code == status and len(siwc["openai"].calls) == n)
+
+
 async def main():
     global C
     now = time.time()
@@ -847,6 +873,7 @@ async def main():
     await variant_catalog()
     await variant_requests()
     await variant_collision()
+    await compressed_variants()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

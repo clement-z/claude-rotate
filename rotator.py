@@ -34,6 +34,8 @@ A device key given as a string reaches the Claude accounts only; an object
 """
 
 import asyncio
+import gzip
+import io
 import json
 import os
 import re
@@ -43,6 +45,7 @@ import tempfile
 import threading
 import time
 import weakref
+import zlib
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -50,6 +53,7 @@ from urllib.parse import quote, unquote, unquote_plus
 
 import httpx
 import uvicorn
+from backports import zstd
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
@@ -3715,6 +3719,22 @@ def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[
     return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
 
 
+def decode_provider_body(body: bytes, encoding: str, limit: int) -> bytes:
+    try:
+        if encoding == "gzip":
+            stream = gzip.GzipFile(fileobj=io.BytesIO(body))
+        else:
+            options = {zstd.DecompressionParameter.window_log_max: max(23, (limit - 1).bit_length())}
+            stream = zstd.ZstdFile(io.BytesIO(body), options=options)
+        with stream:
+            decoded = stream.read(limit + 1)
+    except (OSError, EOFError, zlib.error, zstd.ZstdError):
+        raise HTTPException(status_code=400, detail=f"invalid {encoding} request body") from None
+    if len(decoded) > limit:
+        raise HTTPException(status_code=413, detail="decoded request body too large")
+    return decoded
+
+
 async def provider_proxy(request: Request, prov):
     """A plain forward to another provider: its own client and credential, the device
     key stripped, no pacing or rotation, so its 429s never touch a Claude account."""
@@ -3731,7 +3751,14 @@ async def provider_proxy(request: Request, prov):
     path = upstream_path(request, drop=1, confined=prov.kind == "static-bearer"
                          and httpx.URL(prov.upstream).raw_path.strip(b"/") != b"")
     search = request.method == "POST" and path == providers.SEARCH_PATH
-    body = await bounded_body(request, MAX_IMAGE_REQUEST_BYTES if images and not search else None)
+    limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
+    body = await bounded_body(request, limit)
+    if isinstance(prov, providers.OpenAISiwc):
+        encoding = ",".join(request.headers.getlist("content-encoding")).strip().lower()
+        if encoding in ("gzip", "zstd"):
+            body = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
+        elif encoding not in ("", "identity"):
+            raise HTTPException(status_code=415, detail="Content-Encoding must be gzip, zstd or identity")
     if search and images:
         body, model = provider_payload(prov, request, body, codex=True)
         return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse)
@@ -3791,6 +3818,11 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     """The provider's own route: its upstream and its credential."""
     fwd = forward_headers(request)
     fwd.pop("authorization", None)
+    if isinstance(prov, providers.OpenAISiwc):
+        encoding = fwd.pop("content-encoding", "").strip().lower()
+        if encoding in ("gzip", "zstd"):
+            for name in ("content-digest", "repr-digest", "digest", "content-md5"):
+                fwd.pop(name, None)
     catalog = (isinstance(prov, providers.OpenAISiwc) and prov.model_variants
                and request.method == "GET" and path == "/v1/models")
     if catalog:
