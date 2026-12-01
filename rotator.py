@@ -2290,17 +2290,23 @@ def bump(bucket, key, usage, cost):
     b["cost_usd"] += cost
 
 
-def bump_key_cost(bucket: dict, name: str, rec: dict) -> None:
+def merge_key_cost(bucket: dict, name: str, row: dict) -> None:
     b = bucket.setdefault(name, {"requests": 0, "list_cost_usd": None, "billed_cost_usd": None,
                                  "estimated_requests": 0, "unreported_requests": 0})
-    b["requests"] += 1
+    for field in ("requests", "estimated_requests", "unreported_requests"):
+        b[field] += row[field]
     for field in ("list_cost_usd", "billed_cost_usd"):
-        if providers.number(value := rec.get(field)) and value >= 0:
+        if providers.number(value := row.get(field)) and value >= 0:
             b[field] = round((b[field] or 0) + value, 12)
-    if rec.get("billed_cost_source") == "list-price":
-        b["estimated_requests"] += 1
-    if rec.get("billed_cost_usd") is None and rec.get("model") and rec.get("status") == 200:
-        b["unreported_requests"] += 1
+
+
+def record_key_cost(buckets: dict, rec: dict) -> None:
+    row = rec | {"requests": 1, "estimated_requests": int(rec.get("billed_cost_source") == "list-price"),
+                 "unreported_requests": int(rec.get("billed_cost_usd") is None and bool(rec.get("model"))
+                                            and rec.get("status") == 200)}
+    if isinstance(name := rec.get("api_key"), str):
+        merge_key_cost(buckets["by_key"], name, row)
+    merge_key_cost(buckets["by_device"], str(rec.get("device", "?")), row)
 
 
 def aggregate_audit() -> dict:
@@ -2328,7 +2334,6 @@ def aggregate_audit() -> dict:
         usage = rec.get("usage") or {}
         ts = rec["_ts"]
         provider = rec.get("provider") if isinstance(rec.get("provider"), str) else None
-        cost = api_cost(model, usage, provider)
         dev = rec.get("device", "?")
         meta = device_meta.setdefault(dev, {})
         if ts >= meta.get("last_ts", 0):
@@ -2336,16 +2341,16 @@ def aggregate_audit() -> dict:
             meta.update({"last_ts": ts, "last_model": model,
                          "last_model_variant": variant if isinstance(variant, str) else None,
                          "last_account": rec.get("account"), "last_provider": provider})
-        bump(by_device, rec.get("device", "?"), usage, cost)
-        bump(by_model, model or "?", usage, cost)
         if "api_key_set" in rec:
-            if isinstance(key_name := rec.get("api_key"), str):
-                bump_key_cost(by_api_key, key_name, rec)
-            bump_key_cost(api_keys_by_device, dev, rec)
-        elif provider:
-            bump(by_provider, provider, usage, cost)  # apart: a provider may share an account's name
+            record_key_cost({"by_key": by_api_key, "by_device": api_keys_by_device}, rec)
         else:
-            bump(by_account, rec.get("account", "?"), usage, cost)
+            cost = api_cost(model, usage, provider)
+            bump(by_device, dev, usage, cost)
+            bump(by_model, model or "?", usage, cost)
+            if provider:
+                bump(by_provider, provider, usage, cost)
+            else:
+                bump(by_account, rec.get("account", "?"), usage, cost)
         if ts >= hour_ago:
             total = sum(usage.get(k, 0) for k in (
                 "input_tokens", "output_tokens", "cache_creation_input_tokens"))
@@ -2356,6 +2361,9 @@ def aggregate_audit() -> dict:
     limited = now < _AUDIT_CACHE.get("limited_until", 0)
     alerts = ([{"level": "warn", "text": "Statistics are partial: older history was "
                 "rotated, skipped or dropped to stay within resource limits."}] if limited else [])
+    if ROLLUP.get("legacy_mixed_api_keys"):
+        alerts.append({"level": "warn", "text": "Saved device and model totals from before the API key ledger "
+                                                "may include paid API requests."})
     api_key_status = {name: route.status() for name, route in API_KEY_SETS.items()}
     for name, info in api_key_status.items():
         if info["unavailable"]:
@@ -2411,7 +2419,7 @@ def aggregate_audit() -> dict:
 USAGE_PATH = STATE_PATH.with_name("device_usage.json")
 ROLLUP_DAYS, LEDGER_DAYS = 31, 400
 ROLLUP: dict = {"days": {}, "total": {"device": {}, "model": {}}, "since": None,
-                "accounts": {}, "providers": {}, "quota": {}, "blocked": {}}
+                "accounts": {}, "providers": {}, "quota": {}, "blocked": {}, "api_keys": {}}
 ROLLUP_DIRTY = False
 
 
@@ -2420,6 +2428,12 @@ def roll_up(rec: dict, day: str, ledger_only: bool = False, *, provider_only: bo
     to the account's day in the billing ledger. The audit log rotates and the stats
     cache holds 24 h; this keeps the longer view."""
     global ROLLUP_DIRTY
+    if "api_key_set" in rec:
+        if not provider_only:
+            buckets = ROLLUP.setdefault("api_keys", {}).setdefault(day, {"by_key": {}, "by_device": {}})
+            record_key_cost(buckets, rec)
+            ROLLUP_DIRTY = True
+        return
     provider = rec.get("provider")
     provider = provider if isinstance(provider, str) else None
     provider_model = isinstance(PROVIDERS.get(provider), providers.OpenAISiwc) and quota_rate.openai_model_request(rec)
@@ -2470,14 +2484,18 @@ def load_rollup() -> None:
     log and its rotated copies, oldest first, and the ledger's quota from the usage
     history. An older file gets only its missing ledgers rebuilt."""
     global ROLLUP, ROLLUP_DIRTY
-    ledger_only = provider_only = False
+    ledger_only = provider_only = api_keys_only = False
+    rebuild_api_keys = True
     try:
         loaded = json.loads(USAGE_PATH.read_text())
         if isinstance(loaded, dict) and {"days", "total", "since"} <= loaded.keys():
             ROLLUP = loaded
             provider_only = "quota" in loaded
+            rebuild_api_keys = "api_keys" not in loaded
             if provider_only and "providers" in loaded:
-                return
+                if not rebuild_api_keys:
+                    return
+                api_keys_only = True
             ledger_only = True
     except FileNotFoundError:
         pass
@@ -2486,6 +2504,7 @@ def load_rollup() -> None:
               file=sys.stderr)
     ROLLUP.setdefault("quota", {})  # marks the ledger as built, even with no history yet
     ROLLUP.setdefault("providers", {})
+    ROLLUP.setdefault("api_keys", {})
     ROLLUP_DIRTY = True
     for path in [Path(f"{AUDIT_PATH}.{n}") for n in range(AUDIT_BACKUPS, 0, -1)] + [AUDIT_PATH]:
         try:
@@ -2496,7 +2515,13 @@ def load_rollup() -> None:
                     except ValueError:
                         continue
                     if isinstance(rec, dict) and isinstance(rec.get("ts"), str):
-                        roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+                        if "api_key_set" in rec:
+                            if rebuild_api_keys:
+                                roll_up(rec, rec["ts"][:10])
+                                if ledger_only:
+                                    ROLLUP["legacy_mixed_api_keys"] = True
+                        elif not api_keys_only:
+                            roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
         except OSError:
             continue
     if not provider_only:
@@ -2511,12 +2536,13 @@ def save_rollup() -> None:
     global ROLLUP_DIRTY
     if not ROLLUP_DIRTY:
         return
+    ROLLUP.setdefault("api_keys", {})
     import datetime as dt
     cutoff = (dt.date.today() - dt.timedelta(days=ROLLUP_DAYS)).isoformat()
     for day in [d for d in ROLLUP["days"] if d < cutoff]:
         del ROLLUP["days"][day]
     cutoff = (dt.date.today() - dt.timedelta(days=LEDGER_DAYS)).isoformat()
-    for kind in ("accounts", "providers", "quota", "blocked"):
+    for kind in ("accounts", "providers", "quota", "blocked", "api_keys"):
         for day in [d for d in ROLLUP.get(kind, {}) if d < cutoff]:
             del ROLLUP[kind][day]
     try:
@@ -2547,6 +2573,21 @@ def usage_periods() -> dict:
                    for d in days] for dev in ROLLUP["total"]["device"]}
     return {"since": ROLLUP["since"], "7d": total(days[-7:]), "30d": total(days),
             "all": ROLLUP["total"], "trend": trend}
+
+
+def api_key_periods() -> dict:
+    import datetime as dt
+    today = dt.date.today()
+    daily = ROLLUP.get("api_keys", {})
+    out = {}
+    for span in (7, 30):
+        totals = {"by_key": {}, "by_device": {}}
+        for i in range(span):
+            for grouping, bucket in daily.get((today - dt.timedelta(days=i)).isoformat(), {}).items():
+                for name, row in bucket.items():
+                    merge_key_cost(totals[grouping], name, row)
+        out[f"{span}d"] = totals
+    return out
 
 
 def month_add(d, n: int):
@@ -2671,6 +2712,7 @@ async def rotate_stats(request: Request):
         return JSONResponse({"error": "unknown device key"}, status_code=401)
     out = aggregate_audit() | {"periods": usage_periods(), "billing": billing_report(),
                                "provider_billing": provider_billing_report()}
+    out["api_keys"]["periods"] = api_key_periods()
     out["alerts"] = out["alerts"] + [{"level": "warn", "text": f"billing ignored: {e}"} for e in BILLING_ERRORS]
     for name, p in PROVIDERS.items():
         s = p.status()

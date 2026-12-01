@@ -368,7 +368,8 @@ R.load_rollup()
 provider_report = R.provider_billing_report(today)["a"]
 current, prior = provider_report["periods"]
 check("provider billing backfills model requests by period without changing existing totals",
-      {k: v for k, v in R.ROLLUP.items() if k != "providers"} == existing
+      {k: v for k, v in R.ROLLUP.items() if k not in ("providers", "api_keys")} == existing
+      and R.ROLLUP["api_keys"] == {}
       and current["usage"]["requests"] == prior["usage"]["requests"] == 1
       and current["usage"]["cost_usd"] == prior["usage"]["cost_usd"] == 10
       and current["price"] == provider_report["price"] == 50

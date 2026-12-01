@@ -159,6 +159,21 @@ async def main():
         assert usage["by_key"]["openai-paid"]["estimated_requests"] == 3
         assert usage["by_device"]["desk"]["billed_cost_usd"] == 0.058
         assert usage["by_device"]["desk"]["list_cost_usd"] == 0.032
+        report = response.json()
+        assert "paid-model" not in report["by_model"] and "desk" not in report["by_device"]
+        assert "paid-model" not in report["periods"]["all"]["model"]
+        assert "desk" not in report["periods"]["all"]["device"]
+        assert usage["periods"]["7d"]["by_key"]["router-paid"]["billed_cost_usd"] == 0.034
+        assert usage["periods"]["30d"]["by_device"]["desk"]["list_cost_usd"] == 0.032
+        R.save_rollup()
+        persisted = json.loads(R.USAGE_PATH.read_text())
+        assert sum(day["by_key"]["router-paid"]["requests"] for day in persisted["api_keys"].values()) == 2
+        R.load_rollup()
+        assert R.ROLLUP == persisted
+        R.USAGE_PATH.write_text(json.dumps({k: v for k, v in persisted.items() if k != "api_keys"}))
+        R.load_rollup()
+        assert R.ROLLUP["api_keys"] == persisted["api_keys"] and R.ROLLUP["total"] == persisted["total"]
+        assert R.ROLLUP["legacy_mixed_api_keys"] is True
         assert response.json()["devices"]["desk"]["api_key_pins"] == cfg["devices"]["desk"]["api_key_pins"]
         assert response.json()["by_account"].get("sub") is None
         assert response.json()["by_provider"]["openai"]["requests"] == 1  # the unpinned SIWC failure only

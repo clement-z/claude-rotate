@@ -887,7 +887,10 @@ combination has mock routing coverage and awaits a live Claude Code check.
 [OpenRouter's Claude Code guide](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
 
 The panel shows the last 24 hours of API use by key and by device alongside the
-device's configured pins. The list price uses the requested model, the rates in
+device's configured pins. `/rotate/stats` also gives 7-day and 30-day paid API
+totals from the daily ledger. New paid requests stay outside subscription device
+and model totals. The panel flags earlier saved totals that may include paid
+traffic. The list price uses the requested model, the rates in
 `prices_per_mtok`, and the upstream token counts. For Anthropic and OpenAI, the billed column
 uses that same list price as an estimate. For OpenRouter, it records the
 reported `usage.cost` in USD-denominated credits, including the final usage
