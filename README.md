@@ -870,8 +870,10 @@ gateway with its device key. [Admin commands](deploy/README.md#api-key-sets)
 
 Set the harness's model to one supported by that upstream, and use the gateway
 device key in its API key setting. Requests on a pinned path start with the
-first key in the set. A 401, 402, or 429 advances to the next key, if any. The
-gateway returns the final upstream response. Native Anthropic pins forward raw
+first key in the set. A 401, 402, or 429 replays the request with the next key,
+if any, including for non-idempotent requests such as POST. The gateway returns
+the final upstream response and masks any echo of the API key in its error
+headers or body. Native Anthropic pins forward raw
 Anthropic paths and bypass the root Chat Completions translator. API requests
 bypass subscription selection, family routing, pacing, Fable limits and SIWC
 catalog aliases. The service still requires a configured Claude subscription

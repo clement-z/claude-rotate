@@ -55,6 +55,16 @@ async def no_network(self, request):
 httpx.AsyncHTTPTransport.handle_async_request = no_network
 
 
+class EchoedError(httpx.AsyncByteStream):
+    def __init__(self, text):
+        self.text = text.encode()
+
+    async def __aiter__(self):
+        middle = len(self.text) // 2
+        yield self.text[:middle]
+        yield self.text[middle:]
+
+
 def answer(req):
     seen.append(req)
     if req.headers.get("x-mock-connect-error"):
@@ -67,6 +77,14 @@ def answer(req):
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               content="".join(f"data: {json.dumps(e)}\n\n" for e in events))
     status = statuses.pop(0) if statuses else 200
+    if req.headers.get("x-mock-echo-key"):
+        key = req.headers.get("x-api-key") or req.headers["authorization"].removeprefix("Bearer ")
+        headers = {"www-authenticate": f'Bearer error_description="invalid {key}"', "x-request-id": "mock-id",
+                   "etag": '"upstream-error"', "content-digest": "original"}
+        if req.headers["x-mock-echo-key"] == "stream":
+            return httpx.Response(status, headers=headers | {"content-type": "text/event-stream"},
+                                  stream=EchoedError(f"data: rejected Bearer {key}\n\n"))
+        return httpx.Response(status, headers=headers, json={"error": f"rejected Bearer {key}"})
     if req.url.host == "api.anthropic.com":
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
     else:
@@ -188,6 +206,15 @@ async def main():
             assert response.status_code == 200 and seen[-1].content == oversized
             row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
             assert row["model"] is None and row["list_cost_usd"] is None
+        for path, style, codes in (("/openai/v1/responses", "json", [401]),
+                                   ("/v1/messages", "stream", [401, 402, 429])):
+            statuses.extend(codes)
+            response = await client.post(path, content=body, headers=headers | {"x-mock-echo-key": style})
+            assert response.status_code == codes[-1] and "rejected Bearer [redacted]" in response.text
+            assert response.headers["www-authenticate"] == 'Bearer error_description="invalid [redacted]"'
+            assert response.headers["x-request-id"] == "mock-id"
+            assert "etag" not in response.headers and "content-digest" not in response.headers
+            assert "fake-secret" not in R.AUDIT_PATH.read_text()
 
 
 def validate_startup():

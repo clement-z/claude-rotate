@@ -3997,6 +3997,11 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     resp_headers = response_headers(upstream, "set-cookie", "content-security-policy", "date", "server")
     resp_headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'none'"
     resp_headers["x-rotate-provider"] = prov.name
+    error_secret = prov.keys[notes["api_key"]] if api_key and upstream.is_error else None
+    if error_secret:
+        redaction = "#" if error_secret in "[redacted]" else "[redacted]"
+        resp_headers = {name: value.replace(error_secret, redaction) for name, value in resp_headers.items()
+                        if error_secret.lower() not in name}
     if isinstance(prov, providers.OpenAISiwc) and path == "/v1/responses" and prov.catalog_etags:
         upstream_tag, gateway_tag = prov.catalog_etags
         if resp_headers.get("x-models-etag") == upstream_tag:
@@ -4009,7 +4014,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
             resp_headers.pop(name, None)
     # Buffer the catalog for rewriting, as well as sized answers. Other replies
     # stream: OpenAI's /v1/responses streams can arrive without Content-Type.
-    if not catalog and request.method != "HEAD" and (
+    if not catalog and not error_secret and request.method != "HEAD" and (
             "text/event-stream" in upstream.headers.get("content-type", "")
             or "content-length" not in upstream.headers):
         async def relay():
@@ -4056,6 +4061,15 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         await upstream.aclose()
         audit(rec | {"status": 502, "upstream_status": upstream.status_code})
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
+    if error_secret:
+        # Error bodies are bounded and buffered so echoes spanning chunks can be removed.
+        targets = {error_secret.encode(), json.dumps(error_secret)[1:-1].encode()}
+        original = content
+        for target in sorted(targets, key=len, reverse=True):
+            content = content.replace(target, redaction.encode())
+        if content != original:
+            for name in REPRESENTATION_VALIDATORS:
+                resp_headers.pop(name, None)
     aliases, catalog_etags = {}, None
     try:
         data = load_model_json(content) if catalog else json.loads(content)
@@ -4079,7 +4093,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         prov.catalog_etags = catalog_etags
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
-                       request, upstream, omit=catalog_head)
+                       request, upstream, omit=catalog_head or error_secret is not None)
 
 
 async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: str, body: bytes,
