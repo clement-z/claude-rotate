@@ -237,7 +237,11 @@ check("the pin ends at quota exhaustion without a switch", v == "exhausted" and 
 for label, corrupt in (
         ("empty", b""),
         ("wrong-shaped", b'{"version":1,"accounts":{"a":[]},"events":[],"routes":{}}'),
-        ("malformed claims", b'{"accounts":{"a":{"claims":[]}},"events":[]}')):
+        ("malformed claims", b'{"accounts":{"a":{"claims":[]}},"events":[]}'),
+        *((f"invalid {field}", json.dumps({"accounts": {"a": {field: value}}, "events": []}).encode())
+          for field, value in (("last_401_at", "yesterday"), ("auth_failed_since", None),
+                               ("auth_failed", "no"), ("auth_failures", -1),
+                               ("answers_without_quota_headers", -1)))):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "state.json"
         path.write_bytes(corrupt)

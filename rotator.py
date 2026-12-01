@@ -486,8 +486,11 @@ def read_saved_state() -> dict | None:
                            for ids in learned.values())
                     or not isinstance(info.get("last_success_claims", {}), dict)
                     or not providers.number(info.get("last_seen", 0))
-                    or type(info.get("auth_failures", 0)) is not int
-                    or type(info.get("answers_without_quota_headers", 0)) is not int):
+                    or type(info.get("auth_failed", False)) is not bool
+                    or any(not providers.number(info.get(field, 0)) or info.get(field, 0) < 0
+                           for field in ("last_401_at", "auth_failed_since", "last_auth_success_at"))
+                    or any(type(info.get(field, 0)) is not int or info.get(field, 0) < 0
+                           for field in ("auth_failures", "answers_without_quota_headers"))):
                 raise ValueError("invalid account readings")
         audit_claim_ids = state.get("audit_claim_ids", {})
         if not isinstance(audit_claim_ids, dict) or any(not isinstance(ids, dict) for ids in audit_claim_ids.values()):
@@ -1148,7 +1151,9 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
         has_claims = any(reported.values())
         probe = policy == "observe"
         last_401 = info.get("last_401_at", 0)
-        if status == 401 and (family is not None or probe) and at >= last_401:
+        started = at if started_at is None else started_at
+        if (status == 401 and (family is not None or probe) and at >= last_401
+                and (not probe or started >= info.get("last_auth_success_at", 0))):
             count = info.get("auth_failures", 0) + 1
             info.update(auth_failures=count, last_401_at=at)
             info.setdefault("auth_failed_since", at)
@@ -1161,9 +1166,11 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
                     if family_route(route_family)["active_account"] == account:
                         select_account(route_family, now)
         elif (status != 401 and (200 <= status < 300 or has_claims)
-              and (at if started_at is None else started_at) >= last_401):
+              and started >= last_401):
             for key in ("auth_failed", "auth_failures", "auth_failed_since", "last_401_at"):
                 info.pop(key, None)
+            if family is not None:
+                info["last_auth_success_at"] = max(at, info.get("last_auth_success_at", 0))
         if path is not None:
             record_ratelimit_diagnostics(account, model, path, status, headers, at,
                                          rec=rec, family=family, reported=reported)

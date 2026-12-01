@@ -826,6 +826,40 @@ check("an older probe's delayed body cannot clear a confirmed rejection", asynci
 check("a probe started before the latest 401 cannot clear the streak", asyncio.run(probe_race(delayed_headers=True)))
 
 
+async def stale_auth_confirmation():
+    fresh_state(active="b", accounts={"a": {"last_seen": time.time()}})
+    R._REFRESH_TRIED.clear()
+    probe_started, release_probe = asyncio.Event(), asyncio.Event()
+    statuses = iter((200, 401, 401))
+
+    async def upstream(req):
+        if json.loads(req.content).get("model") == R.REFRESH_MODEL:
+            probe_started.set()
+            await release_probe.wait()
+            return httpx.Response(401, json={})
+        return httpx.Response(next(statuses), json={})
+
+    use_upstream(upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy",
+                                 headers={"authorization": "Bearer devkey-1"}) as client:
+        refresh = asyncio.create_task(R.refresh_idle_accounts())
+        try:
+            await asyncio.wait_for(probe_started.wait(), 1)
+            for status in (200, 401, 401):
+                reply = await client.post("/v1/messages", json={"model": "claude-opus-5"})
+                assert reply.status_code == status
+        finally:
+            release_probe.set()
+            await refresh
+        view = (await client.get("/rotate/status")).json()
+        return (view["active_by_family"]["default"] == "b"
+                and not view["accounts"]["b"]["auth_failed"] and view["accounts"]["b"]["auth_failures"] == 2)
+
+
+check("a probe started before successful inference cannot confirm a later 401 streak",
+      asyncio.run(stale_auth_confirmation()))
+
+
 async def concurrent_probes():
     fresh_state(accounts={name: {"auth_failed": True} for name in ("a", "b")})
     R._REFRESH_TRIED.clear()
