@@ -442,7 +442,7 @@ class OpenAISiwc:
         self.advertised_variants.difference_update(self.model_collisions)
         state = {"real": dict(sorted(self.model_collisions.items())), "advertised": sorted(self.advertised_variants)}
         if state != self._saved_catalog:
-            write_private(self.catalog_path, json.dumps(state) + "\n")
+            write_private(self.catalog_path, json.dumps(state) + "\n", backup=False)
             self._saved_catalog = state
 
     def remember_catalog_etag(self, upstream: str, gateway: str) -> None:

@@ -894,6 +894,8 @@ async def variant_collision():
                   else seen == reserved[0] and (omitted >= now - 3600 if reserved[1] is None else omitted == reserved[1]))
     saved = json.loads(DRAW.catalog_path.read_text())
     check("a released slug leaves the saved catalog state", slug not in saved["real"])
+    check("the catalog state keeps no .prev copy, like the other state files",
+          not DRAW.catalog_path.with_name(DRAW.catalog_path.name + ".prev").exists())
     legacy = Path(tempfile.mkdtemp(dir=tmp))
     (legacy / DRAW.catalog_path.name).write_text(json.dumps({"real": [slug], "advertised": []}))
     old = P.OpenAISiwc("draw", R.CFG["providers"]["draw"] | {"prefix": "/draw"}, legacy)
