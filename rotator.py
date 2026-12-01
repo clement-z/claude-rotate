@@ -376,19 +376,24 @@ if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "l
                      "address a client could send Tailscale-User-Login itself and skip the key")
 
 ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
+
+
+def load_api_key_sets() -> dict:
+    return {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"],
+                                      f"api_key_sets entry {index}")
+            for index, (name, spec) in enumerate(CFG.get("api_key_sets", {}).items(), 1)}
+
+
 if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
     # Build the provider objects too, so checks in their constructors run. Construction
     # only reads token and credential files; it opens no connection and writes nothing.
     check_device_grants([*providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent),
-                         *(providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens").name
-                           for name, spec in CFG.get("api_key_sets", {}).items())])
+                         *(route.name for route in load_api_key_sets().values())])
     sys.exit(0)
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
-API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"],
-                                          f"api_key_sets entry {index}")
-                for index, (name, spec) in enumerate(CFG.get("api_key_sets", {}).items(), 1)}
+API_KEY_SETS = load_api_key_sets()
 API_KEY_PREFIXES = {p.name for p in API_KEY_SETS.values()} - {ANTHROPIC}
 check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])
 STORAGE_ERRORS: dict = {}

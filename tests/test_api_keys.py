@@ -339,11 +339,26 @@ def validate_startup():
     alias = BASE / "tokens" / "legacy.token"
     shared = ('import rotator as R; status = R.API_KEY_SETS["claude-paid"].status(); '
               'assert status["unavailable"] == ["primary"] and status["state"] in ("degraded", "down"), status')
+    check_config = f"""
+import runpy, sys
+import providers
+seen, original = [], providers.APIKeySet.load_key
+providers.APIKeySet.load_key = staticmethod(lambda directory, name: seen.append(name) or original(directory, name))
+sys.argv = ["rotator.py", "--check-config"]
+try:
+    runpy.run_path({str(Path(__file__).resolve().parent.parent / "rotator.py")!r}, run_name="__main__")
+except SystemExit as exc:
+    print("read", sorted(set(seen)))
+    sys.exit(exc.code)
+"""
     for link in (alias.symlink_to, alias.hardlink_to):
         link(path)
         child = startup(candidate, shared)
         assert child.returncode == 0 and "API key 'primary' shares a credential file" in child.stderr, child.stderr
         assert "fake-secret" not in child.stderr
+        child = startup(candidate, check_config)
+        read = next(line for line in child.stdout.splitlines() if line.startswith("read "))
+        assert child.returncode == 0 and "'backup'" in read and "'primary'" not in read, child
         alias.unlink()
     second = BASE / "tokens" / "api-key.secondary.token"
     candidate = deepcopy(cfg)
