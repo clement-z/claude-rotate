@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# A push to a branch with an open pull request starts a push run and a pull_request
+# run. Both share the branch name here, so the newer one cancels the older.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     runs-on: ubuntu-latest
