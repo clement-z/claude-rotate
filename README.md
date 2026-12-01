@@ -849,6 +849,44 @@ wins. The proxy saves changes in the maintenance loop after any idle-account
 probes, and on orderly shutdown. Slow probes can delay a save. An abrupt stop
 can lose readings since the last successful save.
 
+## Pinned API keys
+
+A device can use a paid API key set on each granted provider path. Set up the
+keys and pins with `claude-rotate-admin`. The client still authenticates to the
+gateway with its device key. [Admin commands](deploy/README.md#api-key-sets)
+
+| Provider grant | Client base URL | Upstream |
+| --- | --- | --- |
+| `anthropic` | `https://GATEWAY` for Claude Code or raw Anthropic requests | `https://api.anthropic.com`, with `x-api-key` and `anthropic-version` |
+| `openai` | `https://GATEWAY/openai/v1` for Codex or raw OpenAI requests | `https://api.openai.com`, with Bearer auth |
+| `openrouter` or a custom name | `https://GATEWAY/NAME/v1` for Codex, Pi, or raw requests | Configured base URL, with Bearer auth |
+
+Set the harness's model to one supported by that upstream, and use the gateway
+device key in its API key setting. Requests on a pinned path start with the
+first key in the set. A 401, 402, or 429 advances to the next key, if any. The
+gateway returns the final upstream response. Native Anthropic pins forward raw
+Anthropic paths and bypass the root Chat Completions translator. API requests
+bypass subscription selection, family routing, pacing, Fable limits and SIWC
+catalog aliases. The service still requires a configured Claude subscription
+account at startup.
+
+OpenRouter documents a native Anthropic Messages endpoint for Claude Code. On
+the gateway, its corresponding base URL is `https://GATEWAY/openrouter` with
+`ANTHROPIC_AUTH_TOKEN` set to the device key. OpenRouter limits its Claude Code
+compatibility guarantee to the Anthropic first-party provider. This gateway
+combination has mock routing coverage and awaits a live Claude Code check.
+[OpenRouter's Claude Code guide](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
+
+The panel shows the last 24 hours of API use by key and by device alongside the
+device's configured pins. The list price uses the requested model, the rates in
+`prices_per_mtok`, and the upstream token counts. For Anthropic and OpenAI, the billed column
+uses that same list price as an estimate. For OpenRouter, it records the
+reported `usage.cost` in USD-denominated credits, including the final usage
+event of a stream. OpenRouter returns usage automatically, so request bodies
+are forwarded as sent. Missing prices or charges are shown as unknown. Totals
+sum the amounts available in the retained audit records.
+[OpenRouter usage accounting](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+
 ## Configuration (`config.json`)
 
 | Field | Meaning |

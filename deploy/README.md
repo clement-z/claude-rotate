@@ -90,7 +90,7 @@ produces, and what any hand-built release must match:
 
 | Path | Owner / mode | Notes |
 | --- | --- | --- |
-| `/opt/claude-rotate/releases/<id>/` | root, dirs `0755`, files `0644` | `rotator.py`, `providers.py`, `oai_compat.py`, `pricing.py`, `quota_rate.py`, `statefile.py`, `requirements*.txt/.lock`, `config.example.json`, `deploy/systemd_runner.py`, `deploy/claude_rotate_admin.py`, `.venv/`, `installed-requirements.txt`, `.claude-rotate-release` |
+| `/opt/claude-rotate/releases/<id>/` | root, dirs `0755`, files `0644` | `rotator.py`, `providers.py`, `api_key_config.py`, `oai_compat.py`, `pricing.py`, `quota_rate.py`, `statefile.py`, `requirements*.txt/.lock`, `config.example.json`, `deploy/systemd_runner.py`, `deploy/claude_rotate_admin.py`, `.venv/`, `installed-requirements.txt`, `.claude-rotate-release` |
 | `/opt/claude-rotate/current` | root symlink | switched atomically to a complete release only |
 | `/usr/local/sbin/claude-rotate-admin` | root `0755` | wrapper; runs the admin module from `current` with the release interpreter |
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | copy of `deploy/claude-rotate.service` |
@@ -355,6 +355,47 @@ first; raising it means changing `LIMIT_CONCURRENCY` in `deploy/systemd_runner.p
 explicit sandbox write allowances in the drop-in; changing an environment path
 alone does not grant write permission. Do not put tokens in unit environment
 variables or drop-ins.
+
+### API key sets
+
+Create a set and add its first key. The command reads the key from a hidden
+prompt, stdin, or `--token-file FILE`. Repeating it with the same set and key
+name replaces the secret in place. A new key name is appended to the set.
+
+```sh
+sudo claude-rotate-admin add-api-key claude-paid claude-1 --provider anthropic
+sudo claude-rotate-admin add-api-key claude-paid claude-2
+sudo claude-rotate-admin pin-api-key-set laptop claude-paid
+
+sudo claude-rotate-admin add-api-key gpt-paid gpt-1 --provider openai
+sudo claude-rotate-admin grant laptop openai
+sudo claude-rotate-admin pin-api-key-set laptop gpt-paid
+
+sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter --upstream https://openrouter.ai/api
+sudo claude-rotate-admin grant laptop openrouter
+sudo claude-rotate-admin pin-api-key-set laptop router-paid
+```
+
+The service owns each `/etc/claude-rotate/tokens/api-key.KEY.token` file with
+mode `0600`. The configuration stores only the ordered key names in
+`api_key_sets.SET.keys` and the provider-to-set mapping in each device's
+`api_key_pins`. Key names are unique across sets. Sets for the same provider path
+share an upstream. An Anthropic account pin and an Anthropic API key pin on the
+same device are mutually exclusive. The `openai` API path can share the prefix
+of an `openai` SIWC provider, and devices without an API pin keep using SIWC if
+granted access. A custom API-key-only prefix requires a pin for requests.
+
+```sh
+sudo claude-rotate-admin unpin-api-key-set laptop openrouter
+sudo claude-rotate-admin revoke laptop openrouter
+sudo claude-rotate-admin remove-api-key router-paid router-1
+```
+
+The last key in a set can be removed once all its device pins have been removed.
+Revoke grants before removing the last set for an API-key-only provider. The
+commands restart the service by default. With `--no-restart`, the old routing
+and keys remain in memory until restart. A `revoke` also removes the pin for
+that provider. The panel shows pins and costs grouped by key and device.
 
 ## Tailnet access
 

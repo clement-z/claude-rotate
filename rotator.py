@@ -54,6 +54,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
 
+import api_key_config
 import pricing
 import providers
 import quota_rate
@@ -153,7 +154,11 @@ def load_config() -> dict:
     devices = cfg.get("devices")
     if not isinstance(devices, dict):
         raise SystemExit("devices must map names to nonempty device keys")
-    grants, pins = {}, {}
+    try:
+        key_sets = api_key_config.key_sets(cfg)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    grants, pins, key_pins = {}, {}, {}
     for index, (name, entry) in enumerate(devices.items(), 1):
         field = f"devices entry {index}"
         if isinstance(entry, dict):
@@ -164,16 +169,20 @@ def load_config() -> dict:
                 pins[name] = pin
             names = entry.get("providers", [ANTHROPIC] if name in pins else None)
             if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names) \
-                    or set(entry) - {"key", "providers", "account_pin"}:
+                    or set(entry) - {"key", "providers", "account_pin", "api_key_pins"}:
                 raise SystemExit(f"{field}: an object needs \"key\" and a nonempty \"providers\" "
                                  "list unless it has an account_pin")
             if name in pins and ANTHROPIC not in names:
                 raise SystemExit(f"{field}: account_pin requires the anthropic grant")
+            try:
+                key_pins[name] = api_key_config.device_pins(entry, names, key_sets)
+            except ValueError as exc:
+                raise SystemExit(f"{field}: {exc}") from None
             grants[name], entry = names, entry.get("key")
         if not isinstance(entry, str) or not entry.strip():
             raise SystemExit("devices must map names to nonempty device keys")
         devices[name] = entry
-    cfg["device_grants"] = grants
+    cfg["device_grants"], cfg["api_key_pins"] = grants, key_pins
     if len(set(devices.values())) != len(devices):
         raise SystemExit("device keys must be unique")
     if any("REPLACE-WITH" in key for key in devices.values()):
@@ -325,6 +334,10 @@ def granted(device: str, provider: str) -> bool:
     return provider in DEVICE_GRANTS.get(device, (ANTHROPIC,))
 
 
+def api_key_pin(device: str | None, provider: str):
+    return API_KEY_SETS.get(CFG["api_key_pins"].get(device, {}).get(provider))
+
+
 def device_pin(device: str) -> tuple[dict | None, str]:
     if device in DEVICE_PIN_OVERRIDES:
         return DEVICE_PIN_OVERRIDES[device], "runtime"
@@ -356,12 +369,17 @@ ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
 if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
     # Build the provider objects too, so checks in their constructors run. Construction
     # only reads token and credential files; it opens no connection and writes nothing.
-    check_device_grants(providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent))
+    check_device_grants([*providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent),
+                         *(providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens").name
+                           for name, spec in CFG.get("api_key_sets", {}).items())])
     sys.exit(0)
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
-check_device_grants(PROVIDERS)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
+API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens")
+                for name, spec in CFG.get("api_key_sets", {}).items()}
+API_KEY_PREFIXES = {p.name for p in API_KEY_SETS.values()} - {ANTHROPIC}
+check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])
 STORAGE_ERRORS: dict = {}
 STORAGE_ERRORS_PATH = STATE_PATH.with_name("storage_errors.json")
 STORAGE_ERRORS_DIRTY = False
@@ -1820,7 +1838,7 @@ async def rotate_status(request: Request):
               for family in MODEL_FAMILIES}
     pins = {}
     for device in CFG["devices"]:
-        if granted(device, ANTHROPIC):
+        if granted(device, ANTHROPIC) and not api_key_pin(device, ANTHROPIC):
             pin, source = device_pin(device)
             pins[device] = {"account_pin": pin, "source": source}
     return {
@@ -1944,6 +1962,8 @@ async def rotate_device_pin(request: Request):
             return JSONResponse({"error": "unknown device"}, status_code=404)
         if not granted(name, ANTHROPIC):
             return JSONResponse({"error": "device needs the anthropic grant"}, status_code=403)
+        if api_key_pin(name, ANTHROPIC):
+            return JSONResponse({"error": "device uses an Anthropic API key set"}, status_code=409)
         if use_config:
             DEVICE_PIN_OVERRIDES.pop(name, None)
         else:
@@ -2200,6 +2220,19 @@ def bump(bucket, key, usage, cost):
     b["cost_usd"] += cost
 
 
+def bump_key_cost(bucket: dict, name: str, rec: dict) -> None:
+    b = bucket.setdefault(name, {"requests": 0, "list_cost_usd": None, "billed_cost_usd": None,
+                                 "estimated_requests": 0, "unreported_requests": 0})
+    b["requests"] += 1
+    for field in ("list_cost_usd", "billed_cost_usd"):
+        if providers.number(value := rec.get(field)) and value >= 0:
+            b[field] = round((b[field] or 0) + value, 12)
+    if rec.get("billed_cost_source") == "list-price":
+        b["estimated_requests"] += 1
+    if rec.get("billed_cost_usd") is None and rec.get("model") and rec.get("status") == 200:
+        b["unreported_requests"] += 1
+
+
 def aggregate_audit() -> dict:
     """Roll up the last 24h of audit.jsonl by device/model/account, with alerts."""
     now = time.time()
@@ -2209,6 +2242,7 @@ def aggregate_audit() -> dict:
     by_model: dict = {}
     by_account: dict = {}
     by_provider: dict = {}
+    by_api_key, api_keys_by_device = {}, {}
     device_hour_tokens: dict = {}
     device_hour_reqs: dict = {}
     device_meta: dict = {}
@@ -2234,7 +2268,11 @@ def aggregate_audit() -> dict:
                          "last_account": rec.get("account"), "last_provider": provider})
         bump(by_device, rec.get("device", "?"), usage, cost)
         bump(by_model, model or "?", usage, cost)
-        if provider:
+        if "api_key_set" in rec:
+            if isinstance(key_name := rec.get("api_key"), str):
+                bump_key_cost(by_api_key, key_name, rec)
+            bump_key_cost(api_keys_by_device, dev, rec)
+        elif provider:
             bump(by_provider, provider, usage, cost)  # apart: a provider may share an account's name
         else:
             bump(by_account, rec.get("account", "?"), usage, cost)
@@ -2282,6 +2320,7 @@ def aggregate_audit() -> dict:
             "last_account": meta.get("last_account"),
             "last_provider": meta.get("last_provider"),
             "providers": sorted(DEVICE_GRANTS.get(name, (ANTHROPIC,))),
+            "api_key_pins": CFG["api_key_pins"].get(name, {}),
             "req_1h": device_hour_reqs.get(name, 0),
             "tokens_1h": device_hour_tokens.get(name, 0),
         }
@@ -2289,7 +2328,10 @@ def aggregate_audit() -> dict:
     return {"window": "last 24h (partial)" if limited else "last 24h",
             "history_limited": limited, "retained_records": len(records),
             "devices": devices, "by_device": by_device,
-            "by_model": by_model, "by_account": by_account, "by_provider": by_provider, "alerts": alerts}
+            "by_model": by_model, "by_account": by_account, "by_provider": by_provider, "alerts": alerts,
+            "api_keys": {"by_key": by_api_key, "by_device": api_keys_by_device,
+                         "sets": {name: {"provider": s["provider"], "keys": s["keys"]}
+                                  for name, s in CFG.get("api_key_sets", {}).items()}}}
 
 
 USAGE_PATH = STATE_PATH.with_name("device_usage.json")
@@ -2682,6 +2724,10 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="card"><h2>Subscriptions <span class="muted" style="font-weight:400">billing periods &middot; USD list prices</span></h2><div id="billing"></div></section>
 <section class="card"><h2>Devices</h2><table id="devices" class="cards"></table></section>
+<section class="split" id="api-key-costs" hidden>
+ <div class="card"><h2>By API key, 24 h</h2><table id="api-keys" class="cards"></table></div>
+ <div class="card"><h2>API key use by device, 24 h</h2><table id="api-key-devices" class="cards"></table></div>
+</section>
 <section class="split">
  <div class="card"><h2>By model <span class="seg" id="period"></span></h2><table id="models"></table></div>
  <div class="card"><h2>By account, 24 h</h2><table id="by-account"></table><h2 style="margin-top:20px">Recent switches</h2><div class="timeline" id="events"></div></div>
@@ -2712,6 +2758,24 @@ const quotaCards=new Map();
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmt(n){n=n||0;return n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+'M':n>=1e3?(n/1e3).toFixed(n>=1e4?0:1)+'k':''+Math.round(n)}
 function money(v){v=v||0;return '$'+(v>=100?Math.round(v).toLocaleString():v.toFixed(2))}
+const apiKeyMoney=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:6});
+function refreshApiKeyCosts(data){
+  const keys=new Map(Object.entries(data.by_key||{}));
+  for(const [set,s] of Object.entries(data.sets||{})){
+    for(const key of s.keys){keys.set(key,{...keys.get(key),set,provider:s.provider});}
+  }
+  const devices=Object.entries(data.by_device||{});
+  $('api-key-costs').hidden=!keys.size&&!devices.length;
+  const cost=v=>v==null?'–':apiKeyMoney.format(v);
+  const table=(label,entries)=>`<tr><th>${label}</th><th>Requests</th><th>Billed</th><th>List price</th></tr>`
+    +Array.from(entries,([name,row])=>`<tr><td>${esc(name)}${row.set?`<span class="sub">${esc(row.provider)} · ${esc(row.set)}</span>`:''}</td>`
+      +`<td data-l="Requests">${fmt(row.requests||0)}</td><td data-l="Billed">${cost(row.billed_cost_usd)}`
+      +(row.estimated_requests?`<span class="sub">${fmt(row.estimated_requests)} estimated</span>`:'')
+      +(row.unreported_requests?`<span class="sub">${fmt(row.unreported_requests)} unreported</span>`:'')
+      +`</td><td data-l="List price">${cost(row.list_cost_usd)}</td></tr>`).join('');
+  $('api-keys').innerHTML=table('Key',keys);
+  $('api-key-devices').innerHTML=table('Device',devices);
+}
 function tok(b){return (b.input_tokens||0)+(b.output_tokens||0)+(b.cache_write||0)}
 function sum(o,f){return Object.values(o||{}).reduce((a,b)=>a+(f(b)||0),0)}
 function when(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'})}
@@ -3130,6 +3194,7 @@ async function refresh(){
   refreshQuotaCards(st);
   refreshWeekly(wk);
   $('billing').innerHTML=billing(stats.billing,stats.provider_billing);
+  refreshApiKeyCosts(stats.api_keys||{});
   // devices: configured ones, then removed ones that still have history
   const roster=stats.devices||{}, gone=Object.keys((per.all||{}).device||{}).filter(n=>!(n in roster)&&n!=='?');
   let dh=`<tr><th>Device</th><th class="l">Status</th><th class="l">Last model</th><th>24 h</th><th>7 d</th><th>30 d</th><th>All time${per.since?' <span class="muted">since '+esc(per.since)+'</span>':''}</th><th>30-day trend</th></tr>`;
@@ -3138,7 +3203,8 @@ async function refresh(){
     const pins=st.device_pins||{}, pin=d&&Object.hasOwn(pins,name)?pins[name]:null;
     const route=pin?.account_pin, source=pin?.source;
     const routing=route?route.account+' · '+route.mode+' ('+source+')':source==='runtime'?'Auto until restart':'Automatic';
-    dh+=`<tr class="${removed?'removed':''}"><td><b>${esc(name)}</b>${d?'<span class="sub">key '+esc(d.key_suffix)+((d.providers||[]).join()!=='anthropic'?' &middot; '+esc((d.providers||[]).join(', ')):'')+'</span>':''}${pin?`<span class="sub">${esc(routing)} <button class="linkbtn" data-pin="${esc(name)}" aria-label="Edit Claude routing for ${esc(name)}">Edit</button></span>`:''}</td><td class="l">${status}${d?'<span class="sub">'+ago(d.last_seen_min)+'</span>':''}</td><td class="l" data-l="Last model">${d&&d.last_provider?esc(d.last_provider)+' &middot; ':''}${esc(d&&d.last_model||'–')}</td>`
+    const apiPins=Object.entries(d?.api_key_pins||{}).map(([provider,set])=>`<span class="sub">API key: ${esc(provider)} · ${esc(set)}</span>`).join('');
+    dh+=`<tr class="${removed?'removed':''}"><td><b>${esc(name)}</b>${d?'<span class="sub">key '+esc(d.key_suffix)+((d.providers||[]).join()!=='anthropic'?' &middot; '+esc((d.providers||[]).join(', ')):'')+'</span>':''}${pin?`<span class="sub">${esc(routing)} <button class="linkbtn" data-pin="${esc(name)}" aria-label="Edit Claude routing for ${esc(name)}">Edit</button></span>`:''}${apiPins}</td><td class="l">${status}${d?'<span class="sub">'+ago(d.last_seen_min)+'</span>':''}</td><td class="l" data-l="Last model">${d&&d.last_provider?esc(d.last_provider)+' &middot; ':''}${esc(d&&d.last_model||'–')}</td>`
       +cell((stats.by_device||{})[name],'24 h')+cell(((per['7d']||{}).device||{})[name],'7 d')+cell(((per['30d']||{}).device||{})[name],'30 d')
       +cell(((per.all||{}).device||{})[name],'All time'+(per.since?' since '+esc(per.since):''))+`<td data-l="30-day trend">${spark((per.trend||{})[name])}</td></tr>`}
   $('devices').innerHTML=dh;
@@ -3375,6 +3441,8 @@ async def openai_chat(request: Request):
         return JSONResponse({"error": {"message": f"claude-rotate: device '{device}' may not use "
                                                   "the Claude accounts", "type": "permission_error"}},
                             status_code=403)
+    if route := api_key_pin(device, ANTHROPIC):
+        return await api_key_proxy(request, route, device)
     try:
         oai = json.loads(await bounded_body(request))
     except (ValueError, RecursionError):
@@ -3685,6 +3753,40 @@ async def provider_proxy(request: Request, prov):
             hold.release()
 
 
+async def api_key_proxy(request: Request, route, device: str):
+    def refuse(status, message, kind):
+        return JSONResponse({"error": {"message": f"claude-rotate: {message}", "type": kind}}, status_code=status)
+
+    path = upstream_path(request, drop=int(bool(route.prefix)), confined=True)
+    body = await bounded_body(request)
+    hold = LARGE_BODIES.take(len(body))
+    response = None
+    try:
+        response = await forward(request, route, device, path, body, {"model": request_model(request, body)},
+                                 hold, refuse)
+        return response
+    finally:
+        if not isinstance(response, StreamingResponse):
+            hold.release()
+
+
+def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
+    if api_key:
+        usage = rec.get("usage") or {}
+        charge = usage.get("billed_cost_usd")
+        model = rec.get("model")
+        list_cost = (api_cost(model, usage, rec["provider"])
+                     if "input_tokens" in usage and pricing.price_for(model, PRICES, None) is not None else None)
+        rec["list_cost_usd"] = list_cost
+        if openrouter and charge is not None:
+            rec.update(billed_cost_usd=charge, billed_cost_source="upstream")
+        elif rec["provider"] in api_key_config.API_ORIGINS and list_cost is not None:
+            rec.update(billed_cost_usd=list_cost, billed_cost_source="list-price")
+        else:
+            rec["billed_cost_usd"] = None
+    audit(rec)
+
+
 async def forward(request: Request, prov, device: str, path: str, body: bytes, model: dict, hold: Hold, refuse):
     """The provider's own route: its upstream and its credential."""
     fwd = forward_headers(request)
@@ -3698,6 +3800,9 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     url = upstream_url(prov.upstream, path, upstream_query(request))
     rec = {"device": device, "provider": prov.name, "path": prov.prefix + path,
            "method": request.method} | model
+    api_key = isinstance(prov, providers.APIKeySet)
+    if api_key:
+        rec["api_key_set"] = prov.set_name
 
     async def alive():
         return not await request.is_disconnected()
@@ -3717,6 +3822,8 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     if retries:
         rec["retries"] = retries
     rec.update(notes)
+    metering = {"claude": api_key and (prov.name == ANTHROPIC or path == "/v1/messages"),
+                "charged": api_key and prov.openrouter}
     if hasattr(prov, "record_quotas"):
         prov.record_quotas(providers.quota_snapshots(upstream.headers), "inference", time.time())
     # Upstream cookies belong to the upstream. A provider page opened in a browser must
@@ -3733,7 +3840,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
             "text/event-stream" in upstream.headers.get("content-type", "")
             or "content-length" not in upstream.headers):
         async def relay():
-            meter = providers.StreamUsage()
+            meter = providers.StreamUsage(**metering)
             done = ended = False
             try:
                 async for chunk in upstream.aiter_bytes():
@@ -3763,7 +3870,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
                     rec["usage"] = meter.usage if meter is not None else None
                 except Exception as exc:
                     storage_error("usage_meter", exc)
-                audit(rec)
+                audit_api_answer(rec, api_key, metering["charged"])
 
         return StreamingResponse(relay(), status_code=upstream.status_code, headers=resp_headers)
 
@@ -3778,14 +3885,14 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
     try:
         data = json.loads(content)
-        rec["usage"] = providers.usage_of(data)
+        rec["usage"] = providers.usage_of(data, **metering)
         if catalog and prov.add_model_variants(data):
             content = json.dumps(data, separators=(",", ":")).encode()
             for name in ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5"):
                 resp_headers.pop(name, None)
     except (ValueError, RecursionError):
         pass
-    audit(rec)
+    audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
                        request, upstream)
 
@@ -3890,7 +3997,16 @@ async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 async def proxy(request: Request, path: str):
-    prov = PREFIXES.get(path.partition("/")[0])
+    segment = path.partition("/")[0]
+    prov = PREFIXES.get(segment)
+    if segment in API_KEY_PREFIXES:
+        device = device_from_request(request)
+        if route := api_key_pin(device, segment):
+            return await api_key_proxy(request, route, device)
+        if prov is None:
+            status = 401 if device is None else 403
+            message = "unknown device key" if device is None else "an API key pin is required for this provider"
+            return JSONResponse({"error": {"message": message}}, status_code=status)
     if prov is not None:
         return await provider_proxy(request, prov)
     device = device_from_request(request)
@@ -3906,6 +4022,8 @@ async def proxy(request: Request, path: str):
                                                    "the Claude accounts"}},
             status_code=403)
 
+    if route := api_key_pin(device, ANTHROPIC):
+        return await api_key_proxy(request, route, device)
     body = await bounded_body(request)
     fwd_headers = forward_headers(request)
     model = request_model(request, body)

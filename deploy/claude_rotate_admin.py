@@ -16,6 +16,7 @@ import fcntl
 import getpass
 import grp
 import heapq
+import importlib
 import json
 import math
 import os
@@ -33,6 +34,20 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+def release_modules(*names):
+    # The installed admin runs with -I and must leave its release files alone.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return tuple(importlib.import_module(name) for name in names)
+    finally:
+        sys.dont_write_bytecode = bytecode
+        sys.path.pop(0)
+
+
+api_key_config, = release_modules("api_key_config")
 
 PREFIX = os.environ.get("CLAUDE_ROTATE_PREFIX", "")
 
@@ -259,7 +274,12 @@ def valid_pin_shape(pin):
             and isinstance(pin["account"], str) and pin["mode"] in ("strict", "fallback"))
 
 
-def device_entry(key: str, names: list, pin=None):
+def device_entry(key: str, names: list, pin=None, key_pins=None):
+    if key_pins:
+        entry = {"key": key, "providers": names, "api_key_pins": key_pins}
+        if pin is not None:
+            entry["account_pin"] = pin
+        return entry
     if names == [ANTHROPIC]:
         return key if pin is None else {"key": key, "account_pin": pin}
     entry = {"key": key, "providers": names}
@@ -279,7 +299,10 @@ def parse_providers(cfg: dict, text: str, what: str, also=()) -> list:
 
 def known_providers(cfg: dict) -> set:
     table = cfg.get("providers") or {}
-    return {ANTHROPIC} | (set(table) if isinstance(table, dict) else set())
+    sets = object_fields(cfg.get("api_key_sets"))
+    key_providers = {spec["provider"] for spec in sets.values()
+                     if isinstance(spec, dict) and isinstance(spec.get("provider"), str)}
+    return {ANTHROPIC} | (set(table) if isinstance(table, dict) else set()) | key_providers
 
 
 def token_path(acct: dict) -> Path:
@@ -419,13 +442,30 @@ def readiness(cfg: dict):
     if len(set(keys)) != len(keys):
         problems.append("device keys are not unique")
     known = known_providers(cfg)
+    try:
+        sets = api_key_config.key_sets(cfg)
+    except ValueError as exc:
+        problems.append(str(exc))
+        sets = {}
+    for spec in sets.values():
+        for name in spec["keys"]:
+            path = TOKENS / api_key_config.token_name(name)
+            status = token_status({"token_file": str(path)})
+            if (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
+                    or not inside_tokens_dir(path)):
+                problems.append(f"API key '{name}' needs a nonempty, regular 0600 token file")
     account_names = {account["name"] for account in cfg["accounts"]}
     for k, v in devices.items():
         names = device_providers(v)
         if not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in known for n in names) \
-                or (isinstance(v, dict) and set(v) - {"key", "providers", "account_pin"}):
+                or (isinstance(v, dict) and set(v) - {"key", "providers", "account_pin", "api_key_pins"}):
             problems.append(f"device '{k}': an object needs \"key\" and a nonempty \"providers\" list "
                             f"of names from: {', '.join(sorted(known))}")
+        elif isinstance(v, dict):
+            try:
+                api_key_config.device_pins(v, names, sets)
+            except ValueError as exc:
+                problems.append(f"device '{k}': {exc}")
         if isinstance(v, dict) and "account_pin" in v:
             pin = device_pin(v)
             if (not valid_pin_shape(pin) or pin["account"] not in account_names
@@ -717,21 +757,28 @@ def cmd_activate(args) -> int:
         return activate(cfg, what="configuration")
 
 
-def read_token(args) -> str:
+def read_token(args, *, api_key=False) -> str:
     if args.token_file:
         source = Path(args.token_file)
         if not source.is_file():
             raise Refused(f"token file {source} is not a regular file")
-        data = source.read_text()
+        try:
+            data = source.read_text()
+        except UnicodeError:
+            raise Refused("token file is not valid text") from None
     elif sys.stdin.isatty():
-        out("Run `claude setup-token` in a browser session logged into that account.")
-        data = getpass.getpass("Paste the sk-ant-oat01-... token here (input hidden): ")
+        if not api_key:
+            out("Run `claude setup-token` in a browser session logged into that account.")
+        data = getpass.getpass("Paste the API key (input hidden): " if api_key else
+                               "Paste the sk-ant-oat01-... token here (input hidden): ")
     else:
         data = sys.stdin.read()
     token = data.strip()
     if not token:
         raise Refused("no token given (stdin was empty)")
-    if not token.startswith(TOKEN_PREFIX) or len(token) <= len(TOKEN_PREFIX):
+    if api_key and (len(token) > 8192 or any(not 33 <= ord(ch) <= 126 for ch in token)):
+        raise Refused("API key must be printable ASCII without spaces, at most 8192 bytes")
+    if not api_key and (not token.startswith(TOKEN_PREFIX) or len(token) <= len(TOKEN_PREFIX)):
         raise Refused(f"token should start with {TOKEN_PREFIX}; nothing stored")
     if any(ch.isspace() or not ch.isprintable() for ch in token):
         raise Refused("token contains whitespace or non-printable characters; nothing stored")
@@ -766,6 +813,96 @@ def cmd_add_token(args) -> int:
             out(f"account '{args.name}' added ({path})")
             what = f"account '{args.name}'"
         return activate(cfg, restart=not args.no_restart, what=what)
+
+
+def cmd_add_api_key(args) -> int:
+    validate_name(args.set_name, "API key set name")
+    validate_name(args.name, "API key name")
+    with AdminLock():
+        check_fixed_tree()
+        cfg = load_config()
+        table = api_key_config.key_sets(cfg)
+        spec = table.get(args.set_name)
+        if spec is None:
+            if args.provider is None:
+                raise Refused("--provider is required for a new API key set")
+            spec = {"provider": args.provider, "keys": []}
+            if args.upstream is not None:
+                spec["upstream"] = args.upstream
+        elif ((args.provider is not None and args.provider != spec["provider"])
+              or (args.upstream is not None and args.upstream != spec.get("upstream"))):
+            raise Refused("the provider and upstream of an existing API key set are fixed")
+        replacing = args.name in spec["keys"]
+        if not replacing:
+            spec = spec | {"keys": [*spec["keys"], args.name]}
+            cfg["api_key_sets"] = table | {args.set_name: spec}
+            api_key_config.key_sets(cfg)
+        path = TOKENS / api_key_config.token_name(args.name)
+        if not inside_tokens_dir(path) or (path.exists() and (not replacing or not path.is_file())):
+            raise Refused("API key target must be a regular token file managed by this set")
+        uid, gid = service_ids()
+        write_private_file(path, read_token(args, api_key=True), 0o600, uid, gid)
+        if not replacing:
+            write_config(cfg)
+        return activate(cfg, restart=not args.no_restart, what=f"API key '{args.name}' in '{args.set_name}'")
+
+
+def cmd_remove_api_key(args) -> int:
+    validate_name(args.set_name, "API key set name")
+    validate_name(args.name, "API key name")
+    with AdminLock():
+        check_fixed_tree()
+        cfg = load_config()
+        sets = api_key_config.key_sets(cfg)
+        spec = sets.get(args.set_name)
+        if spec is None or args.name not in spec["keys"]:
+            raise Refused("no such API key in this set")
+        provider = spec["provider"]
+        if len(spec["keys"]) == 1:
+            if any(args.set_name in object_fields(object_fields(e).get("api_key_pins")).values()
+                   for e in cfg["devices"].values()):
+                raise Refused("unpin the devices before removing the last key in this set")
+            del sets[args.set_name]
+            if provider not in known_providers(cfg) and any(provider in (device_providers(e) or ())
+                                                            for e in cfg["devices"].values()):
+                raise Refused(f"revoke the '{provider}' device grants before removing its last key set")
+        else:
+            spec["keys"].remove(args.name)
+        path = TOKENS / api_key_config.token_name(args.name)
+        write_config(cfg)
+        if inside_tokens_dir(path) and path.is_file():
+            path.unlink()
+            fsync_dir(TOKENS)
+        return activate(cfg, restart=not args.no_restart, what=f"removal of API key '{args.name}'")
+
+
+def change_api_key_pin(args, *, remove=False) -> int:
+    validate_name(args.name, "device name")
+    with AdminLock():
+        check_fixed_tree()
+        cfg = load_config()
+        entry = cfg["devices"].get(args.name)
+        key, names = device_key(entry), device_providers(entry)
+        if not key or PLACEHOLDER in key or not isinstance(names, list):
+            raise Refused(f"no device '{args.name}' with usable credentials and grants")
+        sets = api_key_config.key_sets(cfg)
+        updated = dict(api_key_config.device_pins(object_fields(entry), names, sets))
+        if remove:
+            if updated.pop(args.provider, None) is None:
+                return EXIT_OK
+        else:
+            spec = sets.get(args.set_name)
+            if spec is None or spec["provider"] not in names:
+                raise Refused("pinning needs a configured API key set and its provider grant")
+            provider = spec["provider"]
+            if updated.get(provider) == args.set_name:
+                return EXIT_OK
+            updated[provider] = args.set_name
+        new = device_entry(key, names, device_pin(entry), updated)
+        api_key_config.device_pins(object_fields(new), names, sets)
+        cfg["devices"][args.name] = new
+        write_config(cfg)
+        return activate(cfg, restart=not args.no_restart, what=f"API key pins for '{args.name}'")
 
 
 def print_device_block(cfg: dict, name: str, key: str, names=(ANTHROPIC,)):
@@ -836,7 +973,10 @@ def change_grants(args, grant: bool) -> int:
         if not after:
             raise Refused(f"that would leave '{args.name}' with no grant; to revoke its key use "
                           "remove-user; nothing changed")
-        cfg["devices"][args.name] = device_entry(key, after, device_pin(entry) if ANTHROPIC in after else None)
+        key_pins = {provider: name for provider, name in object_fields(object_fields(entry).get("api_key_pins")).items()
+                    if provider in after}
+        cfg["devices"][args.name] = device_entry(key, after, device_pin(entry) if ANTHROPIC in after else None,
+                                                 key_pins)
         write_config(cfg)
         out(f"device '{args.name}' now reaches {', '.join(after)} (was {was}); its key is unchanged")
         return activate(cfg, restart=not args.no_restart, what=f"grants for '{args.name}'")
@@ -859,12 +999,15 @@ def change_device_pin(args, pin: dict | None) -> int:
         key = device_key(entry)
         if not key or PLACEHOLDER in key:
             raise Refused(f"no device '{args.name}' with a usable key; nothing changed")
-        if isinstance(entry, dict) and set(entry) - {"key", "providers", "account_pin"}:
+        if isinstance(entry, dict) and set(entry) - {"key", "providers", "account_pin", "api_key_pins"}:
             raise Refused(f"device '{args.name}' has unknown fields; nothing changed")
         names = device_providers(entry)
         if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
             raise Refused(f"device '{args.name}' has a malformed providers list; nothing changed")
+        key_pins = object_fields(object_fields(entry).get("api_key_pins"))
         if pin is not None:
+            if ANTHROPIC in key_pins:
+                raise Refused("unpin the Anthropic API key set first")
             account = pin["account"]
             validate_name(account, "account name")
             if account not in {acct["name"] for acct in cfg["accounts"]}:
@@ -877,7 +1020,7 @@ def change_device_pin(args, pin: dict | None) -> int:
         if pin is not None and pin == device_pin(entry):
             out(f"device '{args.name}' already has that account pin")
             return EXIT_OK
-        cfg["devices"][args.name] = device_entry(key, names, pin)
+        cfg["devices"][args.name] = device_entry(key, names, pin, key_pins)
         write_config(cfg)
         return activate(cfg, restart=not args.no_restart, what=f"account pin for '{args.name}'")
 
@@ -1675,17 +1818,7 @@ def statefile_module():
 
 
 def quota_rate_modules():
-    # The installed admin runs with -I. Load only from its trusted release directory.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    bytecode = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        import pricing
-        import quota_rate
-    finally:
-        sys.dont_write_bytecode = bytecode
-        sys.path.pop(0)
-    return pricing, quota_rate
+    return release_modules("pricing", "quota_rate")
 
 
 def recent_rate_limits(count):
@@ -1985,6 +2118,26 @@ def build_parser():
     p = add("unpin-device", cmd_unpin_device, "remove a device's configured account pin")
     p.add_argument("name", metavar="NAME")
     p.add_argument("--no-restart", action="store_true")
+    p = add("add-api-key", cmd_add_api_key, "add or replace a key in an ordered API key set")
+    p.add_argument("set_name", metavar="SET")
+    p.add_argument("name", metavar="KEY")
+    p.add_argument("--provider", help="provider path name for a new set")
+    p.add_argument("--upstream", help="HTTP(S) base URL for an OpenAI-compatible provider")
+    p.add_argument("--token-file", help="read the key from this file instead of stdin")
+    p.add_argument("--no-restart", action="store_true")
+    p = add("remove-api-key", cmd_remove_api_key, "remove a key from an API key set")
+    p.add_argument("set_name", metavar="SET")
+    p.add_argument("name", metavar="KEY")
+    p.add_argument("--no-restart", action="store_true")
+    p = add("pin-api-key-set", change_api_key_pin, "strictly pin a device to an API key set on its provider path")
+    p.add_argument("name", metavar="DEVICE")
+    p.add_argument("set_name", metavar="SET")
+    p.add_argument("--no-restart", action="store_true")
+    p = add("unpin-api-key-set", lambda args: change_api_key_pin(args, remove=True),
+            "remove a device's API key pin for one provider")
+    p.add_argument("name", metavar="DEVICE")
+    p.add_argument("provider", metavar="PROVIDER")
+    p.add_argument("--no-restart", action="store_true")
     p = add("install-credential", cmd_install_credential,
             "install a Sign in with ChatGPT credential made by siwc_login.py (from --file or stdin); "
             "restarts the service")
@@ -2016,7 +2169,7 @@ def main(argv=None) -> int:
     try:
         require_root()
         return args.func(args)
-    except Refused as exc:
+    except (Refused, api_key_config.ConfigError) as exc:
         err(f"error: {exc}")
         return EXIT_REFUSED
     except KeyboardInterrupt:

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ from pathlib import Path
 
 import httpx
 
+from api_key_config import API_ORIGINS, token_name
 from oai_compat import claude_usage, merge_usage
 from pricing import openai_cache_writes, token_count
 
@@ -252,6 +254,55 @@ class StaticBearer:
     def status(self) -> dict:
         return {"kind": self.kind, "prefix": self.prefix, "upstream": self.upstream,
                 "state": "down" if self.down else "ok", "reason": self.down}
+
+
+class APIKeySet:
+    """Credentials for one upstream, in configured order. No subscription state."""
+
+    kind = "api-key"
+
+    def __init__(self, name: str, spec: dict, tokens_dir: Path):
+        self.set_name, self.name = name, spec["provider"]
+        self.prefix = "" if self.name == ANTHROPIC else "/" + self.name
+        self.upstream = API_ORIGINS.get(self.name, spec.get("upstream"))
+        if not usable_origin(self.upstream):
+            raise SystemExit(f"API key set '{name}' has an invalid upstream")
+        self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}
+        self.keys = {key: self.load_key(tokens_dir, key) for key in spec["keys"]}
+        self.client = httpx.AsyncClient(timeout=TIMEOUT, cookies=NO_COOKIES)
+
+    @staticmethod
+    def load_key(directory: Path, name: str) -> str:
+        try:
+            if directory.is_symlink():
+                raise OSError("symlink")
+            fd = os.open(directory / token_name(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="ascii") as source:
+                file = os.fstat(source.fileno())
+                if not stat.S_ISREG(file.st_mode) or stat.S_IMODE(file.st_mode) != 0o600 or file.st_size > 8194:
+                    raise OSError("mode")
+                token = source.read(8195).strip()
+            if not token or len(token) > 8192 or any(not 33 <= ord(ch) <= 126 for ch in token):
+                raise ValueError("invalid token")
+        except (OSError, ValueError):
+            raise SystemExit(f"API key '{name}' needs a nonempty, regular 0600 token file") from None
+        return token
+
+    async def send(self, method: str, url: httpx.URL, headers: dict, body: bytes, alive=None):
+        if self.name == ANTHROPIC:
+            headers.setdefault("anthropic-version", "2023-06-01")
+            beta = [v.strip() for v in headers.pop("anthropic-beta", "").split(",")
+                    if v.strip() and v.strip().lower() != "oauth-2025-04-20"]
+            if beta:
+                headers["anthropic-beta"] = ", ".join(beta)
+        for i, (name, key) in enumerate(self.keys.items()):
+            await _check(alive)
+            auth = {"x-api-key": key} if self.name == ANTHROPIC else {"authorization": f"Bearer {key}"}
+            request = self.client.build_request(method, url, headers=headers | auth, content=body)
+            upstream = await self.client.send(request, stream=True)
+            if upstream.status_code not in (401, 402, 429) or i == len(self.keys) - 1:
+                return upstream, i, {"api_key": name}
+            await upstream.aclose()
 
 
 class QuotaHistory:
@@ -984,7 +1035,7 @@ def bounded_usage_details(details, preferred=(), limit=32) -> dict | None:
     return out
 
 
-def usage_of(event, *, claude=False) -> dict | None:
+def usage_of(event, *, claude=False, charged=False) -> dict | None:
     """Token counts of a Responses, Chat Completions or Anthropic answer or stream
     event, in the audit log's fields (prompt tokens without the cached part)."""
     if not isinstance(event, dict):
@@ -996,14 +1047,16 @@ def usage_of(event, *, claude=False) -> dict | None:
     if not isinstance(usage, dict):
         return None
 
+    cost = usage.get("cost")
+    charge = {"billed_cost_usd": cost} if charged and number(cost) and cost >= 0 else {}
     if claude or ("prompt_tokens" not in usage and "input_tokens_details" not in usage and (
             "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage or "cache_creation" in usage
             or str(event.get("type", "")).startswith("message_"))):
-        return claude_usage(usage)
+        return claude_usage(usage) | charge
     prompt = usage.get("input_tokens", usage.get("prompt_tokens"))
     output = usage.get("output_tokens", usage.get("completion_tokens"))
     if type(prompt) is not int and type(output) is not int:
-        return None
+        return charge or None
     details = bounded_usage_details(usage.get("input_tokens_details", usage.get("prompt_tokens_details")),
                                     OPENAI_CACHE_FIELDS)
     output_details = bounded_usage_details(usage.get("output_tokens_details", usage.get("completion_tokens_details")))
@@ -1016,7 +1069,7 @@ def usage_of(event, *, claude=False) -> dict | None:
         out["input_tokens_details"] = details
     if output_details is not None:
         out["output_tokens_details"] = output_details
-    return out
+    return out | charge
 
 
 class StreamUsage:
@@ -1024,8 +1077,9 @@ class StreamUsage:
     sends none on /v1/responses streams): SSE events as they pass, or a JSON document
     kept up to SSE_LINE_MAX and read at the end. The first bytes tell which."""
 
-    def __init__(self):
-        self.sse, self.doc, self.kind = SseUsage(), bytearray(), None
+    def __init__(self, *, claude=False, charged=False):
+        self.claude, self.charged = claude, charged
+        self.sse, self.doc, self.kind = SseUsage(claude=claude, charged=charged), bytearray(), None
 
     @property
     def ended(self) -> bool:
@@ -1048,7 +1102,8 @@ class StreamUsage:
         if self.kind == "sse":
             return self.sse.usage
         try:
-            return usage_of(json.loads(self.doc)) if self.kind == "json" and self.doc else None
+            return (usage_of(json.loads(self.doc), claude=self.claude, charged=self.charged)
+                    if self.kind == "json" and self.doc else None)
         except (ValueError, RecursionError):
             return None
 
@@ -1059,9 +1114,10 @@ class SseUsage:
     message_delta), so each keeps the largest value seen. `ended` turns true once a
     terminal event is complete, at the blank line that closes it."""
 
-    def __init__(self, *, claude=False):
+    def __init__(self, *, claude=False, charged=False):
         self.decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
         self.claude = claude
+        self.charged = charged
         self.buf, self.skip, self.usage = "", False, None
         self.terminal, self.ended = False, False
 
@@ -1091,7 +1147,7 @@ class SseUsage:
                 kind = event.get("type") if isinstance(event, dict) else None
                 if isinstance(kind, str) and kind in TERMINAL:
                     self.terminal = True
-                usage = usage_of(event, claude=self.claude)
+                usage = usage_of(event, claude=self.claude, charged=self.charged)
                 if usage:
                     if self.usage is None:
                         self.usage = {}

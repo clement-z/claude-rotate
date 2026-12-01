@@ -39,6 +39,10 @@ const status = {accounts:{[value]:{priority:100},[value+'2']:{priority:100}},act
                       images:{state:value,reason:value,unsaved:value,last_error:value,access_token_min:value,last_answer:{status:value,at:value}}},
              [value+'-bare']:{kind:'openai-siwc',state:'ok',quotas:{}},
              [value+'-static']:{kind:'static-bearer',state:'ok',reason:value}}};
+stats.devices[value].api_key_pins={[value+'provider']:value+'set'};
+stats.api_keys={sets:{[value+'set']:{provider:value+'provider',keys:[value+'key']}},
+  by_key:{[value+'key']:{requests:1,list_cost_usd:.0004,billed_cost_usd:.0002}},
+  by_device:{[value+'device']:{requests:1,list_cost_usd:.0004,billed_cost_usd:.0002}}};
 status.active_by_family={default:value,fable:value+'2'};
 status.manual_by_family={default:value,fable:null};
 status.pin_targets={[value]:true,[value+'2']:true,[value+'3']:false};
@@ -253,6 +257,11 @@ elements.tip.parentNode=new Element();
   assert.equal(line(plot(fresh)).opacity,'.6');
 
   assert(elements.devices.innerHTML.includes('removed'),'removed device not listed');
+  assert(elements.devices.innerHTML.includes('API key: &lt;mark'));
+  for(const id of ['api-keys','api-key-devices']){
+    assert(html(elements[id]).includes('&lt;mark')&&!html(elements[id]).includes('<mark'),id+' escapes labels');
+    assert(html(elements[id]).includes('$0.0002')&&html(elements[id]).includes('$0.0004'),id+' shows both costs');
+  }
   for(const id of ['pills','accounts','oai','weekly','billing','alerts','devices','models','by-account','events']){
     assert(!html(elements[id]).includes('<mark'),id+' contains raw markup');
     assert(html(elements[id]).includes('&lt;mark'),id+' lost escaped text');

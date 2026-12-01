@@ -1,0 +1,206 @@
+"""Strict API-key forwarding through the real ASGI routes with synthetic upstreams."""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from copy import deepcopy
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+BASE = Path(tempfile.mkdtemp())
+(BASE / "tokens").mkdir()
+(BASE / "tokens" / "sub.token").write_text("fake-subscription")
+key_names = ["primary", "backup", "last", "openai-paid", "router-paid"]
+for name in key_names:
+    path = BASE / "tokens" / f"api-key.{name}.token"
+    path.write_text(f"fake-secret-{name}")
+    path.chmod(0o600)
+cfg = {
+    "accounts": [{"name": "sub", "token_file": "tokens/sub.token"}],
+    "providers": {"openai": {"kind": "openai-siwc", "images": True}},
+    "devices": {
+        "desk": {"key": "fake-desk-key", "providers": ["anthropic", "openai", "openrouter"],
+                 "api_key_pins": {"anthropic": "claude-paid", "openai": "gpt-paid", "openrouter": "router"}},
+        "other": {"key": "fake-other-key", "providers": ["anthropic", "openai", "openrouter"]},
+    },
+    "api_key_sets": {
+        "claude-paid": {"provider": "anthropic", "keys": ["primary", "backup", "last"]},
+        "gpt-paid": {"provider": "openai", "keys": ["openai-paid"]},
+        "router": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["router-paid"]},
+    },
+    "prices_per_mtok": {"paid-model": [2, 4]},
+}
+config = BASE / "config.json"
+config.write_text(json.dumps(cfg))
+os.environ.update(CLAUDE_ROTATE_CONFIG=str(config),
+                  CLAUDE_ROTATE_STATE=str(BASE / "state.json"),
+                  CLAUDE_ROTATE_AUDIT=str(BASE / "audit.jsonl"))
+
+import rotator as R  # noqa: E402
+
+seen, statuses = [], []
+
+
+async def no_network(self, request):
+    raise AssertionError(f"unexpected network request to {request.url.host}")
+
+
+httpx.AsyncHTTPTransport.handle_async_request = no_network
+
+
+def answer(req):
+    seen.append(req)
+    if req.headers.get("x-mock-connect-error"):
+        raise httpx.ConnectError("mock connection failure", request=req)
+    status = statuses.pop(0) if statuses else 200
+    if req.url.host == "api.anthropic.com":
+        doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
+    else:
+        doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
+        if req.url.host == "openrouter.ai":
+            doc["usage"]["cost"] = 0.017
+            if json.loads(req.content).get("stream"):
+                doc["usage"]["cost"] = 0
+                event = json.dumps({"type": "response.completed", "response": doc})
+                return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                      content=f"data: {event}\n\n")
+    return httpx.Response(status, json=doc if status == 200 else {"status": status})
+
+
+def mock(client):
+    client._mounts.clear()
+    client._transport = httpx.MockTransport(answer)
+
+
+async def main():
+    for route in R.API_KEY_SETS.values():
+        mock(route.client)
+    mock(R.client)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy") as client:
+        headers = {"authorization": "Bearer fake-desk-key", "x-api-key": "fake-client-supplied-key",
+                   "anthropic-beta": "other-feature, oauth-2025-04-20"}
+        body = b'{ "model": "paid-model", "input": "synthetic" }'
+        routes = [
+            ("/v1/messages", "https://api.anthropic.com/v1/messages", "primary"),
+            ("/openai/v1/responses", "https://api.openai.com/v1/responses", "openai-paid"),
+            ("/openai/v1/images/generations", "https://api.openai.com/v1/images/generations", "openai-paid"),
+            ("/openai/v1/alpha/search", "https://api.openai.com/v1/alpha/search", "openai-paid"),
+            ("/openrouter/v1/responses", "https://openrouter.ai/api/v1/responses", "router-paid"),
+            ("/openrouter/v1/messages", "https://openrouter.ai/api/v1/messages", "router-paid"),
+            ("/v1/chat/completions", "https://api.anthropic.com/v1/chat/completions", "primary"),
+        ]
+        for path, url, key in routes:
+            n = len(seen)
+            response = await client.post(path + "?key=fake-desk-key&x=y%20z", headers=headers, content=body)
+            assert response.status_code == 200 and len(seen) == n + 1, path
+            req = seen[-1]
+            assert str(req.url) == url + "?x=y%20z" and req.content == body, path
+            if key == "primary":
+                assert req.headers["x-api-key"] == "fake-secret-primary", path
+                assert req.headers["anthropic-version"] == "2023-06-01", path
+                assert req.headers["anthropic-beta"] == "other-feature", path
+                assert "authorization" not in req.headers, path
+            else:
+                assert "x-api-key" not in req.headers and req.headers["authorization"] == f"Bearer fake-secret-{key}", path
+        assert R.STATE["accounts"].get("sub", {}).get("auth_failures", 0) == 0
+        for codes, expected in [([401, 402, 429], 429), ([429, 500], 500), ([402, 200], 200)]:
+            statuses.extend(codes)
+            start = len(seen)
+            response = await client.post("/v1/messages", headers=headers, content=body)
+            assert response.status_code == expected and len(seen) - start == len(codes)
+            assert [r.headers["x-api-key"] for r in seen[start:]] == [
+                f"fake-secret-{key}" for key in key_names[:len(codes)]]
+        assert R.STATE["accounts"].get("sub", {}).get("auth_failures", 0) == 0
+        before = len(seen)
+        response = await client.post("/openrouter/v1/responses", headers={"authorization": "Bearer fake-other-key"})
+        assert response.status_code == 403 and len(seen) == before
+        response = await client.post("/openai/v1/responses", headers={"authorization": "Bearer fake-other-key"})
+        assert response.status_code == 503 and len(seen) == before  # unpinned SIWC lacks a credential
+        response = await client.get("/rotate/stats", headers=headers)
+        usage = response.json()["api_keys"]
+        assert usage["by_key"]["router-paid"]["billed_cost_usd"] == 0.034
+        assert usage["by_key"]["router-paid"]["list_cost_usd"] == 0.008
+        assert usage["by_key"]["openai-paid"]["billed_cost_usd"] == 0.012
+        assert usage["by_key"]["openai-paid"]["estimated_requests"] == 3
+        assert usage["by_device"]["desk"]["billed_cost_usd"] == 0.058
+        assert usage["by_device"]["desk"]["list_cost_usd"] == 0.032
+        assert response.json()["devices"]["desk"]["api_key_pins"] == cfg["devices"]["desk"]["api_key_pins"]
+        assert response.json()["by_account"].get("sub") is None
+        assert response.json()["by_provider"]["openai"]["requests"] == 1  # the unpinned SIWC failure only
+        assert sum(day["openai"]["requests"] for day in R.ROLLUP["providers"].values()) == 1
+        audit = R.AUDIT_PATH.read_text()
+        assert "fake-secret" not in audit and "fake-client-supplied-key" not in audit
+        assert "fake-secret" not in response.text
+        response = await client.post("/rotate/device-pin", headers=headers,
+                                     json={"device": "desk", "use_config": True})
+        assert response.status_code == 409
+        response = await client.post("/openrouter/v1/responses", headers=headers,
+                                     json={"model": "paid-model", "stream": True})
+        assert response.status_code == 200 and '"cost": 0' in response.text
+        row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+        assert row["billed_cost_usd"] == 0 and row["list_cost_usd"] == 0.004
+        assert row["billed_cost_source"] == "upstream" and row["api_key_set"] == "router"
+        response = await client.post("/v1/messages", headers={"x-api-key": "fake-desk-key",
+                                     "anthropic-version": "2025-01-01"}, content=body)
+        assert response.status_code == 200 and seen[-1].headers["x-api-key"] == "fake-secret-primary"
+        assert seen[-1].headers["anthropic-version"] == "2025-01-01"
+        response = await client.post("/openai/v1/responses", headers=headers | {"x-mock-connect-error": "1"}, content=body)
+        assert response.status_code == 502
+        row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+        assert row["api_key_set"] == "gpt-paid"
+        assert sum(day["openai"]["requests"] for day in R.ROLLUP["providers"].values()) == 1
+
+
+def validate_startup():
+    failures = []
+    for section, name, value, message in (
+        ("api_key_sets", "missing", {"provider": "openai", "keys": ["missing"]}, "0600 token file"),
+        ("api_key_sets", "duplicate", {"provider": "openai", "keys": ["primary"]}, "unique across sets"),
+        ("api_key_sets", "native", {"provider": "anthropic", "upstream": "https://fake.test", "keys": ["extra"]},
+         "needs provider and keys"),
+        ("api_key_sets", "bad", {"provider": "v1", "keys": ["extra"]}, "valid provider"),
+        ("api_key_sets", "bad", {"provider": "test", "upstream": "https://u@fake.test", "keys": ["extra"]},
+         "upstream"),
+        ("api_key_sets", "bad", {"provider": "test", "upstream": "https://fake.test", "keys": ["../token"]},
+         "distinct key names"),
+        ("providers", "legacy", {"kind": "static-bearer", "upstream": "https://legacy.test",
+                                  "token_file": "tokens/api-key.primary.token"}, "reserved for API key sets"),
+        ("devices", "desk", {"key": "fake", "providers": ["anthropic"],
+                              "api_key_pins": {"anthropic": "gpt-paid"}}, "same provider"),
+        ("devices", "desk", {"key": "fake", "providers": ["anthropic"],
+                              "api_key_pins": {"openai": "gpt-paid"}}, "granted providers"),
+        ("devices", "desk", {"key": "fake", "account_pin": {"account": "sub", "mode": "strict"},
+                              "api_key_pins": {"anthropic": "claude-paid"}}, "conflicts with account_pin"),
+    ):
+        candidate = deepcopy(cfg)
+        candidate[section][name] = value
+        failures.append((candidate, message))
+    def startup(candidate):
+        config.write_text(json.dumps(candidate))
+        return subprocess.run([sys.executable, "-c", "import rotator"], capture_output=True, text=True, timeout=15)
+    for candidate, message in failures:
+        child = startup(candidate)
+        assert child.returncode != 0 and message in child.stderr, (message, child.stderr)
+        assert "fake-secret" not in child.stderr
+    path = BASE / "tokens" / "api-key.primary.token"
+    path.chmod(0o640)
+    child = startup(cfg)
+    assert child.returncode != 0 and "0600 token file" in child.stderr
+    path.chmod(0o600)
+    target = BASE / "tokens" / "api-key.other.token"
+    path.rename(target)
+    path.symlink_to(target)
+    child = startup(cfg)
+    assert child.returncode != 0 and "0600 token file" in child.stderr
+    path.unlink()
+    target.rename(path)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    validate_startup()
+    print("API key routing and cost checks passed")

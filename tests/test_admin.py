@@ -837,6 +837,42 @@ def test_set_url_and_symlinked_config(f):
         f.config.write_bytes(real)
 
 
+def test_api_key_admin(f):
+    assert f.run("add-token", "paid-test-sub", input=TOKEN).returncode == 0
+    assert f.run("add-user", "paid-test-device").returncode == 0
+    secret = "fake-paid-secret-test"
+    before = f.cfg()["devices"]["paid-test-device"]
+    f.reset_calls()
+    add = f.run("add-api-key", "paid", "first", "--provider", "anthropic", input=secret)
+    assert add.returncode == 0, add
+    assert "restart claude-rotate.service" in f.calls()
+    path = f.tokens / "api-key.first.token"
+    assert path.read_text().strip() == secret and mode(path) == 0o600
+    assert secret not in add.stdout + add.stderr + f.config.read_text()
+    assert f.run("add-api-key", "paid", "second", input=secret + "-second").returncode == 0
+    assert f.cfg()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
+    assert f.run("pin-api-key-set", "paid-test-device", "paid").returncode == 0
+    entry = f.cfg()["devices"]["paid-test-device"]
+    assert entry["key"] == before and entry["api_key_pins"] == {"anthropic": "paid"}
+    assert f.run("pin-device", "paid-test-device", "paid-test-sub", "--mode", "strict").returncode == 1
+    assert f.run("remove-api-key", "paid", "first").returncode == 0 and not path.exists()
+    assert f.run("remove-api-key", "paid", "second").returncode == 1
+    assert (f.tokens / "api-key.second.token").exists()
+    assert f.run("unpin-api-key-set", "paid-test-device", "anthropic").returncode == 0
+    assert f.cfg()["devices"]["paid-test-device"] == before
+    assert f.run("remove-api-key", "paid", "second").returncode == 0
+    assert not (f.tokens / "api-key.second.token").exists()
+    assert "paid" not in f.cfg().get("api_key_sets", {})
+    assert f.run("add-api-key", "router", "route", "--provider", "openrouter", "--upstream",
+                 "https://openrouter.ai/api", input=secret).returncode == 0
+    assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 1
+    assert f.run("grant", "paid-test-device", "openrouter").returncode == 0
+    assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 0
+    assert f.run("revoke", "paid-test-device", "openrouter").returncode == 0
+    assert f.cfg()["devices"]["paid-test-device"] == before
+    assert f.run("remove-api-key", "router", "route").returncode == 0
+
+
 def main():
     f = Fixture()
     order = ["test_init_creates_empty_config_and_modes", "test_invalid_names_do_nothing",
@@ -848,7 +884,7 @@ def main():
              "test_ratelimits_live_offline_and_rotated",
              "test_rotate_rejections_do_not_mutate", "test_rotate_refuses_split_route_noop",
              "test_rotate_switches_after_stop_and_preserves_state",
-             "test_remove_token_and_setup_needed", "test_set_url_and_symlinked_config"]
+             "test_remove_token_and_setup_needed", "test_set_url_and_symlinked_config", "test_api_key_admin"]
     tests = [(n, globals()[n]) for n in order]  # the fixture is built up step by step
     assert sorted(order) == sorted(n for n, g in globals().items() if n.startswith("test_") and callable(g))
     try:

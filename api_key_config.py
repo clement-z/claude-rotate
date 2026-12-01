@@ -1,0 +1,90 @@
+"""Shared API-key set and device-pin validation for the gateway and admin CLI."""
+import re
+from pathlib import PurePath
+from urllib.parse import urlsplit
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+PROVIDER = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+API_ORIGINS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
+RESERVED = {"v1", "api", "rotate", "docs", "redoc"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def token_name(key: str) -> str:
+    return f"api-key.{key}.token"
+
+
+def valid_upstream(value) -> bool:
+    if not isinstance(value, str) or re.search(r"[\s?#@\\]", value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ("http", "https") and bool(url.hostname) and url.username is None
+                and (url.port is None or 0 < url.port < 65536))
+    except ValueError:
+        return False
+
+
+def key_sets(cfg: dict) -> dict:
+    table = cfg.get("api_key_sets", {})
+    if not isinstance(table, dict):
+        raise ConfigError("api_key_sets must be an object")
+    if not table:
+        return table
+    providers = cfg.get("providers", {})
+    if not isinstance(providers, dict):
+        raise ConfigError("providers must be an object")
+    prefixes = {spec.get("prefix", "/" + name): name for name, spec in providers.items()
+                if isinstance(spec, dict) and isinstance(spec.get("prefix", "/" + name), str)}
+    origins, keys = {}, set()
+    for name, spec in table.items():
+        if not NAME.fullmatch(name) or not isinstance(spec, dict):
+            raise ConfigError("api_key_sets needs valid set names and objects")
+        provider = spec.get("provider")
+        label = f"API key set '{name}'"
+        if not isinstance(provider, str) or not PROVIDER.fullmatch(provider) or provider in RESERVED:
+            raise ConfigError(f"{label} needs a valid provider")
+        native = provider in API_ORIGINS
+        fields = {"provider", "keys"} if native else {"provider", "upstream", "keys"}
+        if set(spec) != fields or (not native and not valid_upstream(spec["upstream"])):
+            needed = "provider and keys" if native else "provider, keys and an HTTP(S) upstream"
+            raise ConfigError(f"{label} needs {needed}")
+        if provider != "anthropic":
+            registered = prefixes.get("/" + provider)
+            shared_openai = (provider == "openai" and registered == "openai"
+                             and providers["openai"].get("kind") == "openai-siwc")
+            if (registered is not None or provider in providers) and not shared_openai:
+                raise ConfigError(f"{label} conflicts with an existing provider name or prefix")
+        upstream = API_ORIGINS[provider] if native else spec["upstream"].rstrip("/")
+        if origins.setdefault(provider, upstream) != upstream:
+            raise ConfigError(f"{label}: sets on the same provider path must use the same upstream")
+        names = spec["keys"]
+        if (not isinstance(names, list) or not names
+                or not all(isinstance(key, str) and NAME.fullmatch(key) for key in names)
+                or len(set(names)) != len(names)):
+            raise ConfigError(f"{label} needs a nonempty ordered list of distinct key names")
+        for key in names:
+            if key in keys:
+                raise ConfigError(f"{label}: a key name must be unique across sets")
+            keys.add(key)
+    filenames = {token_name(key) for key in keys}
+    for spec in [*cfg.get("accounts", []), *providers.values()]:
+        token_file = spec.get("token_file") if isinstance(spec, dict) else None
+        if isinstance(token_file, str) and PurePath(token_file).name in filenames:
+            raise ConfigError("a token file reserved for API key sets is referenced by an account or provider")
+    return table
+
+
+def device_pins(entry: dict, grants: list, sets: dict) -> dict:
+    pins = entry.get("api_key_pins", {})
+    if not isinstance(pins, dict) or any(
+        provider not in grants or not isinstance(name, str) or name not in sets or sets[name]["provider"] != provider
+        for provider, name in pins.items()
+    ):
+        raise ConfigError("api_key_pins must map granted providers to API key sets on the same provider")
+    if "anthropic" in pins and "account_pin" in entry:
+        raise ConfigError("an Anthropic API key pin conflicts with account_pin")
+    return pins

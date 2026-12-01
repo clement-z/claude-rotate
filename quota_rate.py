@@ -143,7 +143,7 @@ def request_usage(record, at, prices, provider=None):
 
 def openai_model_request(record):
     path = record.get("path")
-    return (record.get("method", "POST") == "POST" and isinstance(path, str)
+    return ("api_key_set" not in record and record.get("method", "POST") == "POST" and isinstance(path, str)
             and path.removeprefix("/").partition("/")[2] in OPENAI_ENDPOINTS)
 
 
