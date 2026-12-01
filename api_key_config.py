@@ -1,6 +1,7 @@
 """Shared API-key set and device-pin validation for the gateway and admin CLI."""
 import re
 import stat
+from collections import Counter
 from pathlib import PurePath
 from urllib.parse import urlsplit
 
@@ -118,13 +119,23 @@ def other_credentials(cfg: dict, config_dir, state_dir):
                 yield state_dir / "credentials" / f"{name}.codex.json"
 
 
-def validate_key_identities(cfg: dict, sets: dict, config_dir, state_dir) -> None:
+def shared_key_files(cfg: dict, sets: dict, config_dir, state_dir) -> list[str]:
+    """Keys, in configured order, whose token file is also another key's, account's or
+    provider's credential. Each is unusable: the secret behind it has another owner."""
     if not sets:
-        return
+        return []
     others = {credential_identity(path) for path in other_credentials(cfg, config_dir, state_dir)}
-    for spec in sets.values():
-        for key in spec["keys"]:
-            identity = credential_identity(config_dir / "tokens" / token_name(key), follow_symlinks=False)
-            if identity is not None and identity in others:
-                raise ConfigError(f"API key '{key}' shares a credential file with another key, account or provider")
-            others.add(identity)
+    identities = {key: credential_identity(config_dir / "tokens" / token_name(key), follow_symlinks=False)
+                  for spec in sets.values() for key in spec["keys"]}
+    counts = Counter(identities.values())
+    return [key for key, identity in identities.items()
+            if identity is not None and (identity in others or counts[identity] > 1)]
+
+
+def shared_key_message(key: str) -> str:
+    return f"API key '{key}' shares a credential file with another key, account or provider"
+
+
+def validate_key_identities(cfg: dict, sets: dict, config_dir, state_dir) -> None:
+    if shared := shared_key_files(cfg, sets, config_dir, state_dir):
+        raise ConfigError(shared_key_message(shared[0]))

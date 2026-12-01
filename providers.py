@@ -261,14 +261,14 @@ class APIKeySet:
 
     kind = "api-key"
 
-    def __init__(self, name: str, spec: dict, tokens_dir: Path):
+    def __init__(self, name: str, spec: dict, tokens_dir: Path, skip=frozenset()):
         self.set_name, self.name = name, spec["provider"]
         self.prefix = "" if self.name == ANTHROPIC else "/" + self.name
         self.upstream = API_ORIGINS.get(self.name, spec.get("upstream"))
         if not usable_origin(self.upstream):
             raise SystemExit(f"API key set '{name}' has an invalid upstream")
         self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}
-        self.keys = {key: self.load_key(tokens_dir, key) for key in spec["keys"]}
+        self.keys = {key: None if key in skip else self.load_key(tokens_dir, key) for key in spec["keys"]}
         self.client = httpx.AsyncClient(timeout=TIMEOUT, cookies=NO_COOKIES)
 
     @staticmethod

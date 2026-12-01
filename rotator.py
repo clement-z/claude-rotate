@@ -162,9 +162,12 @@ def load_config() -> dict:
         raise SystemExit("devices must map names to nonempty device keys")
     try:
         key_sets = api_key_config.key_sets(cfg)
-        api_key_config.validate_key_identities(cfg, key_sets, CONFIG_PATH.parent, STATE_PATH.parent)
+        shared = api_key_config.shared_key_files(cfg, key_sets, CONFIG_PATH.parent, STATE_PATH.parent)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    for key in shared:
+        print(f"warning: skipping {api_key_config.shared_key_message(key)}", file=sys.stderr)
+    cfg["shared_api_keys"] = set(shared)
     grants, pins, key_pins = {}, {}, {}
     for index, (name, entry) in enumerate(devices.items(), 1):
         field = f"devices entry {index}"
@@ -383,7 +386,7 @@ if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
-API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens")
+API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"])
                 for name, spec in CFG.get("api_key_sets", {}).items()}
 API_KEY_PREFIXES = {p.name for p in API_KEY_SETS.values()} - {ANTHROPIC}
 check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])

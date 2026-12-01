@@ -296,12 +296,22 @@ def validate_startup():
     candidate["providers"]["legacy"] = {"kind": "static-bearer", "upstream": "https://legacy.test",
                                         "token_file": "tokens/legacy.token"}
     alias = BASE / "tokens" / "legacy.token"
+    shared = ('import rotator as R; status = R.API_KEY_SETS["claude-paid"].status(); '
+              'assert status["unavailable"] == ["primary"] and status["state"] in ("degraded", "down"), status')
     for link in (alias.symlink_to, alias.hardlink_to):
         link(path)
-        child = startup(candidate)
-        assert child.returncode != 0 and "shares a credential file" in child.stderr
+        child = startup(candidate, shared)
+        assert child.returncode == 0 and "API key 'primary' shares a credential file" in child.stderr, child.stderr
         assert "fake-secret" not in child.stderr
         alias.unlink()
+    second = BASE / "tokens" / "api-key.secondary.token"
+    candidate = deepcopy(cfg)
+    candidate["api_key_sets"]["claude-paid"]["keys"].append("secondary")
+    second.hardlink_to(path)
+    child = startup(candidate, 'import rotator as R; '
+                    'assert R.API_KEY_SETS["claude-paid"].status()["unavailable"] == ["primary", "secondary"]')
+    assert child.returncode == 0, child.stderr
+    second.unlink()
 
 
 if __name__ == "__main__":

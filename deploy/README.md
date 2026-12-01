@@ -385,9 +385,11 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 ```
 
 The service owns each `/etc/claude-rotate/tokens/api-key.KEY.token` file with
-mode `0600`. The configuration stores only the ordered key names in
-`api_key_sets.SET.keys` and the provider-to-set mapping in each device's
-`api_key_pins`. Key names are unique across sets. Sets for the same provider path
+mode `0600`. The service skips a key whose file is empty, has another mode, or is
+the same file as another key or credential (a hard or symbolic link), and reports
+its set as degraded, or down when no key is left; `activate` warns about it.
+The configuration stores only the ordered key names in `api_key_sets.SET.keys`
+and the provider-to-set mapping in each device's `api_key_pins`. Key names are unique across sets. Sets for the same provider path
 share an upstream. An Anthropic account pin and an Anthropic API key pin on the
 same device are mutually exclusive. The `openai` API path can share the prefix
 of an `openai` SIWC provider, and devices without an API pin keep using SIWC if

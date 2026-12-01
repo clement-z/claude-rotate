@@ -444,15 +444,17 @@ def readiness(cfg: dict):
     known = known_providers(cfg)
     try:
         sets = api_key_config.key_sets(cfg)
-        api_key_config.validate_key_identities(cfg, sets, CONFIG.parent, STATE_DIR)
+        shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR)
     except ValueError as exc:
         problems.append(str(exc))
-        sets = {}
+        sets, shared = {}, []
     for spec in sets.values():
         for name in spec["keys"]:
             path = TOKENS / api_key_config.token_name(name)
             status = token_status({"token_file": str(path)})
-            if (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
+            if name in shared:
+                warnings.append(f"{api_key_config.shared_key_message(name)} and will be skipped")
+            elif (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
                     or not inside_tokens_dir(path)):
                 warnings.append(f"API key '{name}' needs a nonempty, regular 0600 token file and will be skipped")
     account_names = {account["name"] for account in cfg["accounts"]}
