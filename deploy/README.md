@@ -389,6 +389,8 @@ mode `0600`. The service skips a key whose file is empty, has another mode or
 owner, or is the same file as another key or credential (a hard or symbolic
 link), and reports
 its set as degraded, or down when no key is left; `activate` warns about it.
+`add-api-key` refuses to write a key whose file is shared that way, and
+`remove-api-key` removes such a key's name under `tokens/`.
 The configuration stores only the ordered key names in `api_key_sets.SET.keys`
 and the provider-to-set mapping in each device's `api_key_pins`. Key names are unique across sets. Sets for the same provider path
 share an upstream. An Anthropic account pin and an Anthropic API key pin on the

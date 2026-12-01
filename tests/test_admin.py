@@ -874,6 +874,15 @@ def test_api_key_admin(f):
     result = f.run("activate")
     assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
     assert "restart claude-rotate.service" in f.calls() and not any("disable --now" in c for c in f.calls())
+    result = f.run("add-api-key", "paid", "first", input=secret)
+    assert result.returncode == 1 and "API key 'first' shares a credential file" in result.stderr, result
+    result = f.run("add-api-key", "paid", "extra", input=secret + "-extra")
+    assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
+    assert f.run("remove-api-key", "paid", "extra").returncode == 0
+    result = f.run("remove-api-key", "paid", "first")
+    assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
+    assert not path.exists() and "paid" not in f.cfg().get("api_key_sets", {})
+    assert f.run("add-api-key", "paid", "first", "--provider", "anthropic", input=secret).returncode == 0
     account.unlink()
     account.write_bytes(saved)
     account.chmod(0o640)

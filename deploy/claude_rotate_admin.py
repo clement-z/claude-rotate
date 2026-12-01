@@ -847,7 +847,10 @@ def cmd_add_api_key(args) -> int:
             spec = spec | {"keys": [*spec["keys"], args.name]}
             cfg["api_key_sets"] = table | {args.set_name: spec}
         sets = api_key_config.key_sets(cfg)
-        api_key_config.validate_key_identities(cfg, sets, CONFIG.parent, STATE_DIR)
+        # Writing through a shared file would change another credential. Other shared
+        # keys stay skipped, and activate warns about them.
+        if args.name in api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR):
+            raise Refused(api_key_config.shared_key_message(args.name))
         path = TOKENS / api_key_config.token_name(args.name)
         if not inside_tokens_dir(path) or (path.exists() and not path.is_file()):
             raise Refused("API key target must be a regular token file managed by this set")
@@ -871,17 +874,19 @@ def cmd_remove_api_key(args) -> int:
         path = TOKENS / api_key_config.token_name(args.name)
         if not inside_tokens_dir(path) or (path.exists() and not path.is_file()):
             raise Refused("API key target must be a regular token file managed by this set")
+        # Unlinking removes only this name, so a shared key can be removed.
+        listed = sets if spec is not None and args.name in spec["keys"] else {"orphan": {"keys": [args.name]}}
+        if args.name in api_key_config.shared_key_files(cfg, listed, CONFIG.parent, STATE_DIR):
+            out(f"warning: {api_key_config.shared_key_message(args.name)}; "
+                "only its name under tokens/ is removed")
         if spec is None or args.name not in spec["keys"]:
             if any(args.name in configured["keys"] for configured in sets.values()):
                 raise Refused("API key belongs to a different set")
             # A previous removal may have committed the config but left the token behind.
             if not path.exists():
                 raise Refused("no such API key in this set")
-            orphan = {"orphan": {"keys": [args.name]}}
-            api_key_config.validate_key_identities(cfg, orphan, CONFIG.parent, STATE_DIR)
             fsync_dir(ETC)
         elif len(spec["keys"]) == 1:
-            api_key_config.validate_key_identities(cfg, sets, CONFIG.parent, STATE_DIR)
             provider = spec["provider"]
             if any(args.set_name in object_fields(object_fields(e).get("api_key_pins")).values()
                    for e in cfg["devices"].values()):
@@ -892,7 +897,6 @@ def cmd_remove_api_key(args) -> int:
                 raise Refused(f"revoke the '{provider}' device grants before removing its last key set")
             write_config(cfg)
         else:
-            api_key_config.validate_key_identities(cfg, sets, CONFIG.parent, STATE_DIR)
             spec["keys"].remove(args.name)
             write_config(cfg)
         path.unlink(missing_ok=True)

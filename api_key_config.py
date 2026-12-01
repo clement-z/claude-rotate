@@ -134,8 +134,3 @@ def shared_key_files(cfg: dict, sets: dict, config_dir, state_dir) -> list[str]:
 
 def shared_key_message(key: str) -> str:
     return f"API key '{key}' shares a credential file with another key, account or provider"
-
-
-def validate_key_identities(cfg: dict, sets: dict, config_dir, state_dir) -> None:
-    if shared := shared_key_files(cfg, sets, config_dir, state_dir):
-        raise ConfigError(shared_key_message(shared[0]))
