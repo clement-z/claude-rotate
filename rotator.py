@@ -1887,7 +1887,7 @@ def runway_members(now: float) -> dict:
             u, reset = reading.get("utilization"), reading.get("reset")
             if providers.number(u) and providers.number(reset):
                 group[name] = {"u": 0.0 if reset <= now else min(max(u, 0.0), 1.0), "reset": reset,
-                               "w": weight(name)}
+                               "w": weight(name), "seen": reading.get("seen_at")}
             else:
                 # No reading yet (idle probes use Haiku, so an unused account has no Fable
                 # reading): count its allowance as full, and as unknown.
@@ -1907,32 +1907,38 @@ def runway_members(now: float) -> dict:
             reset = window["resets_at"]
             used = 0.0 if reset <= now else min(max(window["used_percent"] / 100, 0.0), 1.0)
             members[name, limit] = {limit: {"u": used, "reset": reset, "w": 1.0,
+                                            "seen": window.get("seen_at", figures.get("seen_at")),
                                             "window_minutes": window.get("window_minutes")}}
     return members
 
 
-def runway_accumulate(members: dict, seen: dict, spent: dict) -> None:
-    """Add each member's rise since its last reading; a new window counts all its usage."""
+def runway_accumulate(members: dict, seen: dict, spent: dict, now: float) -> None:
+    """Add each member's rise since its last reading; a new window counts all its usage.
+    A rise after a reading older than the window happened over an unknown stretch (often
+    outside the gateway), so it moves the baseline without counting as burn."""
     for source, group in members.items():
         last = seen.setdefault(source, {})
         total = spent.get(source, 0.0)
         for member, m in group.items():
             if m.get("unknown"):
                 continue
-            u, reset = m["u"], m["reset"]
+            u, reset, read_at = m["u"], m["reset"], m.get("seen")
             if member in last:
-                prev_u, prev_reset = last[member]
-                if reset > prev_reset + 3600:
-                    total += m["w"] * u
-                elif u > prev_u:
-                    total += m["w"] * (u - prev_u)
+                prev_u, prev_reset, prev_read_at = last[member]
+                stale = (providers.number(prev_read_at) and prev_read_at < now - RUNWAY_WINDOW_S
+                         and read_at != prev_read_at)
+                if not stale:
+                    if reset > prev_reset + 3600:
+                        total += m["w"] * u
+                    elif u > prev_u:
+                        total += m["w"] * (u - prev_u)
                 reset = max(reset, prev_reset)
-            last[member] = (u, reset)
+            last[member] = (u, reset, read_at)
         spent[source] = total
 
 
 def record_runway(now: float) -> None:
-    runway_accumulate(runway_members(now), RUNWAY_SEEN, RUNWAY_SPENT)
+    runway_accumulate(runway_members(now), RUNWAY_SEEN, RUNWAY_SPENT, now)
     RUNWAY_SAMPLES.append((now, dict(RUNWAY_SPENT)))
     while RUNWAY_SAMPLES and RUNWAY_SAMPLES[0][0] < now - RUNWAY_WINDOW_S - 300:
         RUNWAY_SAMPLES.popleft()
@@ -2004,7 +2010,7 @@ def runway_report(now: float) -> dict:
     members = runway_members(now)
     seen = {source: dict(group) for source, group in RUNWAY_SEEN.items()}
     spent = dict(RUNWAY_SPENT)
-    runway_accumulate(members, seen, spent)  # current readings as the latest point
+    runway_accumulate(members, seen, spent, now)  # current readings as the latest point
     base = next((sample for sample in RUNWAY_SAMPLES if sample[0] >= now - RUNWAY_WINDOW_S), None)
     usable = sum(1 for name in ACCOUNTS if routable(name))
     report = {ANTHROPIC: {}}

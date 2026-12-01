@@ -98,6 +98,18 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         default = R.runway_report(self.now + 1200)["anthropic"]["default"]
         self.assertEqual((default["accounts"], default["left_percent"]), (1, 80.0))
 
+    def test_a_rise_after_a_stale_reading_is_not_charged_to_the_window(self):
+        for seen_at, rate in ((self.now - 3600, 0.0), (self.now - 60, 30.0)):
+            with self.subTest(seen_at=seen_at):
+                R.RUNWAY_SAMPLES.clear(), R.RUNWAY_SEEN.clear(), R.RUNWAY_SPENT.clear()
+                self.state["accounts"]["a"]["claims"]["7d"] = reading(0.2, self.now + WEEK / 2) | {"seen_at": seen_at}
+                R.record_runway(self.now)
+                # Usage outside the gateway, seen once traffic returns.
+                self.state["accounts"]["a"]["claims"]["7d"] = reading(0.3, self.now + WEEK / 2) | {
+                    "seen_at": self.now + 1200}
+                R.record_runway(self.now + 1200)
+                self.assertEqual(R.runway_report(self.now + 1200)["anthropic"]["default"]["rate_per_hour"], rate)
+
     def test_no_burn_and_no_readings(self):
         R.record_runway(self.now)
         report = R.runway_report(self.now + 1200)
