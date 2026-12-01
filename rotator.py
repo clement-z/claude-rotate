@@ -1541,7 +1541,8 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
         attempts[key] = clock
         active = key in current
         details = (current if active else opened)[key]
-        payload = {"event": key[0], "state": "active" if active else "cleared", "time": now, **details}
+        # Details first: a stored entry from open_alerts.json must not replace these fields.
+        payload = {**details, "event": key[0], "state": "active" if active else "cleared", "time": now}
         if not active:
             payload["detail"] = "Condition cleared."
             payload.pop("earliest_relief", None)

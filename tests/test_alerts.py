@@ -299,6 +299,19 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(logs.getvalue().count("webhook delivery recovered"), 1)
                 self.assertEqual(R.WEBHOOK_DELIVERY["failures"], 0)
 
+    async def test_stored_details_cannot_replace_payload_fields(self):
+        stored = {"account": "a", "detail": "fake", "event": "forged", "state": "forged", "time": 1}
+        with Receiver() as receiver, patch.multiple(
+                R, STATE={"accounts": {}}, ACCOUNTS={"a": {}}, PROVIDERS={}, STORAGE_ERRORS={},
+                REFRESH_LOOP_DEAD=False, LAST_LOOP_OK=time.time() + 3600,
+                ALERT_CFG={"webhook": {"url": receiver.url, "format": "json"}, "missing_quota_headers_after": 5}), \
+                patch.dict(R.WEBHOOK_DELIVERY, failures=0, failed_at=0):
+            opened, now = {("auth_failed", "a"): stored}, time.time()
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await R.deliver_webhook_alerts(client, opened, {}, now)
+            record = json.loads(receiver.requests[0][1])
+            self.assertEqual((record["event"], record["state"], record["time"]), ("auth_failed", "cleared", now))
+
     async def test_first_evaluation_waits_for_provider_maintenance(self):
         events = []
 
