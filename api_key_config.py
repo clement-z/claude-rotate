@@ -47,11 +47,11 @@ def key_sets(cfg: dict) -> dict:
     prefixes = {spec.get("prefix", "/" + name): name for name, spec in providers.items()
                 if isinstance(spec, dict) and isinstance(spec.get("prefix", "/" + name), str)}
     origins, keys = {}, set()
-    for name, spec in table.items():
+    for index, (name, spec) in enumerate(table.items(), 1):
+        label = f"api_key_sets entry {index}"
         if not NAME.fullmatch(name) or not isinstance(spec, dict):
-            raise ConfigError("api_key_sets needs valid set names and objects")
+            raise ConfigError(f"{label} needs a valid set name and an object")
         provider = spec.get("provider")
-        label = f"API key set '{name}'"
         if not isinstance(provider, str) or not PROVIDER.fullmatch(provider) or provider in RESERVED:
             raise ConfigError(f"{label} needs a valid provider")
         native = provider in API_ORIGINS

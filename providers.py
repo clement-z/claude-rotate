@@ -145,6 +145,8 @@ def provider_specs(cfg: dict) -> dict:
         seen.add(segment)
         if "images" in spec and type(spec["images"]) is not bool:
             raise SystemExit(f"{field}: images must be true or false")
+        if kind == "openai-siwc":
+            load_model_variants(f"{field}: model_variants", spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         spec = dict(spec, prefix="/" + segment)
         if kind == "static-bearer":
             if not (isinstance(spec.get("upstream"), str) and URL_RE.match(spec["upstream"])
@@ -175,8 +177,7 @@ async def maintain_loop(table: dict) -> None:
         await asyncio.sleep(60)
 
 
-def load_model_variants(name: str, entries) -> dict:
-    field = f"provider '{name}': model_variants"
+def load_model_variants(field: str, entries) -> dict:
     if not isinstance(entries, list):
         raise SystemExit(f"{field} must be an array")
     variants = {}
@@ -261,12 +262,12 @@ class APIKeySet:
 
     kind = "api-key"
 
-    def __init__(self, name: str, spec: dict, tokens_dir: Path, skip=frozenset()):
+    def __init__(self, name: str, spec: dict, tokens_dir: Path, skip=frozenset(), field="api_key_sets entry"):
         self.set_name, self.name = name, spec["provider"]
         self.prefix = "" if self.name == ANTHROPIC else "/" + self.name
         self.upstream = API_ORIGINS.get(self.name, spec.get("upstream"))
         if not usable_origin(self.upstream):
-            raise SystemExit(f"API key set '{name}' has an invalid upstream")
+            raise SystemExit(f"{field}: upstream is invalid")
         self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}
         self.keys = {key: None if key in skip else self.load_key(tokens_dir, key) for key in spec["keys"]}
         self.rejected: set[str] = set()  # keys whose last answer was 401 or 402
@@ -387,7 +388,8 @@ class OpenAISiwc:
 
     def __init__(self, name: str, spec: dict, state_dir: Path):
         self.name, self.prefix = name, spec["prefix"]
-        self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
+        # provider_specs has already checked the entries under a positional label.
+        self.model_variants = load_model_variants("model_variants", spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         self.catalog_path = state_dir / f"model_variants.{name}.json"
         # Variant slugs an upstream catalog listed as real models: [hour last listed,
         # hour a catalog first omitted it since, or None]. Each stays reserved for

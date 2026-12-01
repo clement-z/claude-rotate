@@ -386,8 +386,9 @@ if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
-API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"])
-                for name, spec in CFG.get("api_key_sets", {}).items()}
+API_KEY_SETS = {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"],
+                                          f"api_key_sets entry {index}")
+                for index, (name, spec) in enumerate(CFG.get("api_key_sets", {}).items(), 1)}
 API_KEY_PREFIXES = {p.name for p in API_KEY_SETS.values()} - {ANTHROPIC}
 check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])
 STORAGE_ERRORS: dict = {}

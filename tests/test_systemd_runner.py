@@ -111,7 +111,13 @@ class StartupTests(unittest.TestCase):
                     ({"providers": {marker + "!": {"kind": "openai-siwc"}}}, "provider name"),
                     ({"providers": {"fixture": {"kind": "openai-siwc", marker: True}}}, "unknown key"),
                     ({"accounts": [{"name": marker, "token_file": "fake-account", "weight": 0}]}, "weight"),
-                    ({"accounts": [{"name": "fixture", "token_file": marker}]}, "token_file")):
+                    ({"accounts": [{"name": "fixture", "token_file": marker}]}, "token_file"),
+                    ({"api_key_sets": {marker: {"provider": "v1", "keys": ["fixture"]}}}, "api_key_sets entry 1"),
+                    ({"providers": {marker: {"kind": "openai-siwc", "model_variants": "fixture"}}},
+                     "providers entry 1: model_variants"),
+                    ({"providers": {marker: {"kind": "openai-siwc", "model_variants": [
+                        {"slug": "fixture-1m", "base": "fixture", "context_window": 0, "display_suffix": " x"}]}}},
+                     "providers entry 1: model_variants[0]")):
                 with self.subTest(field=field):
                     config.write_text(json.dumps(cfg | edits))
                     result = subprocess.run([sys.executable, str(ROOT / "deploy/systemd_runner.py")], env=env,
