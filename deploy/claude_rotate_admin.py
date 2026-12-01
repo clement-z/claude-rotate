@@ -448,6 +448,10 @@ def readiness(cfg: dict):
     except ValueError as exc:
         problems.append(str(exc))
         sets, shared = {}, []
+    try:
+        service_uid = service_ids()[0] if sets else None
+    except Refused:
+        service_uid = None
     for spec in sets.values():
         for name in spec["keys"]:
             path = TOKENS / api_key_config.token_name(name)
@@ -457,6 +461,9 @@ def readiness(cfg: dict):
             elif (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
                     or not inside_tokens_dir(path)):
                 warnings.append(f"API key '{name}' needs a nonempty, regular 0600 token file and will be skipped")
+            elif service_uid is not None and path.lstat().st_uid != service_uid:
+                # A 0600 file the service cannot open is skipped like any other unusable key.
+                warnings.append(f"API key '{name}' token file is not owned by the service user and will be skipped")
     account_names = {account["name"] for account in cfg["accounts"]}
     for k, v in devices.items():
         names = device_providers(v)

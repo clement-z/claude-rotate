@@ -877,6 +877,16 @@ def test_api_key_admin(f):
     account.unlink()
     account.write_bytes(saved)
     account.chmod(0o640)
+    script = """
+import runpy, sys
+readiness = runpy.run_path(sys.argv[1])["readiness"]
+uid, gid = readiness.__globals__["service_ids"]()
+readiness.__globals__["service_ids"] = lambda: (uid + 1, gid)
+print(readiness(readiness.__globals__["load_config"]())[2])
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(ADMIN)], env=f.env, text=True,
+                            capture_output=True, timeout=15)
+    assert result.returncode == 0 and "API key 'first' token file is not owned by the service" in result.stdout, result
     assert f.run("add-api-key", "paid", "second", input=secret + "-second").returncode == 0
     assert f.cfg()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
     assert f.run("pin-api-key-set", "paid-test-device", "paid").returncode == 0
