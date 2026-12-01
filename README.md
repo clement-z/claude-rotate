@@ -1218,7 +1218,9 @@ Omit `events` to receive all eight signals.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
 - `storage_error` for each operation that has failed within the last five minutes.
 - `runway_low` when a [runway](#runway-for-orchestrators) falls under
-  `alerts.runway_low_minutes` (default 60) before its next reset.
+  `alerts.runway_low_minutes` (default 60) before its next reset. It clears
+  above 1.5 times the threshold or when a reset comes first, and stays open
+  while there is no estimate (no burn, or collecting after a restart).
 - `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive
   successful or 429 inference or probe answers lack a valid per-window quota
   header. The default is five.

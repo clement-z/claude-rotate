@@ -1457,7 +1457,7 @@ WEBHOOK_DELIVERY = {"failures": 0, "failed_at": 0.0}
 STORAGE_ALERT_QUIET_S = 300
 
 
-def webhook_alerts(now: float) -> dict:
+def webhook_alerts(now: float, opened=()) -> dict:
     alerts = {}
     for family, health in quota_health(now).items():
         if health["all_accounts_spent"]:
@@ -1497,13 +1497,22 @@ def webhook_alerts(now: float) -> dict:
     for provider, families in runway_report(now).items():
         for family, entry in families.items():
             minutes, reset = entry["minutes_left"], entry["next_reset"]
-            # A reset that comes before the runway ends is relief, not a shortfall. An account
-            # whose allowance is unknown may hold plenty: wait until every one has a reading.
-            if (minutes is not None and minutes < threshold and not (reset and reset <= now + minutes * 60)
-                    and not entry.get("unknown_accounts")):
-                alerts["runway_low", f"{provider}/{family}"] = {
+            key = ("runway_low", f"{provider}/{family}")
+            # A reset that comes before the runway ends is relief, not a shortfall.
+            relieved = minutes is not None and bool(reset) and reset <= now + minutes * 60
+            if key in opened:
+                # Clear well above the threshold, not on a small wobble, and not while the
+                # estimate is missing (idle, or collecting after a restart).
+                low = not relieved and (minutes is None or minutes < threshold * 1.5)
+            else:
+                # An account whose allowance is unknown may hold plenty: wait for its reading.
+                low = (minutes is not None and minutes < threshold and not relieved
+                       and not entry.get("unknown_accounts"))
+            if low:
+                alerts[key] = {
                     "provider": provider, "family": family, "minutes_left": minutes, "next_reset": reset,
-                    "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."}
+                    "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."
+                    if minutes is not None else "Quota was low; no current burn estimate."}
     for op, entry in STORAGE_ERRORS.items():
         if now - entry["last_failure"] < STORAGE_ALERT_QUIET_S:
             alerts["storage_error", op] = {"operation": op, "detail": "A storage operation failed recently."}
@@ -1530,7 +1539,7 @@ async def post_webhook(client, webhook: dict, payload: dict) -> None:
 
 async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: float) -> None:
     webhook = ALERT_CFG["webhook"]
-    current = {key: details for key, details in webhook_alerts(now).items()
+    current = {key: details for key, details in webhook_alerts(now, opened).items()
                if key[0] in webhook.get("events", WEBHOOK_EVENTS)}
     delivery = WEBHOOK_DELIVERY
     if delivery["failures"] and now - delivery["failed_at"] < min(

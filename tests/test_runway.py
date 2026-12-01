@@ -177,6 +177,21 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(0.9, self.now + 86400)
         self.assertEqual(low(), {("runway_low", "anthropic/fable")})
 
+    def test_runway_low_has_hysteresis_and_survives_idle(self):
+        key = ("runway_low", "anthropic/fable")
+
+        def low(minutes, opened, reset=None):
+            entry = {"minutes_left": minutes, "next_reset": reset or self.now + 86400, "unknown_accounts": 0}
+            with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
+                    patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                                   STORAGE_ERRORS={}, LAST_LOOP_OK=self.now):
+                return key in R.webhook_alerts(self.now, opened={key} if opened else set())
+
+        self.assertEqual([low(80, False), low(120, False)], [True, False])
+        # Open: clears above 150 minutes or when a reset comes first, not while idle or collecting.
+        self.assertEqual([low(120, True), low(149, True), low(None, True), low(160, True)], [True, True, True, False])
+        self.assertFalse(low(50, True, reset=self.now + 600))
+
     async def test_status_reports_runway(self):
         R.record_runway(self.now)
         with patch.multiple(R, DEVICE_BY_KEY={"fake-key": "fixture"}, DEVICE_GRANTS={}, DEVICE_PIN_OVERRIDES={},
