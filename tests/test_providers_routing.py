@@ -741,7 +741,7 @@ child = import_with({"x": {"key": "fake-key-x", "providers": ["anthropic", "lan"
 check("a grant naming configured providers starts", child.returncode == 0)
 child = import_with({"x": {"key": "fake-key-x", "providers": ["lan", "nope"]}})
 check("a grant naming an unknown provider refuses startup",
-      child.returncode != 0 and "unknown provider(s) nope" in child.stderr)
+      child.returncode != 0 and "providers contains an unknown provider" in child.stderr)
 
 table = providers_with({"lan": LAN_SPEC, "openai": {"kind": "openai-siwc"}})
 check("a valid provider table loads",
@@ -768,7 +768,7 @@ cases += [(f"reserved prefix {p}", {"lan": LAN_SPEC | {"prefix": p}}, "prefix")
 cases += [(f"openai-siwc with {k}", {"openai": {"kind": "openai-siwc", k: "https://evil.example"}}, "unknown key")
           for k in ("upstream", "auth_url")]
 cases += [("openai-siwc with credential_file, from an earlier build",
-           {"openai": {"kind": "openai-siwc", "credential_file": "tokens/openai.json"}}, "credentials/openai.json")]
+           {"openai": {"kind": "openai-siwc", "credential_file": "tokens/openai.json"}}, "credentials/<provider-name>.json")]
 for label, specs, word in cases:
     check(f"provider refused: {label}", refuses(providers_with, specs, word))
 

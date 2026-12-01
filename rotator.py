@@ -128,7 +128,15 @@ class PrivateResponseHeaders:
 
 
 def load_config() -> dict:
-    cfg = json.loads(CONFIG_PATH.read_text())
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError, RecursionError):
+        raise SystemExit("config.json must be readable and contain valid JSON") from None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("accounts"), list):
+        raise SystemExit("config.json must contain an accounts list")
+    for index, acct in enumerate(cfg["accounts"]):
+        if not isinstance(acct, dict) or not isinstance(acct.get("name"), str):
+            raise SystemExit(f"accounts[{index}].name must be a string")
     configured = {acct["name"] for acct in cfg["accounts"]}
     # The example config ships a placeholder device key that is PUBLIC (it's in
     # the repo). It must never be accepted as a live credential: refuse to start
@@ -138,20 +146,21 @@ def load_config() -> dict:
     if not isinstance(devices, dict):
         raise SystemExit("devices must map names to nonempty device keys")
     grants, pins = {}, {}
-    for name, entry in devices.items():
+    for index, (name, entry) in enumerate(devices.items(), 1):
+        field = f"devices entry {index}"
         if isinstance(entry, dict):
             if "account_pin" in entry:
                 pin = entry["account_pin"]
                 if not valid_account_pin(pin, configured):
-                    raise SystemExit(f"device '{name}': account_pin needs a configured account and mode strict or fallback")
+                    raise SystemExit(f"{field}: account_pin needs a configured account and mode strict or fallback")
                 pins[name] = pin
             names = entry.get("providers", [ANTHROPIC] if name in pins else None)
             if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names) \
                     or set(entry) - {"key", "providers", "account_pin"}:
-                raise SystemExit(f"device '{name}': an object needs \"key\" and a nonempty \"providers\" "
+                raise SystemExit(f"{field}: an object needs \"key\" and a nonempty \"providers\" "
                                  "list unless it has an account_pin")
             if name in pins and ANTHROPIC not in names:
-                raise SystemExit(f"device '{name}': account_pin requires the anthropic grant")
+                raise SystemExit(f"{field}: account_pin requires the anthropic grant")
             grants[name], entry = names, entry.get("key")
         if not isinstance(entry, str) or not entry.strip():
             raise SystemExit("devices must map names to nonempty device keys")
@@ -159,30 +168,34 @@ def load_config() -> dict:
     cfg["device_grants"] = grants
     if len(set(devices.values())) != len(devices):
         raise SystemExit("device keys must be unique")
-    bad = [d for d, k in devices.items() if "REPLACE-WITH" in k]
-    if bad:
+    if any("REPLACE-WITH" in key for key in devices.values()):
         raise SystemExit(
-            f"placeholder device key(s) in config.json: {', '.join(bad)} — the example "
+            "placeholder device key(s) in config.json — the example "
             "value is public and must never be a valid credential. "
             "Run: ./setup.sh add-device <name> (it replaces the placeholder).")
     loaded = []
-    for acct in cfg["accounts"]:
+    for index, acct in enumerate(cfg["accounts"]):
         w = acct.get("weight", 1)
         if type(w) not in (int, float) or not w > 0:
-            raise SystemExit(f"account '{acct['name']}': weight must be a number > 0")
+            raise SystemExit(f"accounts[{index}]: weight must be a number > 0")
+        field = f"accounts[{index}].token_file"
+        if not isinstance(acct.get("token_file"), str) or not acct["token_file"].strip():
+            raise SystemExit(f"{field} must be a nonempty path")
         path = CONFIG_PATH.parent / acct["token_file"]
-        if path.exists():
+        try:
             token = path.read_text().strip()
-            if token:
-                acct["token"] = token
-                loaded.append(acct)
-            else:
-                print(f"warning: skipping account '{acct['name']}' — {acct['token_file']} is empty", file=sys.stderr)
+        except FileNotFoundError:
+            print(f"warning: skipping account with missing {field}", file=sys.stderr)
+            continue
+        except (OSError, ValueError):
+            raise SystemExit(f"{field} could not be read") from None
+        if token:
+            acct["token"] = token
+            loaded.append(acct)
         else:
-            print(f"warning: skipping account '{acct['name']}' — {acct['token_file']} not found",
-                  file=sys.stderr)
+            print(f"warning: skipping account with empty {field}", file=sys.stderr)
     if not loaded:
-        raise SystemExit("no accounts with tokens configured — run: ./setup.sh add-account <name>")
+        raise SystemExit("no accounts with tokens configured — check accounts[].token_file or run ./setup.sh add-account <name>")
     cfg["accounts"], cfg["configured_accounts"], cfg["account_pins"] = loaded, configured, pins
     return cfg
 
@@ -260,9 +273,10 @@ DEVICE_BY_KEY = {v: k for k, v in CFG["devices"].items()}
 
 
 def check_device_grants(provider_names) -> None:
-    for device, names in CFG.get("device_grants", {}).items():
-        if missing := set(names) - {ANTHROPIC} - set(provider_names):
-            raise SystemExit(f"device '{device}': unknown provider(s) " + ", ".join(sorted(missing)))
+    known = {ANTHROPIC, *provider_names}
+    for index, device in enumerate(CFG["devices"], 1):
+        if set(CFG["device_grants"].get(device, ())) - known:
+            raise SystemExit(f"devices entry {index}: providers contains an unknown provider")
 
 
 WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "refresh_loop",

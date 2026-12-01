@@ -64,6 +64,33 @@ class StartupTests(unittest.TestCase):
             self.assertGreater(error["at"], 0)
             self.assertEqual(error_path.stat().st_mode & 0o777, 0o600)
 
+    def test_startup_errors_identify_config_fields_without_echoing_values(self):
+        marker = "fake-secret-never-log-this"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fake-account").write_text("fake")
+            config = root / "config.json"
+            cfg = {"accounts": [{"name": "fixture", "token_file": "fake-account"}],
+                   "devices": {"test": "fake-device"}}
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config), CLAUDE_ROTATE_STATE=str(root / "state.json"),
+                       CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            for edits, field in (
+                    ({"devices": {"test": {"key": "fake-device", "providers": [marker]}}}, "providers"),
+                    ({"devices": {marker: {"key": "fake-device"}}}, "devices"),
+                    ({"providers": {marker + "!": {"kind": "openai-siwc"}}}, "provider name"),
+                    ({"providers": {"fixture": {"kind": "openai-siwc", marker: True}}}, "unknown key"),
+                    ({"accounts": [{"name": marker, "token_file": "fake-account", "weight": 0}]}, "weight"),
+                    ({"accounts": [{"name": "fixture", "token_file": marker}]}, "token_file")):
+                with self.subTest(field=field):
+                    config.write_text(json.dumps(cfg | edits))
+                    result = subprocess.run([sys.executable, str(ROOT / "deploy/systemd_runner.py")], env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(marker, result.stdout + result.stderr)
+                    message = json.loads((root / "startup_error.json").read_text())["message"]
+                    self.assertNotIn(marker, message)
+                    self.assertIn(field, message)
+
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_ready_watchdog_and_stopping(self):

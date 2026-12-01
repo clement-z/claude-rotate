@@ -115,36 +115,36 @@ def provider_specs(cfg: dict) -> dict:
     if not isinstance(specs, dict):
         raise SystemExit("providers must map names to provider objects")
     table, seen = {}, set()
-    for name, spec in specs.items():
+    for index, (name, spec) in enumerate(specs.items(), 1):
+        field = f"providers entry {index}"
         if not isinstance(name, str) or not NAME_RE.match(name) or name == ANTHROPIC:
-            raise SystemExit(f"provider name {name!r}: use 1-32 lowercase letters, digits, "
+            raise SystemExit(f"{field}: provider name must use 1-32 lowercase letters, digits, "
                              "'_' or '-'; 'anthropic' names the Claude accounts")
-        if not isinstance(spec, dict) or spec.get("kind") not in KEYS:
-            raise SystemExit(f"provider '{name}': kind must be static-bearer or openai-siwc")
-        unknown = set(spec) - KEYS[spec["kind"]]
-        if spec["kind"] == "openai-siwc" and "credential_file" in unknown:
-            raise SystemExit(f"provider '{name}': credential_file is gone; the credential lives at "
-                             f"credentials/{name}.json in the state directory (see OPERATIONS.md, "
+        kind = spec.get("kind") if isinstance(spec, dict) else None
+        if not isinstance(kind, str) or kind not in KEYS:
+            raise SystemExit(f"{field}: kind must be static-bearer or openai-siwc")
+        unknown = set(spec) - KEYS[kind]
+        if kind == "openai-siwc" and "credential_file" in unknown:
+            raise SystemExit(f"{field}: credential_file is gone; the credential lives at "
+                             "credentials/<provider-name>.json in the state directory (see OPERATIONS.md, "
                              "\"Moving a credential from an earlier build\")")
         if unknown:
-            raise SystemExit(f"provider '{name}': unknown key(s) {', '.join(sorted(unknown))} for "
-                             f"{spec['kind']}" + (" (it talks to OpenAI only)" if spec["kind"] == "openai-siwc" else ""))
+            raise SystemExit(f"{field}: unknown key for {kind}")
         prefix = spec.get("prefix", "/" + name)
         segment = prefix[1:] if isinstance(prefix, str) and prefix.startswith("/") else ""
         if not NAME_RE.match(segment) or segment in RESERVED or segment in seen:
-            raise SystemExit(f"provider '{name}': prefix must be one unique path segment such as "
-                             f"/{name}, and not one of /{', /'.join(sorted(RESERVED))}")
+            raise SystemExit(f"{field}: prefix must be a unique, nonreserved path segment")
         seen.add(segment)
         if "images" in spec and type(spec["images"]) is not bool:
-            raise SystemExit(f"provider '{name}': images must be true or false")
+            raise SystemExit(f"{field}: images must be true or false")
         spec = dict(spec, prefix="/" + segment)
-        if spec["kind"] == "static-bearer":
+        if kind == "static-bearer":
             if not (isinstance(spec.get("upstream"), str) and URL_RE.match(spec["upstream"])
                     and usable_origin(spec["upstream"])):
-                raise SystemExit(f"provider '{name}': upstream must be an http(s) URL with a host, "
+                raise SystemExit(f"{field}: upstream must be an http(s) URL with a host, "
                                  "an optional port from 1 to 65535, and no user info, query or fragment")
             if not isinstance(spec.get("token_file"), str) or not spec["token_file"].strip():
-                raise SystemExit(f"provider '{name}': static-bearer needs a token_file")
+                raise SystemExit(f"{field}: static-bearer needs a token_file")
         table[name] = spec
     return table
 
