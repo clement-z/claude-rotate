@@ -813,11 +813,19 @@ def earliest_relief(family: str = "default", now: float | None = None) -> float:
                default=now + RECHECK_S)
 
 
+def quota_spent(name: str, family: str, now: float) -> bool:
+    """Blocked by quota until a reset; five-minute rechecks after bursts or unexplained rejections do not count."""
+    block = STATE["accounts"].get(name, {}).get("blocks_by_family", {}).get(family, {})
+    return (block.get("quota") is True and block.get("until", 0) > now) or any(
+        claim_block_until(reading) and reading.get("reset", 0) > now
+        for reading in claim_readings(name, family).values())
+
+
 def quota_health(now: float) -> dict:
     enabled = [name for name in ACCOUNTS if routable(name)]
     result = {}
     for family in MODEL_FAMILIES:
-        spent = bool(enabled) and all(blocker_deadline(name, family, now) > now for name in enabled)
+        spent = bool(enabled) and all(quota_spent(name, family, now) for name in enabled)
         result[family] = {"all_accounts_spent": spent, "earliest_relief": earliest_relief(family, now) if spent else None}
     return result
 
@@ -1130,7 +1138,8 @@ def observe_claims(info: dict, claims: dict, reported: dict, status: int, family
     sync_legacy_claims(info)
 
 
-def aggregate_recheck(info: dict, headers: httpx.Headers, family: str, now: float) -> float:
+def aggregate_reset(info: dict, headers: httpx.Headers, family: str, now: float) -> float | None:
+    """The reset a Fable rejection is held until, when its claim names one."""
     representative = headers.get("anthropic-ratelimit-unified-representative-claim", "").strip().lower()
     if family == "fable" and (representative in ("seven_day_oi", "7d_oi") or "fable" in representative):
         reading = account_claims(info).get("7d_oi", {})
@@ -1141,7 +1150,7 @@ def aggregate_recheck(info: dict, headers: httpx.Headers, family: str, now: floa
                 continue
             if providers.number(reset) and reset > now:
                 return reset
-    return now + RECHECK_S
+    return None
 
 
 async def note_response(account: str, headers: httpx.Headers, status: int, *, family: str | None = "default",
@@ -1204,9 +1213,11 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
         family = family or "default"
         if status == 429 and blocker_deadline(account, family, now) <= now:
             if aggregate == "rejected" or (family == "fable" and repeated_burst):
-                deadline = aggregate_recheck(info, headers, family, now) if aggregate == "rejected" else now + RECHECK_S
-                info.setdefault("blocks_by_family", {})[family] = {
-                    "until": deadline, "reason": "rejected" if aggregate == "rejected" else "repeated_429"}
+                reset = aggregate_reset(info, headers, family, now) if aggregate == "rejected" else None
+                block = {"until": reset or now + RECHECK_S, "reason": "rejected" if aggregate == "rejected" else "repeated_429"}
+                if reset:
+                    block["quota"] = True  # held until a quota reset, not a five-minute recheck
+                info.setdefault("blocks_by_family", {})[family] = block
             else:
                 try:
                     pace = float(headers.get("retry-after", ""))

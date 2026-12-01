@@ -91,6 +91,33 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(latest["answers_without_quota_headers"], 0)
                 self.assertEqual(latest["last_quota_header_at"], now)
 
+    def test_only_quota_exhaustion_counts_as_spent(self):
+        now = time.time()
+        short = {"a": {"blocks_by_family": {"default": {"until": now + 300, "reason": "repeated_429"}}},
+                 "b": {"blocks_by_family": {"default": {"until": now + 300, "reason": "rejected"}}}}
+        spent = {"a": {"claims": {"5h": {"utilization": 1, "reset": now + 3600}}},
+                 "b": {"blocks_by_family": {"default": {"until": now + 7200, "reason": "rejected", "quota": True}}}}
+        for accounts, expected in ((short, False), (spent, True)):
+            with self.subTest(expected=expected), patch.multiple(
+                    R, STATE={"accounts": accounts, "events": []}, ACCOUNTS={"a": {}, "b": {}}):
+                health = R.quota_health(now)["default"]
+                self.assertIs(health["all_accounts_spent"], expected)
+                self.assertEqual(health["earliest_relief"], now + 3600 if expected else None)
+
+    async def test_a_rejection_with_a_reset_is_recorded_as_quota(self):
+        now = time.time()
+        state = {"active_account": "a", "events": [], "accounts": {"a": {}}}
+        headers = httpx.Headers({"anthropic-ratelimit-unified-status": "rejected",
+                                 "anthropic-ratelimit-unified-representative-claim": "seven_day_oi",
+                                 "anthropic-ratelimit-unified-reset": str(int(now) + 7200)})
+        with patch.multiple(R, STATE=state, ACCOUNTS={"a": {}}, save_state=Mock(), HISTORY=[], create=True):
+            await R.note_response("a", headers, 429, family="fable", received_at=now)
+            await R.note_response("a", httpx.Headers({"anthropic-ratelimit-unified-status": "rejected"}),
+                                  429, family="default", received_at=now)
+            blocks = state["accounts"]["a"]["blocks_by_family"]
+            self.assertTrue(blocks["fable"].get("quota"))
+            self.assertNotIn("quota", blocks["default"])
+
     def test_recent_storage_errors_are_bounded_and_survive_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"

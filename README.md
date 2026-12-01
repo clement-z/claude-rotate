@@ -404,7 +404,8 @@ access as the panel. `GET /rotate/status` returns per-account `claims`,
 events. The legacy `active_account` field projects the default route.
 Health fields include `last_loop_ok` (Unix seconds), `refresh_loop_dead`, and
 `quota_by_family` with `all_accounts_spent` and `earliest_relief` for each
-family. An account reports its last valid quota header time as
+family. `all_accounts_spent` counts only quota held until a reset; the
+five-minute blocks after repeated 429s or an unexplained rejection do not. An account reports its last valid quota header time as
 `last_quota_header_at`, its `answers_without_quota_headers` streak, and its
 token rejection state. A family with no usable tokens has no quota relief
 estimate.
@@ -1087,7 +1088,8 @@ or a fragment.
 
 Omit `events` to receive all six signals.
 
-- `family_spent` when quota blocks every account with a usable token for a family.
+- `family_spent` when quota blocks every account with a usable token for a family
+  until a reset. Five-minute blocks after bursts do not count.
 - `auth_failed` when a gateway inference probe confirms token rejection.
 - `provider_down` when a provider reports that it is down or unavailable.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
