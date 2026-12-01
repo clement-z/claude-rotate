@@ -267,6 +267,9 @@ rollback_hint() {
     echo "  Review systemd drop-ins for compatibility: sudo systemctl cat claude-rotate.service" >&2
     echo "  sudo systemctl daemon-reload" >&2
     echo "  sudo systemctl start claude-rotate.service" >&2
+    echo "  If this upgrade changed the state format, the older release moves state.json aside as" >&2
+    echo "  $P/var/lib/claude-rotate/state.json.newer-<time> and starts from default rotation state;" >&2
+    echo "  move that file back to state.json before upgrading again." >&2
 }
 
 # --- unit, admin command, current symlink -------------------------------------------------------

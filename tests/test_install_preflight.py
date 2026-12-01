@@ -104,6 +104,7 @@ def upgrade_case(name, *, problem):
             assert f"ln -sfnT -- {previous} {current}" in result.stderr, result.stderr
             assert f"{opt}/rollback.service {unit}" in result.stderr, result.stderr
             assert "systemd drop-ins" in result.stderr
+            assert "state.json.newer-" in result.stderr
 
         if problem == "startup":
             previous = opt / "releases/recent"

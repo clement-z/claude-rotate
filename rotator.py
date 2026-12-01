@@ -542,9 +542,22 @@ def read_saved_state() -> dict | None:
     except FileNotFoundError:
         return None
     except statefile.NewerStateVersion as exc:
-        raise SystemExit(f"{STATE_PATH} has newer state version {exc.version} than this release supports "
-                         f"({STATE_VERSION}); start the release that wrote it, or move the file aside "
-                         "to reset rotation state") from None
+        # Left by a newer release after a rollback. Refusing to start would only loop under
+        # Restart=always; keep the file for that release and start from defaults.
+        storage_error("state_newer_version", exc)
+        kept = STATE_PATH.with_name(f"{STATE_PATH.name}.newer-{time.time_ns()}")
+        try:
+            STATE_PATH.rename(kept)
+        except OSError as error:
+            STATE_WRITES_BLOCKED = True
+            storage_error("state_quarantine", error)
+            print(f"error: {STATE_PATH} has newer state version {exc.version} than this release supports "
+                  f"({STATE_VERSION}) and could not be moved aside; using defaults without saving", file=sys.stderr)
+        else:
+            print(f"error: {STATE_PATH} has newer state version {exc.version} than this release supports "
+                  f"({STATE_VERSION}); moved to {kept} and kept for that release; using defaults. "
+                  f"Move it back to {STATE_PATH.name} before starting the newer release again", file=sys.stderr)
+        return None
     except (ValueError, RecursionError) as exc:
         storage_error("state_load", exc)
         backup = STATE_PATH.with_name(f"{STATE_PATH.name}.corrupt-{time.time_ns()}")

@@ -294,8 +294,9 @@ state directory. The gateway logs the move and starts with default routing
 state. If the move fails, it keeps running on default state without saving, so
 the damaged file stays the only copy until you move it. A `state.json` whose
 `version` is newer than the release supports (left by a newer release after a
-rollback) is not moved: the gateway refuses to start and records why, and
-`claude-rotate-admin status` reports it. State writes sync the file and parent directory. Graceful shutdown
+rollback) is moved to `state.json.newer-<timestamp>` and kept; the gateway logs
+it, records a storage error and starts with default rotation state. Move that
+file back to `state.json` before starting the newer release again. State writes sync the file and parent directory. Graceful shutdown
 flushes the usage rollup and OpenAI quota data.
 
 ```sh

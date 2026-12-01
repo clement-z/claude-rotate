@@ -510,9 +510,9 @@ def read_state():
         state = json.loads(STATE.read_text())
         statefile.check_state(state)
     except statefile.NewerStateVersion as exc:
-        raise Refused(f"{STATE} has state version {exc.version}, written by a newer release; this release "
-                      "cannot use it and the service refuses to start with it. Start the newer release, "
-                      "or move the file aside to reset rotation state")
+        raise Refused(f"{STATE} has state version {exc.version}, written by a newer release; on its next "
+                      f"start the service will move it to {STATE.name}.newer-<time>, keep it, and start "
+                      "with default rotation state. Move it back before starting the newer release again")
     except OSError as exc:
         raise Refused(f"{STATE} could not be read ({type(exc).__name__})")
     except (ValueError, RecursionError) as exc:
