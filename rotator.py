@@ -77,7 +77,8 @@ HOP = {
     "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding",
 }
-REPRESENTATION_VALIDATORS = ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5")
+REPRESENTATION_DIGESTS = ("content-digest", "repr-digest", "digest", "content-md5")
+REPRESENTATION_VALIDATORS = ("etag", "last-modified", *REPRESENTATION_DIGESTS)
 # These belong to the local browser or reverse-proxy trust boundary.
 # x-openai-actor-authorization is a switch between Codex and this gateway (it turns on
 # Codex's image tool for a custom provider); an upstream could read it as a credential.
@@ -3884,11 +3885,14 @@ async def provider_proxy(request: Request, prov):
     hold = LARGE_BODIES.take(len(body))
     streaming = False
     try:
+        before_rewrite = body
         body, model = provider_payload(prov, request, path, body, codex=endpoint is not None)
+        changed = body is not before_rewrite or encoding in ("gzip", "deflate")
+        del before_rewrite
         if endpoint:
             response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold)
         else:
-            response = await forward(request, prov, device, path, body, model, hold, refuse)
+            response = await forward(request, prov, device, path, body, model, hold, refuse, body_changed=changed)
         streaming = isinstance(response, StreamingResponse)
         return response
     finally:
@@ -3942,15 +3946,16 @@ def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
     audit(rec)
 
 
-async def forward(request: Request, prov, device: str, path: str, body: bytes, model: dict, hold: Hold, refuse):
+async def forward(request: Request, prov, device: str, path: str, body: bytes, model: dict, hold: Hold, refuse,
+                  *, body_changed=False):
     """The provider's own route: its upstream and its credential."""
     fwd = forward_headers(request)
     fwd.pop("authorization", None)
     if isinstance(prov, providers.OpenAISiwc):
-        encoding = fwd.pop("content-encoding", "").strip().lower()
-        if encoding in ("gzip", "deflate"):
-            for name in ("content-digest", "repr-digest", "digest", "content-md5"):
-                fwd.pop(name, None)
+        fwd.pop("content-encoding", None)
+    if body_changed:
+        for name in REPRESENTATION_DIGESTS:
+            fwd.pop(name, None)
     variant_catalog = (isinstance(prov, providers.OpenAISiwc) and bool(prov.model_variants)
                        and request.method in ("GET", "HEAD") and path == "/v1/models")
     if variant_catalog:

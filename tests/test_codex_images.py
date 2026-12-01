@@ -834,6 +834,19 @@ async def variant_requests():
               and one(new).get("model_variant") == (model if expected != model else None))
 
 
+async def variant_request_digests():
+    digests = dict.fromkeys(("content-digest", "repr-digest", "digest", "content-md5"), "original")
+    alias, base = "gpt-6.2-astra-600k", "gpt-6.2-astra"
+    for declared in ({}, {"content-encoding": "identity"}):
+        for model in (alias, base):
+            r, _ = await call("POST", "/openai/v1/responses", content=js({"model": model}),
+                              headers=digests | declared)
+            sent = siwc["openai"].calls[-1]
+            check("digest headers apply only to byte-for-byte forwarded request bodies",
+                  r.status_code == 200 and json.loads(sent.content)["model"] == base
+                  and all(sent.headers.get(name) == (None if model == alias else "original") for name in digests))
+
+
 async def variant_collision():
     slug = "astra-team"
     body = js({"model": slug})
@@ -1003,6 +1016,7 @@ async def main():
     C = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy")
     await variant_catalog()
     await variant_requests()
+    await variant_request_digests()
     await variant_collision()
     await compressed_variants()
     await catalog_size_limit()
