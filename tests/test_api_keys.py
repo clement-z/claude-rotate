@@ -68,6 +68,12 @@ class EchoedError(httpx.AsyncByteStream):
         yield self.text[middle:]
 
 
+def rounded(value):
+    if isinstance(value, dict):
+        return {k: rounded(v) for k, v in value.items()}
+    return round(value, 9) if isinstance(value, float) else value
+
+
 def answer(req):
     seen.append(req)
     if req.headers.get("x-mock-connect-error"):
@@ -174,10 +180,22 @@ async def main():
         assert sum(day["by_key"]["router-paid"]["requests"] for day in persisted["api_keys"].values()) == 2
         R.load_rollup()
         assert R.ROLLUP == persisted
-        R.USAGE_PATH.write_text(json.dumps({k: v for k, v in persisted.items() if k != "api_keys"}))
-        R.load_rollup()
-        assert R.ROLLUP["api_keys"] == persisted["api_keys"] and R.ROLLUP["total"] == persisted["total"]
-        assert R.ROLLUP["legacy_mixed_api_keys"] is True
+        # Code before the API key ledger added API key requests to the device and model totals.
+        mixed = {k: deepcopy(v) for k, v in persisted.items() if k != "api_keys"}
+        for line in R.AUDIT_PATH.read_text().splitlines():
+            rec = json.loads(line)
+            if "api_key_set" in rec:
+                usage, model = rec.get("usage") or {}, rec.get("model") or "?"
+                cost = R.api_cost(rec.get("model"), usage, rec["provider"])
+                for kind, key in (("device", rec["device"]), ("model", model)):
+                    R.bump(mixed["days"][rec["ts"][:10]][kind], key, usage, cost)
+                    R.bump(mixed["total"][kind], key, usage, cost)
+        assert rounded(mixed["total"]) != rounded(persisted["total"])
+        for legacy in (mixed, mixed | {"api_keys": persisted["api_keys"], "legacy_mixed_api_keys": True}):
+            R.USAGE_PATH.write_text(json.dumps(legacy))
+            R.load_rollup()
+            diff = {k: (R.ROLLUP.get(k), persisted.get(k)) for k in R.ROLLUP.keys() | persisted.keys() if rounded(R.ROLLUP.get(k)) != rounded(persisted.get(k))}
+            assert not diff, diff
         assert response.json()["devices"]["desk"]["api_key_pins"] == cfg["devices"]["desk"]["api_key_pins"]
         assert response.json()["by_account"].get("sub") is None
         assert response.json()["by_provider"]["openai"]["requests"] == 1  # the unpinned SIWC failure only

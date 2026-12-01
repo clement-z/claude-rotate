@@ -2282,15 +2282,31 @@ def _tail_audit() -> None:
                                              removed["_ts"] + 86400)
 
 
+BUMP_FIELDS = (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+               ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
+
+
 def bump(bucket, key, usage, cost):
     b = bucket.setdefault(key, {"requests": 0, "input_tokens": 0, "output_tokens": 0,
                                 "cache_read": 0, "cache_write": 0, "cost_usd": 0.0})
     b["requests"] += 1
-    b["input_tokens"] += usage.get("input_tokens", 0)
-    b["output_tokens"] += usage.get("output_tokens", 0)
-    b["cache_read"] += usage.get("cache_read_input_tokens", 0)
-    b["cache_write"] += usage.get("cache_creation_input_tokens", 0)
+    for field, name in BUMP_FIELDS:
+        b[field] += usage.get(name, 0)
     b["cost_usd"] += cost
+
+
+def unbump(bucket, key, usage, cost):
+    """Take one request back out of a bucket, never below zero."""
+    b = bucket.get(key)
+    if not b or b["requests"] < 1:
+        return
+    if b["requests"] == 1:
+        del bucket[key]
+        return
+    b["requests"] -= 1
+    for field, name in BUMP_FIELDS:
+        b[field] = max(0, b[field] - usage.get(name, 0))
+    b["cost_usd"] = max(0.0, b["cost_usd"] - cost)
 
 
 def merge_key_cost(bucket: dict, name: str, row: dict) -> None:
@@ -2364,9 +2380,6 @@ def aggregate_audit() -> dict:
     limited = now < _AUDIT_CACHE.get("limited_until", 0)
     alerts = ([{"level": "warn", "text": "Statistics are partial: older history was "
                 "rotated, skipped or dropped to stay within resource limits."}] if limited else [])
-    if ROLLUP.get("legacy_mixed_api_keys"):
-        alerts.append({"level": "warn", "text": "Saved device and model totals from before the API key ledger "
-                                                "may include paid API requests."})
     api_key_status = {name: route.status() for name, route in API_KEY_SETS.items()}
     for name, info in api_key_status.items():
         if info["unavailable"]:
@@ -2462,6 +2475,21 @@ def roll_up(rec: dict, day: str, ledger_only: bool = False, *, provider_only: bo
     ROLLUP_DIRTY = True
 
 
+def separate_api_key(rec: dict, day: str) -> None:
+    """Take an API key request out of the saved device and model totals, which code
+    before the API key ledger added it to."""
+    provider = rec.get("provider")
+    model = rec.get("model")
+    model = model if isinstance(model, str) else None
+    usage = rec.get("usage") or {}
+    cost = api_cost(model, usage, provider if isinstance(provider, str) else None)
+    buckets = ROLLUP["days"].get(day, {})
+    device = str(rec.get("device", "?"))
+    for bucket, key in ((buckets.get("device", {}), device), (buckets.get("model", {}), model or "?"),
+                        (ROLLUP["total"]["device"], device), (ROLLUP["total"]["model"], model or "?")):
+        unbump(bucket, key, usage, cost)
+
+
 def ledger_sample(prev: dict | None, cur: dict) -> None:
     """Credit each account's weekly-quota rise since the previous history sample to its
     day ([rise in % of its weekly quota, seconds at its weekly limit]), and the time
@@ -2487,7 +2515,7 @@ def load_rollup() -> None:
     log and its rotated copies, oldest first, and the ledger's quota from the usage
     history. An older file gets only its missing ledgers rebuilt."""
     global ROLLUP, ROLLUP_DIRTY
-    ledger_only = provider_only = api_keys_only = False
+    ledger_only = provider_only = api_keys_only = separate = False
     rebuild_api_keys = True
     try:
         loaded = json.loads(USAGE_PATH.read_text())
@@ -2495,8 +2523,11 @@ def load_rollup() -> None:
             ROLLUP = loaded
             provider_only = "quota" in loaded
             rebuild_api_keys = "api_keys" not in loaded
+            # Totals saved before the API key ledger include API key requests. An
+            # earlier build of the ledger flagged them without taking them out.
+            separate = rebuild_api_keys or loaded.pop("legacy_mixed_api_keys", False) is True
             if provider_only and "providers" in loaded:
-                if not rebuild_api_keys:
+                if not separate:
                     return
                 api_keys_only = True
             ledger_only = True
@@ -2521,8 +2552,8 @@ def load_rollup() -> None:
                         if "api_key_set" in rec:
                             if rebuild_api_keys:
                                 roll_up(rec, rec["ts"][:10])
-                                if ledger_only:
-                                    ROLLUP["legacy_mixed_api_keys"] = True
+                            if separate:
+                                separate_api_key(rec, rec["ts"][:10])
                         elif not api_keys_only:
                             roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
         except OSError:
