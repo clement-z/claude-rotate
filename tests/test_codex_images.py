@@ -863,6 +863,20 @@ async def compressed_variants():
                   r.status_code == status and len(siwc["openai"].calls) == n)
 
 
+async def catalog_size_limit():
+    sol = {"slug": "gpt-6.2-sol", "display_name": "Sol", "max_context_window": 872000}
+    raw = js({"models": [sol]})
+    with patch.object(R, "MAX_RESPONSE_BYTES", len(raw) + 1), patch.object(
+            siwc["openai"], "answer", lambda _: httpx.Response(200, content=raw)):
+        r, new = await call("GET", "/openai/v1/models")
+    check("catalog that grows past the response limit returns a gateway error",
+          r.status_code == 502 and one(new).get("upstream_status") == 200)
+    original = js({"model": "gpt-6.2-sol-600k"})
+    r, _ = await call("POST", "/openai/v1/responses", content=original)
+    check("a catalog rejected for size never activates its aliases",
+          r.status_code == 200 and siwc["openai"].calls[-1].content == original)
+
+
 async def main():
     global C
     now = time.time()
@@ -874,6 +888,7 @@ async def main():
     await variant_requests()
     await variant_collision()
     await compressed_variants()
+    await catalog_size_limit()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

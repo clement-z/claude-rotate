@@ -2018,6 +2018,16 @@ async def bounded_response(upstream: httpx.Response, limit: int | None = None) -
     return bytes(body)
 
 
+def encode_catalog(data: dict) -> bytes:
+    body = bytearray()
+    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(data):
+        encoded = chunk.encode()
+        if len(body) + len(encoded) > MAX_RESPONSE_BYTES:
+            raise HTTPException(status_code=502, detail="rewritten model catalog is too large")
+        body.extend(encoded)
+    return bytes(body)
+
+
 async def buffered_search(request: Request, upstream: httpx.Response) -> bytes:
     async def wait_for_disconnect():
         # The request body was consumed before forwarding.
@@ -3710,7 +3720,8 @@ def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[
         try:
             data = json.loads(body)
             model = data.get("model") if isinstance(data, dict) else None
-            if isinstance(model, str) and (base := prov.active_model_variants.get(model)):
+            if (isinstance(model, str) and model not in prov.model_collisions
+                    and (base := prov.active_model_variants.get(model))):
                 data["model"] = base
                 payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
                 return payload, {"model": base, "model_variant": model}
@@ -3915,18 +3926,21 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         await upstream.aclose()
         audit(rec | {"status": 502, "upstream_status": upstream.status_code})
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
-    if catalog:
-        prov.active_model_variants = {}
+    aliases = {}
     try:
         data = json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
         if catalog and (aliases := prov.add_model_variants(data)):
-            content = json.dumps(data, separators=(",", ":")).encode()
-            prov.active_model_variants = aliases
+            content = encode_catalog(data)
             for name in ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5"):
                 resp_headers.pop(name, None)
+    except HTTPException as exc:
+        audit(rec | {"status": exc.status_code, "upstream_status": upstream.status_code})
+        return refuse(exc.status_code, exc.detail, "api_error")
     except (ValueError, RecursionError):
-        pass
+        aliases = {}
+    if catalog:
+        prov.active_model_variants = aliases
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
                        request, upstream)
