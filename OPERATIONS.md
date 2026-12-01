@@ -97,9 +97,14 @@ upstream token validity; also test a small Claude request through the proxy.
 Config and token files are `0640 root:claude-rotate`; their directories are
 `0750 root:claude-rotate`. State/log directories are private to the service.
 Keep a protected backup of `/etc/claude-rotate`; it contains bearer credentials.
-A copy of `/var/lib/claude-rotate/credentials/` is no backup: the ChatGPT and
-Codex refresh tokens rotate at every refresh, so a restored copy holds a spent
-token. After a restore, sign in again and run `install-credential`.
+Restored API-key files (`tokens/api-key.KEY.token`) must keep the service user
+as owner and mode `0600`, or the gateway skips them.
+A routine copy of `/var/lib/claude-rotate/credentials/` is no backup: the
+ChatGPT and Codex refresh tokens rotate at every refresh, so a restored copy
+holds a spent token. After a restore, sign in again and run
+`install-credential`. A copy taken with the service stopped, for a planned host
+move, stays valid until the new host first refreshes it; never start the old
+host's service again after that.
 For a consistent backup of mutable state/logs, stop the service before copying.
 
 ## Accounts and devices

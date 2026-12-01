@@ -120,7 +120,10 @@ directory. Keep a protected backup of `/etc/claude-rotate` (config and account
 tokens). Do not rely on a copy of `/var/lib/claude-rotate/credentials/`: the
 gateway rotates the ChatGPT and Codex refresh tokens at every refresh, so a
 restored copy holds a spent token. After a restore, sign in again and install the
-new credential with `claude-rotate-admin install-credential`. Keep secrets and state outside the release tree and source control.
+new credential with `claude-rotate-admin install-credential`. A copy taken with
+the service stopped, for a planned host move, stays valid until the new host first
+refreshes it. Restored API-key files must again be owned by the service user with
+mode `0600`. Keep secrets and state outside the release tree and source control.
 Renew an expired or revoked token with `claude-rotate-admin add-token NAME` for
 the existing account. It replaces the token file and restarts the service.
 
@@ -473,10 +476,12 @@ has a unit `install.sh` does not recognize, and the installer refuses to
 overwrite it. The installer does not migrate this layout automatically; do the
 following by hand, planning a short outage:
 
-1. Inventory the old unit/drop-ins (`systemctl cat claude-rotate.service`) and
-   back up its config, tokens, state, and audit logs privately. Do not run setup
-   against live files.
-2. Stop and disable the old service, then move its unit and drop-ins aside and
+1. Inventory the old unit/drop-ins (`systemctl cat claude-rotate.service`). Do
+   not run setup against live files.
+2. Stop and disable the old service, then back up its config, tokens, state and
+   audit logs privately. Copy a ChatGPT or Codex credential only now, with the
+   service stopped: it stays valid until the new service first refreshes it,
+   after which the old copy is spent. Move the old unit and drop-ins aside and
    reload systemd, for example:
    `systemctl disable --now claude-rotate.service`,
    `mv /etc/systemd/system/claude-rotate.service /root/claude-rotate.service.old`,

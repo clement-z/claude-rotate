@@ -979,8 +979,9 @@ answer. The weekly chart and billing use general weekly quota.
 - **Rejected tokens**: after three upstream 401s on inference or probes, the
   gateway requires a 401 from its own inference probe before excluding the
   account from automatic and fallback routing. It checks rejected tokens every
-  five minutes. A 2xx or valid quota headers can restore eligibility, subject
-  to quota. Strict pins still send to the pinned account. If every enabled
+  five minutes. A 2xx from an inference request or a gateway probe, or valid
+  quota headers on any answer, can restore eligibility, subject to quota; a 2xx
+  from a metadata path such as `/v1/models` does not. Strict pins still send to the pinned account. If every enabled
   token is rejected, each request tries one of them in round-robin order and
   relays the upstream result. The panel shows no active route when the selected
   token is rejected.
@@ -1150,15 +1151,21 @@ Stated plainly, in the same spirit as the [comparison](#comparison-with-similar-
   in the journal and `/rotate/status` `storage_errors`; requests continue, so
   audit/state persistence can be lost until storage is repaired.
 - **What to back up.** Keep a protected backup of `tokens/` and `config.json`
-  (under `/etc/claude-rotate/` on Debian). Skip the state directory's
-  `credentials/`: the proxy rotates the ChatGPT and Codex refresh tokens at every
-  refresh, so a restored copy holds a spent token. After a restore, sign in again
-  (`siwc_login.py`, and `codex login` for images) and install the result with
-  `claude-rotate-admin install-credential`. The proxy can rebuild quota state from upstream responses if
+  (under `/etc/claude-rotate/` on Debian). On restore, API-key files
+  (`tokens/api-key.KEY.token`) must again be owned by the service user with mode
+  `0600`, or the gateway skips them. A routine backup of the state directory's
+  `credentials/` does not help: the proxy rotates the ChatGPT and Codex refresh
+  tokens at every refresh, so a restored copy holds a spent token; after a
+  restore, sign in again (`siwc_login.py`, and `codex login` for images) and
+  install the result with `claude-rotate-admin install-credential`. The one copy
+  that works is one taken with the service stopped, for a planned host move: it
+  stays valid until the new host first refreshes it, and the old host must not
+  run again. The proxy can rebuild quota state from upstream responses if
   `state.json` is lost, but the events history goes with it.
   `logs/` and `usage_history.json` are disposable analytics.
   `device_usage.json` is rebuilt from `logs/` if lost,
-  but all-time totals and billing-period use older than the oldest kept log
+  but all-time totals, billing-period use and the 400-day paid-API key ledger
+  older than the oldest kept log
   (and the 14 days of `usage_history.json`) go with it. The plan history
   lives in `config.json`. Keep `provider_quotas.json` and
   `provider_quota_history.json` if you want the OpenAI meters and 14-day
@@ -1364,7 +1371,7 @@ commercial or shared, use the API with metered billing instead.
 
 ## For the next agent (continuation notes)
 
-The Claude side lives in **`rotator.py` (about 1,800 lines, FastAPI)** — read it
+The Claude side lives in **`rotator.py` (FastAPI)** — read it
 top to bottom before changing anything. Other providers, their credentials and
 their usage parsing are in `providers.py`; `siwc_login.py` is the standalone
 sign-in helper for them. `phase0_proxy.py` is a standalone logging passthrough
@@ -1402,7 +1409,12 @@ Roadmap, in intended order:
       fan-out with throughput floor, exactly-one-switch race check with 100
       in-flight requests during a quota hit, burst storm without rotation,
       20 concurrent held requests, 50 parallel SSE streams, events-list
-      bound under churn, aggregate_audit speed on a 50k-row log).
+      bound under churn, aggregate_audit speed on a 50k-row log);
+      `test_alerts.py` health fields and webhook delivery; `test_probes.py`
+      idle and auth-confirmation probes; `test_runway.py` the runway block;
+      `test_statefile.py` damaged and newer state files; `test_api_keys.py`
+      API key sets. Each other `tests/test_*.py` file covers the module or
+      script its name gives.
 - [x] **OpenAI-compatible endpoint.** `POST /v1/chat/completions` (see its
       section above): OpenAI ↔ Anthropic translation incl. SSE chunks, in
       `oai_compat.py` (pure, tested offline in `tests/test_oai_compat.py`);
