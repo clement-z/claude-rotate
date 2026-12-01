@@ -33,6 +33,7 @@ const D=86400, now=1_800_000_000, start=now-14*D, reset=now-5*D;
 const receipt=Math.floor(Date.now()/1000);
 const stats = {devices:{[value]:{last_model:value,last_account:value,key_suffix:value}},alerts:[{level:'warn',text:value}],by_device:{[value]:usage},by_model:{[value]:usage},by_account:{[value]:usage},periods:{since:value,'7d':{device:{[value]:usage},model:{[value]:usage}},'30d':{device:{[value]:usage},model:{[value]:usage}},all:{device:{[value]:usage,[value+'-gone']:usage},model:{[value]:usage}},trend:{[value]:[0,1,2]}},billing:{[value]:{plan:value,price:200,renews:value,periods:[{start:value,end:value,days:31,elapsed:20,covered:18,plans:[value],price:180.5,used:70,peak:80,pool_peak:60,limited_h:1,blocked_h:0.5,usage,whatif:[{plan:value,price:-100,pool_peak:120}]}]}}};
 const status = {accounts:{[value]:{priority:100},[value+'2']:{priority:100}},active_account:value,pinned:value,strategy:value,switch_threshold:.8,switch_threshold_7d:.98,recent_events:[{ts:value,from:value,to:value,reason:value}],weekly:{series:[[now-2*D,0,100],[now,10,100]],projection:[[now,10,100],[now+2*D,100,100]],rate_per_day:5,eta:now+2*D,back:now+3*D,back_account:value,capacity:200},
+  runway:{anthropic:{default:{minutes_left:240},fable:{minutes_left:null,note:value}},[value]:{codex:{minutes_left:90}}},
   providers:{[value]:{kind:'openai-siwc',state:value,reason:value,
                       quotas:{[value]:{primary:{used_percent:95,window_minutes:value,resets_at:value},secondary:{used_percent:value,window_minutes:300,resets_at:0},plan:value,route:value,seen_at:value},
                               imagegen_premium:{primary:{used_percent:40,window_minutes:10080,resets_at:9e9,seen_at:receipt-7200},secondary:null,plan:value,route:'images',seen_at:receipt}},
@@ -115,6 +116,8 @@ elements.tip.parentNode=new Element();
 (async()=>{
   vm.runInContext(script,context,{timeout:1000});
   await timers.get(10000)();
+  assert.equal(elements['hero-runway'].textContent,'Runway at the 30-min rate: Claude 4.0 h · '+value+' codex 1.5 h');
+  assert.equal(elements['hero-runway'].innerHTML||'','','the runway line is text, not markup');
   assert(replaced.every(url=>!url.includes('key=')));
   assert(urls.every(({url,opts})=>!url.includes('key=')&&opts.headers.Authorization==='Bearer fake-viewer-key'&&opts.cache==='no-store'));
   assert.equal(urls.filter(({url})=>url==='/rotate/quota-history').length,1,'history fetched on open and separately from status');

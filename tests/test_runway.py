@@ -1,0 +1,155 @@
+"""Runway per provider and model family: burn rate, reset handling, device shares and alerts."""
+from collections import deque
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import rotator as R
+
+WEEK = 7 * 86400
+
+
+def reading(utilization, reset):
+    return {"utilization": utilization, "reset": reset}
+
+
+class RunwayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = time.time()
+        self.state = {"active_account": "a", "events": [], "accounts": {
+            "a": {"claims": {"7d": reading(0.2, self.now + WEEK / 2), "7d_oi": reading(0.5, self.now + 3600)}},
+            "b": {"claims": {"7d": reading(0.5, self.now + WEEK / 3)}},
+        }}
+        codex = Mock(spec=R.providers.OpenAISiwc)
+        codex.quotas = {"codex": {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": self.now + 3600},
+            "secondary": {"used_percent": 40, "window_minutes": 10080, "resets_at": self.now + 2 * 86400}}}
+        codex.status.return_value = {"state": "ok"}
+        self.codex = codex
+        patches = patch.multiple(R, STATE=self.state, ACCOUNTS={"a": {}, "b": {}}, PROVIDERS={"chatgpt": codex},
+                                 RUNWAY_SAMPLES=deque(), RUNWAY_SEEN={}, RUNWAY_SPENT={}, RUNWAY_BURNS=deque())
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def set_util(self, account, claim, utilization, reset=None):
+        current = self.state["accounts"][account]["claims"][claim]
+        self.state["accounts"][account]["claims"][claim] = reading(utilization, reset or current["reset"])
+
+    def test_burn_rate_minutes_left_and_next_reset(self):
+        R.record_runway(self.now)
+        self.assertIn("collecting", R.runway_report(self.now + 300)["anthropic"]["default"]["note"])
+        self.set_util("a", "7d", 0.3)
+        self.set_util("a", "7d_oi", 0.6)
+        self.codex.quotas["codex"]["secondary"]["used_percent"] = 46
+        R.record_runway(self.now + 1200)
+        report = R.runway_report(self.now + 1200)
+        default = report["anthropic"]["default"]
+        # 10 % of one weekly quota in 20 minutes; 70 % + 50 % left.
+        self.assertEqual(default["rate_per_hour"], 30.0)
+        self.assertEqual(default["left_percent"], 120.0)
+        self.assertEqual(default["minutes_left"], 240)
+        self.assertEqual(default["next_reset"], self.now + WEEK / 3)
+        self.assertEqual(default["accounts"], 2)
+        fable = report["anthropic"]["fable"]
+        self.assertEqual((fable["minutes_left"], fable["next_reset"], fable["accounts"]), (80, self.now + 3600, 1))
+        codex = report["chatgpt"]["codex"]
+        self.assertEqual((codex["minutes_left"], codex["next_reset"], codex["window_minutes"]),
+                         (180, self.now + 2 * 86400, 10080))
+
+    def test_a_new_window_counts_its_usage_and_a_rejected_token_leaves_the_pool(self):
+        R.record_runway(self.now)
+        self.set_util("b", "7d", 0.05, self.now + WEEK)  # b's week reset and it spent 5 % since
+        R.record_runway(self.now + 1200)
+        default = R.runway_report(self.now + 1200)["anthropic"]["default"]
+        self.assertEqual(default["rate_per_hour"], 15.0)
+        self.state["accounts"]["b"]["auth_failed"] = True
+        default = R.runway_report(self.now + 1200)["anthropic"]["default"]
+        self.assertEqual((default["accounts"], default["left_percent"]), (1, 80.0))
+
+    def test_no_burn_and_no_readings(self):
+        R.record_runway(self.now)
+        report = R.runway_report(self.now + 1200)
+        self.assertIsNone(report["anthropic"]["default"]["minutes_left"])
+        self.assertIn("no measurable burn", report["anthropic"]["default"]["note"])
+        self.state["accounts"] = {}
+        report = R.runway_report(self.now + 1200)
+        self.assertEqual(report["anthropic"]["default"]["accounts"], 0)
+        self.assertIn("no quota readings", report["anthropic"]["default"]["note"])
+
+    def test_device_shares_follow_cost_within_the_window(self):
+        records = [({"device": "laptop", "model": "claude-opus-5"}, 3.0),
+                   ({"device": "ci", "model": "claude-opus-5"}, 1.0),
+                   ({"device": "ci", "model": "claude-fable-5"}, 2.0),
+                   ({"device": "laptop", "provider": "chatgpt", "model": "gpt-5"}, 0.0)]
+        with patch.object(R, "api_cost", side_effect=[cost for _, cost in records]):
+            for rec, _ in records:
+                R.note_burn(rec, self.now)
+        R.RUNWAY_BURNS.appendleft((self.now - 2000, ("anthropic", "default"), "old", 50.0))
+        report = R.runway_report(self.now)
+        self.assertEqual(report["anthropic"]["default"]["devices"], {"laptop": 0.75, "ci": 0.25})
+        self.assertEqual(report["anthropic"]["fable"]["devices"], {"ci": 1.0})
+        self.assertEqual(report["chatgpt"]["codex"]["devices"], {"laptop": 1.0})  # no cost: by request count
+
+    def test_runway_low_alert_respects_threshold_and_an_earlier_reset(self):
+        self.set_util("a", "7d_oi", 0.5, self.now + 86400)
+        R.record_runway(self.now)
+        self.set_util("a", "7d", 0.3)
+        self.set_util("a", "7d_oi", 0.6)
+        R.record_runway(self.now + 1200)
+
+        def alerts():
+            with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                                STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
+                return {key: value for key, value in R.webhook_alerts(self.now + 1200).items()
+                        if key[0] == "runway_low"}
+
+        # Fable has 80 minutes left and resets tomorrow; default has 240 minutes.
+        low = alerts()
+        self.assertEqual(set(low), {("runway_low", "anthropic/fable")})
+        self.assertEqual((low["runway_low", "anthropic/fable"]["minutes_left"],
+                          low["runway_low", "anthropic/fable"]["family"]), (80, "fable"))
+        self.set_util("a", "7d_oi", 0.6, self.now + 3600)  # a reset in 40 minutes comes first
+        self.assertEqual(alerts(), {})
+
+    async def test_status_reports_runway(self):
+        R.record_runway(self.now)
+        with patch.multiple(R, DEVICE_BY_KEY={"fake-key": "fixture"}, DEVICE_GRANTS={}, DEVICE_PIN_OVERRIDES={},
+                            HISTORY=[], save_state=Mock()):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy",
+                                         headers={"Authorization": "Bearer fake-key"}) as client:
+                status = (await client.get("/rotate/status")).json()
+        self.assertEqual(set(status["runway"]), {"anthropic", "chatgpt"})
+        self.assertEqual(set(status["runway"]["anthropic"]), {"default", "fable"})
+
+
+class RunwayConfigTests(unittest.TestCase):
+    def test_threshold_must_be_a_positive_integer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fake-account").write_text("fake")
+            config = root / "config.json"
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config), CLAUDE_ROTATE_STATE=str(root / "state.json"),
+                       CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            base = {"accounts": [{"name": "fixture", "token_file": "fake-account"}], "devices": {"test": "fake"}}
+            for value, ok in ((30, True), (0, False), ("60", False), (True, False)):
+                with self.subTest(value=value):
+                    config.write_text(json.dumps(base | {"alerts": {"runway_low_minutes": value}}))
+                    result = subprocess.run([sys.executable, str(ROOT / "rotator.py"), "--check-config"], env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                    if not ok:
+                        self.assertIn("runway_low_minutes", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

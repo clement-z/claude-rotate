@@ -357,6 +357,9 @@ def test_status_live_query_uses_header(f):
     original_state = f.state.read_bytes() if f.state.exists() else None
     live_payload = {"active_account": active["default"], "active_by_family": active,
                     "storage_errors": {"state_write": {"count": 3, "last_failure": now - 60}},
+                    "runway": {"anthropic": {"default": {"minutes_left": 240, "next_reset": now + 3600,
+                                                         "devices": {"laptop": 0.75, "ci": 0.25}},
+                                             "fable": {"minutes_left": None, "note": "no quota readings yet"}}},
                     "accounts": {"acct-1": {"claims": live_claims, "eligible_by_family": available, "last_seen": now}},
                     "device_pins": {device: {"account_pin": None, "source": "runtime"}}}
 
@@ -401,6 +404,11 @@ def test_status_live_query_uses_header(f):
         assert report["live"]["storage_errors"] == {"state_write": {"count": 3, "last_failure": now - 60}}
         human = f.run("status")
         assert seen["auth"][7:] not in human.stdout
+        assert report["live"]["runway"]["anthropic"]["default"]["minutes_left"] == 240
+        reset_text = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now + 3600))
+        assert (f"runway anthropic/default: 240 min left at the 30-minute rate, next reset {reset_text}; "
+                "devices laptop 75%, ci 25%") in human.stdout, human.stdout
+        assert "runway anthropic/fable: no quota readings yet" in human.stdout
         assert f"storage errors: state_write 3 failures, last {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now - 60))}" in human.stdout, \
             human.stdout
         for text in (human.stdout, offline.stdout):

@@ -1635,6 +1635,7 @@ def collect_status():
                               "active_by_family": {f: object_fields(live.get("active_by_family")).get(
                                   f, live.get("active_account")) for f in MODEL_FAMILIES},
                               "storage_errors": live.get("storage_errors"),
+                              "runway": live.get("runway"),
                               "providers": {n: {k: p.get(k) for k in (
                                   "kind", "prefix", "state", "reason", "unsaved", "last_error", "client_id", "host_id",
                                   "access_token_min", "refresh_token_days", "images", "quotas", "billing")}
@@ -1648,6 +1649,30 @@ def collect_status():
         else:
             report["live_error"] = problem
     return report
+
+
+def runway_lines(runway) -> list:
+    """One line per provider and family from the live runway block."""
+    lines = []
+    for provider, families in object_fields(runway).items():
+        for family, entry in object_fields(families).items():
+            if not isinstance(entry, dict):
+                continue
+            name = f"{entry_text(provider, 32)}/{entry_text(family, 48)}"
+            minutes = entry.get("minutes_left")
+            if type(minutes) is int and minutes >= 0:
+                text = f"{minutes} min left at the 30-minute rate"
+            else:
+                text = entry_text(entry.get("note"), 120) or "no estimate"
+            if reset := state_number(entry.get("next_reset")):
+                text += f", next reset {fmt_time(reset)}"
+            shares = [f"{entry_text(device, 64)} {round(share * 100)}%"
+                      for device, share in object_fields(entry.get("devices")).items()
+                      if type(share) in (int, float) and 0 <= share <= 1]
+            if shares:
+                text += "; devices " + ", ".join(shares)
+            lines.append(f"  runway {name}: {text}")
+    return lines
 
 
 def fmt_time(ts):
@@ -1765,6 +1790,8 @@ def cmd_status(args) -> int:
                   for op, entry in object_fields(live.get("storage_errors")).items()
                   if isinstance(entry, dict) and type(entry.get("count")) is int]
         out("live /rotate/status: reachable; storage errors: " + ("; ".join(errors) if errors else "none"))
+        for line in runway_lines(live.get("runway")):
+            out(line)
         for name, p in (live.get("providers") or {}).items():
             if isinstance(p, dict):
                 out(f"  provider {name} ({p.get('kind')}, {p.get('prefix')}): {p.get('state')}"

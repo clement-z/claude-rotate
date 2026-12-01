@@ -938,7 +938,7 @@ sum the amounts available in the retained audit records.
 | `refresh_idle_s` | send an account with no quota headers for this long a 1-token `claude-haiku-4-5` request (~9 tokens of its quota) to read current usage (default 1800). Set to 0 to skip ordinary idle probes. Rejected tokens are checked every five minutes. |
 | `panel_tailnet` | `true` lets tailnet users open the panel without a device key, trusting the `Tailscale-User-Login` header from Tailscale Serve; requires a loopback `bind` (default false). See [SECURITY.md](SECURITY.md). |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cached input]` dollars per MTok for the cost columns. The longest pattern in the model ID wins. Entries change or add to `BUILTIN_PRICES` in `pricing.py`. Without a cached-input price, cache reads cost 0.1× input. Default `{}`. |
-| `alerts` | `device_tokens_per_hour`, `util_warn`, `missing_quota_headers_after` (default 5), and optional [webhook](#webhook-alerts) |
+| `alerts` | `device_tokens_per_hour`, `util_warn`, `missing_quota_headers_after` (default 5), `runway_low_minutes` (default 60), and optional [webhook](#webhook-alerts) |
 
 Claude prices use the 2026-11-27 list. The audit retains `usage.speed` and
 the cache-write split when Anthropic reports them. Fast mode doubles the
@@ -1203,7 +1203,7 @@ operation when applicable. The `ntfy` format sends a plain-text body with `Title
 `Priority`, and `Tags` headers. Use an HTTP or HTTPS URL without user info
 or a fragment.
 
-Omit `events` to receive all seven signals.
+Omit `events` to receive all eight signals.
 
 - `family_spent` when quota blocks every account with a usable token for a family
   until a reset. Five-minute blocks after bursts do not count.
@@ -1216,6 +1216,8 @@ Omit `events` to receive all seven signals.
   raises this alert.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
 - `storage_error` for each operation that has failed within the last five minutes.
+- `runway_low` when a [runway](#runway-for-orchestrators) falls under
+  `alerts.runway_low_minutes` (default 60) before its next reset.
 - `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive
   successful or 429 inference or probe answers lack a valid per-window quota
   header. The default is five.
@@ -1232,6 +1234,44 @@ Storage error history keeps the last 32 failing operations in
 `storage_errors.json` next to `state.json` so counts survive a restart. An
 operation that has not failed for seven days is dropped.
 `claude-rotate-admin status` shows each one with its count and last failure time.
+
+### Runway for orchestrators
+
+An orchestrator that starts coding agents can poll `GET /rotate/status` (any
+device key, as `Authorization: Bearer <key>`) before it starts more work and read
+the `runway` block:
+
+```json
+"runway": {
+  "anthropic": {
+    "default": {"minutes_left": 240, "next_reset": 1796200000, "rate_per_hour": 30.0,
+                "left_percent": 120.0, "accounts": 2, "devices": {"laptop": 0.75, "ci": 0.25}},
+    "fable":   {"minutes_left": null, "next_reset": 1796170000, "rate_per_hour": 0.0,
+                "left_percent": 40.0, "accounts": 1, "devices": {},
+                "note": "no measurable burn in the last 30 minutes"}
+  },
+  "chatgpt": {
+    "codex": {"minutes_left": 180, "next_reset": 1796300000, "rate_per_hour": 18.0,
+              "left_percent": 54.0, "window_minutes": 10080, "devices": {"laptop": 1.0}}
+  }
+}
+```
+
+`anthropic.default` covers the general weekly quota of the usable Claude
+accounts, `anthropic.fable` their Fable weekly allowance, and each
+`openai-siwc` provider has one entry per quota limit it reports (its weekly
+window, else its longest). `minutes_left` is the quota left divided by the burn
+rate over the last 30 minutes; it ignores resets, so compare it with
+`next_reset` (Unix seconds, the soonest reset of any account in the pool).
+`rate_per_hour` and `left_percent` are in percent of one weekly quota, summed
+over accounts by plan weight. `devices` splits the last 30 minutes' estimated
+API cost by device (request counts when no request has a price). `minutes_left`
+is `null` with a `note` while the gateway collects its first 10 minutes of
+readings after a start, when nothing was spent, or before any quota reading.
+Readings change only when an account answers, so a light burn can read as
+zero; the estimate is most useful under sustained use. `sudo
+claude-rotate-admin status` prints the same per line, the panel shows it under
+the weekly headline, and the `runway_low` webhook pushes it.
 
 ## Comparison with similar projects
 

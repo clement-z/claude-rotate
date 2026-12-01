@@ -307,16 +307,17 @@ def check_device_grants(provider_names) -> None:
 
 
 WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "api_key_set_failing", "refresh_loop",
-                           "storage_error", "quota_headers_missing"})
+                           "storage_error", "quota_headers_missing", "runway_low"})
 
 
 def load_alert_config(configured: dict) -> dict:
     if not isinstance(configured, dict):
         raise SystemExit("alerts must be an object")
-    alerts = {"device_tokens_per_hour": 5_000_000, "util_warn": 0.8, "missing_quota_headers_after": 5} | configured
-    after = alerts["missing_quota_headers_after"]
-    if type(after) is not int or after < 1:
-        raise SystemExit("alerts.missing_quota_headers_after must be a positive integer")
+    alerts = {"device_tokens_per_hour": 5_000_000, "util_warn": 0.8, "missing_quota_headers_after": 5,
+              "runway_low_minutes": 60} | configured
+    for field in ("missing_quota_headers_after", "runway_low_minutes"):
+        if type(alerts[field]) is not int or alerts[field] < 1:
+            raise SystemExit(f"alerts.{field} must be a positive integer")
     if "webhook" not in alerts:
         return alerts
     webhook = alerts["webhook"]
@@ -644,6 +645,7 @@ def audit(rec: dict) -> None:
     except (OSError, ValueError) as exc:
         storage_error("audit_write", exc)
     roll_up(rec, time.strftime("%Y-%m-%d"))
+    note_burn(rec)
 
 
 def _write_audit(rec: dict) -> None:
@@ -1389,7 +1391,7 @@ async def refresh_loop() -> None:
             ok = False
             print(f"warning: refresh_idle_accounts failed ({type(exc).__name__})", file=sys.stderr)
         now = time.time()
-        for step, args in ((record_history, (now,)), (flush_state, ()), (save_rollup, ()), (save_quotas, ()),
+        for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()), (save_quotas, ()),
                            (save_quota_history, (now,)), (save_ratelimit_headers, ()), (save_storage_errors, ())):
             try:
                 step(*args)
@@ -1450,6 +1452,15 @@ def webhook_alerts(now: float) -> dict:
         alerts["refresh_loop", ""] = {"detail": "The refresh loop stopped."}
     elif now - (LAST_LOOP_OK or REFRESH_LOOP_STARTED_AT) >= 3 * REFRESH_LOOP_INTERVAL:
         alerts["refresh_loop", ""] = {"detail": "The refresh loop has not completed a recent cycle."}
+    threshold = ALERT_CFG.get("runway_low_minutes", 60)
+    for provider, families in runway_report(now).items():
+        for family, entry in families.items():
+            minutes, reset = entry["minutes_left"], entry["next_reset"]
+            # A reset that comes before the runway ends is relief, not a shortfall.
+            if minutes is not None and minutes < threshold and not (reset and reset <= now + minutes * 60):
+                alerts["runway_low", f"{provider}/{family}"] = {
+                    "provider": provider, "family": family, "minutes_left": minutes, "next_reset": reset,
+                    "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."}
     for op, entry in STORAGE_ERRORS.items():
         if now - entry["last_failure"] < STORAGE_ALERT_QUIET_S:
             alerts["storage_error", op] = {"operation": op, "detail": "A storage operation failed recently."}
@@ -1805,6 +1816,140 @@ def weekly_outlook(now: float) -> dict:
     return out
 
 
+# Runway: minutes of runtime left per provider and model family at the burn rate of the
+# last 30 minutes. Samples live in memory; after a restart it collects for 10 minutes.
+RUNWAY_WINDOW_S = 1800
+RUNWAY_MIN_SPAN_S = 600
+RUNWAY_SAMPLES: deque = deque()  # (ts, {source: spent}), one per maintenance cycle
+RUNWAY_SEEN: dict = {}  # source -> member -> (utilization, reset) at the last sample
+RUNWAY_SPENT: dict = {}  # source -> weekly-quota rises summed (weighted fraction of one quota)
+RUNWAY_BURNS: deque = deque()  # (ts, source, device, estimated cost) of recent requests
+CLAUDE_RUNWAY_CLAIMS = {"default": "7d", "fable": "7d_oi"}
+WEEK_MINUTES = 7 * 24 * 60
+
+
+def runway_members(now: float) -> dict:
+    """(provider, family) -> member -> (utilization 0..1, reset, weight). Claude: each usable
+    account's weekly claim for the family. openai-siwc: each limit's weekly window."""
+    members = {}
+    for family, claim in CLAUDE_RUNWAY_CLAIMS.items():
+        group = members.setdefault((ANTHROPIC, family), {})
+        for name in ACCOUNTS:
+            reading = claim_reading(name, claim)
+            u, reset = reading.get("utilization"), reading.get("reset")
+            if routable(name) and providers.number(u) and providers.number(reset):
+                group[name] = (0.0 if reset <= now else min(max(u, 0.0), 1.0), reset, weight(name))
+    for name, prov in PROVIDERS.items():
+        if not isinstance(prov, providers.OpenAISiwc):
+            continue
+        for limit, figures in (getattr(prov, "quotas", None) or {}).items():
+            windows = [w for w in (figures.get("primary"), figures.get("secondary")) if isinstance(w, dict)
+                       and providers.number(w.get("used_percent")) and providers.number(w.get("resets_at"))]
+            if not windows:
+                continue
+            window = next((w for w in windows if w.get("window_minutes") == WEEK_MINUTES),
+                          max(windows, key=lambda w: w.get("window_minutes") or 0))
+            reset = window["resets_at"]
+            used = 0.0 if reset <= now else min(max(window["used_percent"] / 100, 0.0), 1.0)
+            members[name, limit] = {limit: (used, reset, 1.0, window.get("window_minutes"))}
+    return members
+
+
+def runway_accumulate(members: dict, seen: dict, spent: dict) -> None:
+    """Add each member's rise since its last reading; a new window counts all its usage."""
+    for source, group in members.items():
+        last = seen.setdefault(source, {})
+        total = spent.get(source, 0.0)
+        for member, (u, reset, w, *_) in group.items():
+            if member in last:
+                prev_u, prev_reset = last[member]
+                if reset > prev_reset + 3600:
+                    total += w * u
+                elif u > prev_u:
+                    total += w * (u - prev_u)
+                reset = max(reset, prev_reset)
+            last[member] = (u, reset)
+        spent[source] = total
+
+
+def record_runway(now: float) -> None:
+    runway_accumulate(runway_members(now), RUNWAY_SEEN, RUNWAY_SPENT)
+    RUNWAY_SAMPLES.append((now, dict(RUNWAY_SPENT)))
+    while RUNWAY_SAMPLES and RUNWAY_SAMPLES[0][0] < now - RUNWAY_WINDOW_S - 300:
+        RUNWAY_SAMPLES.popleft()
+
+
+def note_burn(rec: dict, now: float | None = None) -> None:
+    """Remember a request's estimated cost by device, for each source's device shares."""
+    now = time.time() if now is None else now
+    device, provider = rec.get("device"), rec.get("provider")
+    if not isinstance(device, str):
+        return
+    if provider is None:
+        source = (ANTHROPIC, model_family(rec.get("model")))
+    elif isinstance(PROVIDERS.get(provider), providers.OpenAISiwc):
+        source = (provider, None)  # one share table for all of the provider's limits
+    else:
+        return
+    model = rec.get("model")
+    cost = api_cost(model if isinstance(model, str) else None, rec.get("usage") or {}, provider)
+    RUNWAY_BURNS.append((now, source, device, cost if providers.number(cost) and cost > 0 else 0.0))
+    while RUNWAY_BURNS and RUNWAY_BURNS[0][0] < now - RUNWAY_WINDOW_S:
+        RUNWAY_BURNS.popleft()
+
+
+def device_shares(now: float) -> dict:
+    costs, counts = {}, {}
+    for ts, source, device, cost in RUNWAY_BURNS:
+        if ts >= now - RUNWAY_WINDOW_S:
+            costs.setdefault(source, {}).setdefault(device, 0.0)
+            costs[source][device] += cost
+            counts.setdefault(source, {}).setdefault(device, 0)
+            counts[source][device] += 1
+    shares = {}
+    for source, by_device in costs.items():
+        # Without a price for any of them, count requests instead.
+        weights = by_device if sum(by_device.values()) > 0 else counts[source]
+        total = sum(weights.values())
+        shares[source] = {device: round(value / total, 2) for device, value in
+                          sorted(weights.items(), key=lambda item: -item[1]) if value / total >= 0.005}
+    return shares
+
+
+def runway_report(now: float) -> dict:
+    members = runway_members(now)
+    seen = {source: dict(group) for source, group in RUNWAY_SEEN.items()}
+    spent = dict(RUNWAY_SPENT)
+    runway_accumulate(members, seen, spent)  # current readings as the latest point
+    base = next((sample for sample in RUNWAY_SAMPLES if sample[0] >= now - RUNWAY_WINDOW_S), None)
+    shares = device_shares(now)
+    report = {}
+    for (provider, family), group in members.items():
+        resets = [m[1] for m in group.values() if m[1] > now]
+        left = sum(w * (1 - u) for u, _, w, *_ in group.values())
+        entry = {"minutes_left": None, "next_reset": min(resets) if resets else None,
+                 "rate_per_hour": None, "left_percent": round(left * 100, 1), "accounts": len(group),
+                 "devices": shares.get((provider, family if provider == ANTHROPIC else None), {})}
+        if provider != ANTHROPIC:
+            entry.pop("accounts")
+            entry["window_minutes"] = next(iter(group.values()))[3]
+        if not group:
+            entry["note"] = "no quota readings yet"
+        elif base is None or now - base[0] < RUNWAY_MIN_SPAN_S or (provider, family) not in base[1]:
+            entry["note"] = "collecting: the burn rate needs 10 minutes of readings"
+        else:
+            rate = (spent[provider, family] - base[1][provider, family]) / (now - base[0])
+            entry["rate_per_hour"] = round(rate * 3600 * 100, 2)
+            if left <= 0:
+                entry["minutes_left"] = 0
+            elif rate > 0:
+                entry["minutes_left"] = round(left / rate / 60)
+            else:
+                entry["note"] = "no measurable burn in the last 30 minutes"
+        report.setdefault(provider, {})[family] = entry
+    return report
+
+
 def status_claims(info: dict, now: float) -> dict:
     applicable = {family: applicable_claims(info, family) for family in MODEL_FAMILIES}
     thresholds = claim_thresholds()
@@ -1892,6 +2037,7 @@ async def rotate_status(request: Request):
         "ratelimits_available": True,
         "weekly": weekly_outlook(now),
         "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
+        "runway": runway_report(now),
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
     }
@@ -2871,7 +3017,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <header><h1>claude-rotate</h1><span class="muted" id="host"></span><span id="pills"></span><span class="spacer"></span><span class="muted small" id="upd"></span></header>
 <div id="alerts"></div>
 <section class="kpis">
- <div class="card hero"><div class="label">General weekly quota runs out in</div><div class="v" id="hero">–</div><div class="muted" id="hero-sub"></div></div>
+ <div class="card hero"><div class="label">General weekly quota runs out in</div><div class="v" id="hero">–</div><div class="muted" id="hero-sub"></div><div class="muted small" id="hero-runway"></div></div>
  <div class="card tile"><div class="label">Weekly quota left</div><div class="v" id="k-left">–</div><div class="muted small" id="k-left-sub"></div></div>
  <div class="card tile"><div class="label">Burn rate</div><div class="v" id="k-rate">–</div><div class="muted small">of a weekly quota per day</div></div>
  <div class="card tile"><div class="label">Requests, 24 h</div><div class="v" id="k-req">–</div><div class="muted small" id="k-req-sub"></div></div>
@@ -3342,6 +3488,10 @@ async function refresh(){
   const last=(wk.series||[]).slice(-1)[0], now=last?last[0]:Date.now()/1000;
   $('hero').textContent=wk.eta?(wk.eta<=now+60?'now':dur(wk.eta-now)):wk.rate_per_day!=null?'> 7.5 days':'–';
   $('hero-sub').textContent=wk.eta?`${when(wk.eta)} · quota returns ${when(wk.back)} when ${wk.back_account} resets`:(wk.note||'no shortfall projected');
+  const runway=[];
+  for(const [p,fams] of Object.entries(st.runway||{}))for(const [f,e] of Object.entries(fams||{}))
+    if(e&&typeof e.minutes_left==='number')runway.push((p==='anthropic'?(f==='fable'?'Fable':'Claude'):p+' '+f)+' '+dur(e.minutes_left*60));
+  $('hero-runway').textContent=runway.length?'Runway at the 30-min rate: '+runway.join(' · '):'';
   $('k-left').textContent=last?Math.round(last[2]-last[1])+'%':'–'; $('k-left-sub').textContent=`of ${wk.capacity||0}% · ${accts.length} accounts`;
   $('k-rate').textContent=wk.rate_per_day!=null?wk.rate_per_day+'%':'–';
   $('k-req').textContent=fmt(sum(stats.by_device,b=>b.requests)); $('k-req-sub').textContent=fmt(sum(stats.by_device,tok))+' tokens';
