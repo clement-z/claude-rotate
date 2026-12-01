@@ -1245,11 +1245,14 @@ the `runway` block:
 ```json
 "runway": {
   "anthropic": {
-    "default": {"minutes_left": 240, "next_reset": 1796200000, "rate_per_hour": 30.0,
-                "left_percent": 120.0, "accounts": 2, "devices": {"laptop": 0.75, "ci": 0.25}},
-    "fable":   {"minutes_left": null, "next_reset": 1796170000, "rate_per_hour": 0.0,
-                "left_percent": 40.0, "accounts": 1, "devices": {},
-                "note": "no measurable burn in the last 30 minutes"}
+    "default": {"minutes_left": 110, "next_reset": 1796180000, "rate_per_hour": 60.0,
+                "left_percent": 110.0, "claim": "5h", "accounts": 2,
+                "claims": {"7d": {"minutes_left": 240, "...": "..."}, "5h": {"minutes_left": 110, "...": "..."}},
+                "devices": {"laptop": 0.5, "ci": 0.5}},
+    "fable":   {"minutes_left": 240, "next_reset": 1796300000, "rate_per_hour": 30.0,
+                "left_percent": 120.0, "claim": "7d", "accounts": 2,
+                "claims": {"7d_oi": {"minutes_left": 880, "...": "..."}, "7d": {"minutes_left": 240, "...": "..."}},
+                "devices": {"laptop": 0.5, "ci": 0.5}}
   },
   "chatgpt": {
     "codex": {"minutes_left": 180, "next_reset": 1796300000, "rate_per_hour": 18.0,
@@ -1258,15 +1261,20 @@ the `runway` block:
 }
 ```
 
-`anthropic.default` covers the general weekly quota of the usable Claude
-accounts, `anthropic.fable` their Fable weekly allowance, and each
-`openai-siwc` provider has one entry per quota limit it reports (its weekly
+A Claude family can be stopped by more than one claim: the default family by
+the general weekly (`7d`) and five-hour (`5h`) claims, the Fable family by its
+weekly allowance (`7d_oi`) and the general weekly claim. Each family reports the
+claim that runs out first as `claim`, with its figures at the top and every
+claim's figures under `claims`; a claim no usable account reports is left out.
+Each `openai-siwc` provider has one entry per quota limit it reports (its weekly
 window, else its longest). `minutes_left` is the quota left divided by the burn
 rate over the last 30 minutes; it ignores resets, so compare it with
 `next_reset` (Unix seconds, the soonest reset of any account in the pool).
-`rate_per_hour` and `left_percent` are in percent of one weekly quota, summed
+`rate_per_hour` and `left_percent` are in percent of one quota window, summed
 over accounts by plan weight. `devices` splits the last 30 minutes' estimated
-API cost by device (request counts when no request has a price). `minutes_left`
+API cost by device, over the requests that spend the binding claim (every
+Claude request for `7d` and `5h`, Fable requests for `7d_oi`), and by request
+count when none has a price. `minutes_left`
 is `null` with a `note` while the gateway collects its first 10 minutes of
 readings after a start, when nothing was spent, or before any quota reading.
 Readings change only when an account answers, so a light burn can read as

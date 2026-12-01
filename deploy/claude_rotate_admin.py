@@ -1659,6 +1659,8 @@ def runway_lines(runway) -> list:
             if not isinstance(entry, dict):
                 continue
             name = f"{entry_text(provider, 32)}/{entry_text(family, 48)}"
+            if claim := entry_text(entry.get("claim"), 32):
+                name += f" ({claim})"
             minutes = entry.get("minutes_left")
             if type(minutes) is int and minutes >= 0:
                 text = f"{minutes} min left at the 30-minute rate"

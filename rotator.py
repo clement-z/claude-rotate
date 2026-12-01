@@ -1865,22 +1865,27 @@ RUNWAY_MIN_SPAN_S = 600
 RUNWAY_SAMPLES: deque = deque()  # (ts, {source: spent}), one per maintenance cycle
 RUNWAY_SEEN: dict = {}  # source -> member -> (utilization, reset) at the last sample
 RUNWAY_SPENT: dict = {}  # source -> weekly-quota rises summed (weighted fraction of one quota)
-RUNWAY_BURNS: deque = deque()  # (ts, source, device, estimated cost) of recent requests
-CLAUDE_RUNWAY_CLAIMS = {"default": "7d", "fable": "7d_oi"}
+RUNWAY_BURNS: deque = deque()  # (ts, family source, device, estimated cost) of recent requests
+# The claims that can stop each Claude family; the family's runway is the shortest.
+CLAUDE_FAMILY_CLAIMS = {"default": ("7d", "5h"), "fable": ("7d_oi", "7d")}
 WEEK_MINUTES = 7 * 24 * 60
 
 
 def runway_members(now: float) -> dict:
-    """(provider, family) -> member -> (utilization 0..1, reset, weight). Claude: each usable
-    account's weekly claim for the family. openai-siwc: each limit's weekly window."""
+    """source -> member -> reading. Claude sources are (anthropic, claim) over the usable
+    accounts that report the claim; an openai-siwc source is (provider, limit) with the
+    limit's weekly window, else its longest."""
     members = {}
-    for family, claim in CLAUDE_RUNWAY_CLAIMS.items():
-        group = members.setdefault((ANTHROPIC, family), {})
+    for claim in dict.fromkeys(c for claims in CLAUDE_FAMILY_CLAIMS.values() for c in claims):
+        group = {}
         for name in ACCOUNTS:
             reading = claim_reading(name, claim)
             u, reset = reading.get("utilization"), reading.get("reset")
             if routable(name) and providers.number(u) and providers.number(reset):
-                group[name] = (0.0 if reset <= now else min(max(u, 0.0), 1.0), reset, weight(name))
+                group[name] = {"u": 0.0 if reset <= now else min(max(u, 0.0), 1.0), "reset": reset,
+                               "w": weight(name)}
+        if group:
+            members[ANTHROPIC, claim] = group
     for name, prov in PROVIDERS.items():
         if not isinstance(prov, providers.OpenAISiwc):
             continue
@@ -1893,7 +1898,8 @@ def runway_members(now: float) -> dict:
                           max(windows, key=lambda w: w.get("window_minutes") or 0))
             reset = window["resets_at"]
             used = 0.0 if reset <= now else min(max(window["used_percent"] / 100, 0.0), 1.0)
-            members[name, limit] = {limit: (used, reset, 1.0, window.get("window_minutes"))}
+            members[name, limit] = {limit: {"u": used, "reset": reset, "w": 1.0,
+                                            "window_minutes": window.get("window_minutes")}}
     return members
 
 
@@ -1902,13 +1908,14 @@ def runway_accumulate(members: dict, seen: dict, spent: dict) -> None:
     for source, group in members.items():
         last = seen.setdefault(source, {})
         total = spent.get(source, 0.0)
-        for member, (u, reset, w, *_) in group.items():
+        for member, m in group.items():
+            u, reset = m["u"], m["reset"]
             if member in last:
                 prev_u, prev_reset = last[member]
                 if reset > prev_reset + 3600:
-                    total += w * u
+                    total += m["w"] * u
                 elif u > prev_u:
-                    total += w * (u - prev_u)
+                    total += m["w"] * (u - prev_u)
                 reset = max(reset, prev_reset)
             last[member] = (u, reset)
         spent[source] = total
@@ -1940,22 +1947,45 @@ def note_burn(rec: dict, now: float | None = None) -> None:
         RUNWAY_BURNS.popleft()
 
 
-def device_shares(now: float) -> dict:
+def device_shares(now: float, sources) -> dict:
+    """Each device's part of the estimated cost of the given sources' recent requests."""
     costs, counts = {}, {}
     for ts, source, device, cost in RUNWAY_BURNS:
-        if ts >= now - RUNWAY_WINDOW_S:
-            costs.setdefault(source, {}).setdefault(device, 0.0)
-            costs[source][device] += cost
-            counts.setdefault(source, {}).setdefault(device, 0)
-            counts[source][device] += 1
-    shares = {}
-    for source, by_device in costs.items():
-        # Without a price for any of them, count requests instead.
-        weights = by_device if sum(by_device.values()) > 0 else counts[source]
-        total = sum(weights.values())
-        shares[source] = {device: round(value / total, 2) for device, value in
-                          sorted(weights.items(), key=lambda item: -item[1]) if value / total >= 0.005}
-    return shares
+        if ts >= now - RUNWAY_WINDOW_S and source in sources:
+            costs[device] = costs.get(device, 0.0) + cost
+            counts[device] = counts.get(device, 0) + 1
+    # Without a price for any of them, count requests instead.
+    weights = costs if sum(costs.values()) > 0 else counts
+    total = sum(weights.values())
+    return {device: round(value / total, 2) for device, value in
+            sorted(weights.items(), key=lambda item: -item[1]) if value / total >= 0.005}
+
+
+def runway_entry(source: tuple, group: dict, spent: dict, base, now: float) -> dict:
+    resets = [m["reset"] for m in group.values() if m["reset"] > now]
+    left = sum(m["w"] * (1 - m["u"]) for m in group.values())
+    entry = {"minutes_left": None, "next_reset": min(resets) if resets else None,
+             "rate_per_hour": None, "left_percent": round(left * 100, 1)}
+    if base is None or now - base[0] < RUNWAY_MIN_SPAN_S or source not in base[1]:
+        entry["note"] = "collecting: the burn rate needs 10 minutes of readings"
+        return entry
+    rate = (spent[source] - base[1][source]) / (now - base[0])
+    entry["rate_per_hour"] = round(rate * 3600 * 100, 2)
+    if left <= 0:
+        entry["minutes_left"] = 0
+    elif rate > 0:
+        entry["minutes_left"] = round(left / rate / 60)
+    else:
+        entry["note"] = "no measurable burn in the last 30 minutes"
+    return entry
+
+
+def binding_claim(entries: dict) -> str:
+    """The claim that runs out first; without an estimate, the one with the least left."""
+    timed = [claim for claim, entry in entries.items() if entry["minutes_left"] is not None]
+    if timed:
+        return min(timed, key=lambda claim: entries[claim]["minutes_left"])
+    return min(entries, key=lambda claim: entries[claim]["left_percent"])
 
 
 def runway_report(now: float) -> dict:
@@ -1964,31 +1994,27 @@ def runway_report(now: float) -> dict:
     spent = dict(RUNWAY_SPENT)
     runway_accumulate(members, seen, spent)  # current readings as the latest point
     base = next((sample for sample in RUNWAY_SAMPLES if sample[0] >= now - RUNWAY_WINDOW_S), None)
-    shares = device_shares(now)
-    report = {}
-    for (provider, family), group in members.items():
-        resets = [m[1] for m in group.values() if m[1] > now]
-        left = sum(w * (1 - u) for u, _, w, *_ in group.values())
-        entry = {"minutes_left": None, "next_reset": min(resets) if resets else None,
-                 "rate_per_hour": None, "left_percent": round(left * 100, 1), "accounts": len(group),
-                 "devices": shares.get((provider, family if provider == ANTHROPIC else None), {})}
-        if provider != ANTHROPIC:
-            entry.pop("accounts")
-            entry["window_minutes"] = next(iter(group.values()))[3]
-        if not group:
-            entry["note"] = "no quota readings yet"
-        elif base is None or now - base[0] < RUNWAY_MIN_SPAN_S or (provider, family) not in base[1]:
-            entry["note"] = "collecting: the burn rate needs 10 minutes of readings"
-        else:
-            rate = (spent[provider, family] - base[1][provider, family]) / (now - base[0])
-            entry["rate_per_hour"] = round(rate * 3600 * 100, 2)
-            if left <= 0:
-                entry["minutes_left"] = 0
-            elif rate > 0:
-                entry["minutes_left"] = round(left / rate / 60)
-            else:
-                entry["note"] = "no measurable burn in the last 30 minutes"
-        report.setdefault(provider, {})[family] = entry
+    usable = sum(1 for name in ACCOUNTS if routable(name))
+    report = {ANTHROPIC: {}}
+    for family, claims in CLAUDE_FAMILY_CLAIMS.items():
+        entries = {claim: runway_entry((ANTHROPIC, claim), members[ANTHROPIC, claim], spent, base, now)
+                   for claim in claims if (ANTHROPIC, claim) in members}
+        if not entries:
+            report[ANTHROPIC][family] = {"minutes_left": None, "next_reset": None, "rate_per_hour": None,
+                                         "left_percent": None, "claim": None, "claims": {}, "accounts": usable,
+                                         "devices": {}, "note": "no quota readings yet"}
+            continue
+        claim = binding_claim(entries)
+        # The 7d and 5h claims count every Claude request; 7d_oi only Fable ones.
+        families = [f for f, fc in CLAUDE_FAMILY_CLAIMS.items() if claim in fc] if claim != "7d_oi" else ["fable"]
+        report[ANTHROPIC][family] = entries[claim] | {
+            "claim": claim, "claims": entries, "accounts": len(members[ANTHROPIC, claim]),
+            "devices": device_shares(now, {(ANTHROPIC, f) for f in families})}
+    for (provider, limit), group in members.items():
+        if provider == ANTHROPIC:
+            continue
+        report.setdefault(provider, {})[limit] = runway_entry((provider, limit), group, spent, base, now) | {
+            "window_minutes": group[limit]["window_minutes"], "devices": device_shares(now, {(provider, None)})}
     return report
 
 

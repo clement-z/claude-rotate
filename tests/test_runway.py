@@ -66,6 +66,24 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((codex["minutes_left"], codex["next_reset"], codex["window_minutes"]),
                          (180, self.now + 2 * 86400, 10080))
 
+    def test_each_family_reports_its_binding_claim(self):
+        accounts = self.state["accounts"]
+        accounts["a"]["claims"].update({"7d_oi": reading(0.1, self.now + 86400), "5h": reading(0.5, self.now + 3 * 3600)})
+        accounts["b"]["claims"]["5h"] = reading(0.2, self.now + 3 * 3600)
+        R.record_runway(self.now)
+        self.set_util("a", "7d", 0.3)
+        self.set_util("a", "7d_oi", 0.12)
+        self.set_util("a", "5h", 0.7)
+        R.record_runway(self.now + 1200)
+        claude = R.runway_report(self.now + 1200)["anthropic"]
+        # 5h: 20 % in 20 minutes with 110 % left; 7d: 240 minutes; 7d_oi: 6 %/h with 88 % left.
+        self.assertEqual((claude["default"]["claim"], claude["default"]["minutes_left"]), ("5h", 110))
+        self.assertEqual(claude["default"]["next_reset"], self.now + 3 * 3600)
+        self.assertEqual(set(claude["default"]["claims"]), {"7d", "5h"})
+        self.assertEqual((claude["fable"]["claim"], claude["fable"]["minutes_left"]), ("7d", 240))
+        self.assertEqual(claude["fable"]["claims"]["7d_oi"]["minutes_left"], 880)
+        self.assertEqual(set(claude["fable"]["claims"]), {"7d_oi", "7d"})
+
     def test_a_new_window_counts_its_usage_and_a_rejected_token_leaves_the_pool(self):
         R.record_runway(self.now)
         self.set_util("b", "7d", 0.05, self.now + WEEK)  # b's week reset and it spent 5 % since
@@ -83,7 +101,7 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no measurable burn", report["anthropic"]["default"]["note"])
         self.state["accounts"] = {}
         report = R.runway_report(self.now + 1200)
-        self.assertEqual(report["anthropic"]["default"]["accounts"], 0)
+        self.assertEqual(report["anthropic"]["default"]["accounts"], 2)
         self.assertIn("no quota readings", report["anthropic"]["default"]["note"])
 
     def test_device_shares_follow_cost_within_the_window(self):
@@ -96,7 +114,10 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
                 R.note_burn(rec, self.now)
         R.RUNWAY_BURNS.appendleft((self.now - 2000, ("anthropic", "default"), "old", 50.0))
         report = R.runway_report(self.now)
-        self.assertEqual(report["anthropic"]["default"]["devices"], {"laptop": 0.75, "ci": 0.25})
+        # The default family binds on 7d, which every Claude request spends; Fable on 7d_oi.
+        self.assertEqual(report["anthropic"]["default"]["claim"], "7d")
+        self.assertEqual(report["anthropic"]["default"]["devices"], {"laptop": 0.5, "ci": 0.5})
+        self.assertEqual(report["anthropic"]["fable"]["claim"], "7d_oi")
         self.assertEqual(report["anthropic"]["fable"]["devices"], {"ci": 1.0})
         self.assertEqual(report["chatgpt"]["codex"]["devices"], {"laptop": 1.0})  # no cost: by request count
 
