@@ -3813,9 +3813,65 @@ def request_model(request: Request, body: bytes) -> str | None:
     return None
 
 
-def model_fields(data: dict, path: str):
-    """Objects whose model field selects an upstream model, in audit priority order."""
-    yield data
+# Number values are never used, and large integers exceed int()'s digit limit.
+REQUEST_JSON = json.JSONDecoder(parse_int=JsonNumber, parse_constant=invalid_json_constant)
+JSON_SPACE = json.decoder.WHITESPACE.match
+
+
+def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]], int]:
+    """Members of the JSON object starting at text[idx] as (key, value, start, end) in
+    document order, so a value can be replaced without re-encoding the rest, and the
+    index after the object."""
+    if text[idx:idx + 1] != "{":
+        raise ValueError("expected a JSON object")
+    members, idx = [], JSON_SPACE(text, idx + 1).end()
+    if text[idx:idx + 1] == "}":
+        return members, idx + 1
+    while True:
+        if text[idx:idx + 1] != '"':
+            raise ValueError("expected a JSON object key")
+        key, idx = json.decoder.scanstring(text, idx + 1)
+        idx = JSON_SPACE(text, idx).end()
+        if text[idx:idx + 1] != ":":
+            raise ValueError("expected ':' in a JSON object")
+        start = JSON_SPACE(text, idx + 1).end()
+        value, end = REQUEST_JSON.raw_decode(text, start)
+        members.append((key, value, start, end))
+        idx = JSON_SPACE(text, end).end()
+        if text[idx:idx + 1] == "}":
+            return members, idx + 1
+        if text[idx:idx + 1] != ",":
+            raise ValueError("expected ',' in a JSON object")
+        idx = JSON_SPACE(text, idx + 1).end()
+
+
+def json_items(text: str, idx: int) -> list[tuple[object, int]]:
+    """Elements of the JSON array starting at text[idx]: (value, start)."""
+    items, idx = [], JSON_SPACE(text, idx + 1).end()
+    if text[idx:idx + 1] == "]":
+        return items
+    while True:
+        value, end = REQUEST_JSON.raw_decode(text, idx)
+        items.append((value, idx))
+        idx = JSON_SPACE(text, end).end()
+        if text[idx:idx + 1] == "]":
+            return items
+        if text[idx:idx + 1] != ",":
+            raise ValueError("expected ',' in a JSON array")
+        idx = JSON_SPACE(text, idx + 1).end()
+
+
+def model_holders(text: str, path: str):
+    """Objects whose model field selects an upstream model, in audit priority order, as
+    member lists flagged when json.loads would keep them. Every copy of a duplicated
+    key is followed, so no copy keeps a variant slug."""
+    start = JSON_SPACE(text, 0).end()
+    if text[start:start + 1] != "{":
+        return
+    top, end = json_members(text, start)
+    if JSON_SPACE(text, end).end() != len(text):
+        raise ValueError("extra data after the JSON object")
+    yield top, True
     nested = ()
     if path == "/v1/realtime/client_secrets":
         nested = (("session",), ("session", "audio", "input", "transcription"))
@@ -3825,52 +3881,99 @@ def model_fields(data: dict, path: str):
         nested = (("input_audio_transcription",),)
     elif re.fullmatch(r"/v1/evals/[^/]+/runs", path):
         nested = (("data_source",),)
+
+    def descend(members, keys, kept):
+        last = {key: i for i, (key, *_) in enumerate(members)}
+        for i, (key, value, at, _) in enumerate(members):
+            if key == keys[0] and isinstance(value, dict):
+                inner, _ = json_members(text, at)
+                if len(keys) == 1:
+                    yield inner, kept and last[key] == i
+                else:
+                    yield from descend(inner, keys[1:], kept and last[key] == i)
+
     for keys in nested:
-        holder = data
-        for key in keys:
-            holder = holder.get(key) if isinstance(holder, dict) else None
-        if isinstance(holder, dict):
-            yield holder
-    if path == "/v1/responses" and isinstance(tools := data.get("tools"), list):
-        yield from (t for t in tools if isinstance(t, dict) and t.get("type") == "image_generation")
+        yield from descend(top, keys, True)
+    if path == "/v1/responses":
+        last = {key: i for i, (key, *_) in enumerate(top)}
+        for i, (key, value, at, _) in enumerate(top):
+            if key == "tools" and isinstance(value, list):
+                for tool, tool_at in json_items(text, at):
+                    if isinstance(tool, dict):
+                        members, _ = json_members(text, tool_at)
+                        types = [v for k, v, *_ in members if k == "type"]
+                        if types and types[-1] == "image_generation":
+                            yield members, last[key] == i
 
 
-def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool) -> tuple[bytes, dict]:
+def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: set):
+    """Replace variant slugs in the model selectors of a JSON body; every other byte
+    of a UTF-8 body is kept. Returns (payload or None, audited slug, its base)."""
+    encoding = json.detect_encoding(body)
+    text = body.decode(encoding, "surrogatepass")
+    model = primary_base = None
+    spans = []
+    for members, kept in model_holders(text, path):
+        models = [(value, start, end) for key, value, start, end in members if key == "model"]
+        for i, (slug, start, end) in enumerate(models):
+            if not isinstance(slug, str):
+                continue
+            variant = None if slug in collisions else variants.get(slug)
+            base = variant["base"] if variant else None
+            if kept and i == len(models) - 1 and model is None:
+                model, primary_base = slug, base
+            if base:
+                spans.append((start, end, base))
+    if not spans:
+        return None, model, primary_base
+    pieces, done = [], 0
+    for start, end, base in sorted(spans):
+        pieces += (text[done:start], json.encoder.encode_basestring(base))
+        done = end
+    pieces.append(text[done:])
+    # Lone surrogates come from escapes or a UTF-16/32 body; keep them valid JSON.
+    errors = "surrogatepass" if encoding == "utf-8" else "backslashreplace"
+    return "".join(pieces).encode("utf-8", errors), model, primary_base
+
+
+def variant_slug_named(body: bytes, aliases) -> bool:
+    """Whether a body that could not be parsed may name a variant; any Unicode escape
+    counts, since it could spell one."""
+    try:
+        text = body.decode(json.detect_encoding(body), "surrogatepass")
+    except ValueError:
+        return False
+    return any(json.encoder.encode_basestring(slug) in text for slug in aliases) or b"\\u" in body
+
+
+async def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool) -> tuple[bytes, dict]:
     if not isinstance(prov, providers.OpenAISiwc) or not prov.model_variants:
         model = request_model(request, body) if not codex or len(body) <= 65536 else None
         return body, {"model": model}
+    aliases = prov.model_variants.keys() - prov.model_collisions
     scratch = None
     if codex and len(body) > 65536:
         # Slugs are ASCII. UTF-16/32 and JSON Unicode escapes need a parse even
         # when the slug does not occur literally in the body.
-        aliases = prov.model_variants.keys() - prov.model_collisions
         if not aliases or (b"\x00" not in body[:4] and b"\\u" not in body
                            and not any(slug.encode() in body for slug in aliases)):
             return body, {"model": None}
         # Reserve scratch for the decoded JSON text (up to four bytes per char)
-        # and the serialized text and bytes, in addition to any held wire body.
+        # and the spliced text and bytes, in addition to any held wire body.
         scratch = LARGE_BODIES.take(6 * len(body), scratch=True)
     model = None
     if body:
+        args = (body, unquote(path), dict(prov.model_variants), set(prov.model_collisions))
         try:
-            data = load_model_json(body)
-            changed = False
-            primary_base = None
-            for holder in model_fields(data, unquote(path)) if isinstance(data, dict) else ():
-                slug = holder.get("model")
-                if not isinstance(slug, str):
-                    continue
-                variant = None if slug in prov.model_collisions else prov.model_variants.get(slug)
-                base = variant["base"] if variant else None
-                if model is None:
-                    model, primary_base = slug, base
-                if base:
-                    holder["model"] = base
-                    changed = True
-            if changed:
-                payload = encode_model_json(data, ensure_ascii=False)
+            # Parsing a large body in C still takes long enough to stall other streams.
+            payload, model, primary_base = (await asyncio.to_thread(rewrite_variant_models, *args)
+                                            if len(body) > 65536 else rewrite_variant_models(*args))
+            if payload is not None:
                 return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
-        except (ValueError, RecursionError):
+        except RecursionError:
+            if aliases and variant_slug_named(body, aliases):
+                raise HTTPException(status_code=413, detail="request JSON is nested too deeply to map its model")
+        except ValueError:
             pass
         finally:
             if scratch is not None:
@@ -3902,7 +4005,7 @@ def decode_provider_body(body: bytes, encoding: str, limit: int) -> bytes:
 async def prepare_provider_payload(prov, request: Request, path: str, body: bytes, limit: int, *, codex: bool):
     encoding = request_encoding(request)
     if encoding in ("", "identity"):
-        payload, model = provider_payload(prov, request, path, body, codex)
+        payload, model = await provider_payload(prov, request, path, body, codex)
         return payload, model, payload is not body
     media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     could_map = (body and isinstance(prov, providers.OpenAISiwc)
@@ -3913,7 +4016,7 @@ async def prepare_provider_payload(prov, request: Request, path: str, body: byte
     if encoding not in ("gzip", "deflate"):
         raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
     decoded = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
-    payload, model = provider_payload(prov, request, path, decoded, codex)
+    payload, model = await provider_payload(prov, request, path, decoded, codex)
     return (body, model, False) if payload is decoded else (payload, model, True)
 
 

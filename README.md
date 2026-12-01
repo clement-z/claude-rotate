@@ -756,8 +756,10 @@ Use unique slugs reserved for the gateway and set `base` to an upstream model.
 stay fixed as the upstream ceiling changes. If two variants of one base give
 the same usable window, the first configured variant is advertised. A base
 without a positive integer `max_context_window` or a nonblank `display_name`
-stays in the catalog without any variants. The gateway sends the base model
-in upstream JSON requests, preserves upstream response model names, and records
+stays in the catalog without any variants. In upstream JSON requests the gateway
+replaces the variant slug with the base model and keeps every other byte of the
+body. A request that may name a variant but nests too deeply to parse gets 413.
+The gateway preserves upstream response model names and records
 `model` and `model_variant` in the audit log. Usage totals group by base model,
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
 Configured aliases work with cached catalogs across restarts. If an upstream

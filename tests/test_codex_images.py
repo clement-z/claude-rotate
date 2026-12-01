@@ -988,6 +988,34 @@ async def variant_numbers():
           == b'{"model":"gpt-6.2-astra",' + field + b"}")
 
 
+async def variant_request_bytes():
+    alias, base = b'"gpt-6.2-astra-600k"', b'"gpt-6.2-astra"'
+    bodies = (
+        ("responses", b'{ "input" : [ {"text": "caf\\u00e9 \xc3\xa9 \\/"}, 1.50, -0E+2 ] ,\n "model" :'
+         + alias + b' , "tools":[{"model":' + alias + b',"type":"image_generation"},{"type":"x","model":'
+         + alias + b'}],"metadata":{"model":' + alias + b'} }\n'),
+        ("responses", b'{"model":' + alias + b',"input":"first","model":' + alias + b'}'),
+        ("realtime/client_secrets", b'{"session" :{ "audio":{"input":{"transcription":{"model":' + alias
+         + b'}}}, "model":' + alias + b'},"model":null}'),
+    )
+    for route, body in bodies:
+        expected = (body.replace(alias, base, body.count(alias) - 2) if b'"x"' in body
+                    else body.replace(alias, base))
+        with patch.object(R, "encode_model_json", wraps=R.encode_model_json) as encode:
+            r, new = await call("POST", f"/openai/v1/{route}", content=body)
+        check(f"{route}: a variant request keeps every byte except the replaced model values",
+              r.status_code == 200 and siwc["openai"].calls[-1].content == expected and not encode.called
+              and one(new).get("model_variant") == "gpt-6.2-astra-600k")
+    deep = b'{"model":' + alias + b',"input":' + b"[" * 100000 + b"]" * 100000 + b"}"
+    r, _ = await call("POST", "/openai/v1/responses", content=deep)
+    check("a variant request nested too deeply to parse is refused, not sent with the variant slug",
+          r.status_code == 413 and siwc["openai"].calls[-1].content != deep)
+    deep = b'{"model":' + base + b',"input":' + b"[" * 100000 + b"]" * 100000 + b"}"
+    r, _ = await call("POST", "/openai/v1/responses", content=deep)
+    check("a deeply nested request without a variant still reaches upstream unchanged",
+          r.status_code == 200 and siwc["openai"].calls[-1].content == deep)
+
+
 async def variant_catalog_head():
     headers = {"etag": '"upstream"', "content-length": "7000", "last-modified": "Sun, 29 Nov 2026 00:00:00 GMT",
                "content-digest": "digest", "content-type": "application/json"}
@@ -1027,7 +1055,7 @@ async def large_variant_payloads():
     padding = "A" * 70000
     for path in ("images/edits", "alpha/search"):
         untouched = js({"model": "gpt-image-2", "input": padding})
-        with patch.object(R, "load_model_json", side_effect=AssertionError("unneeded full parse")):
+        with patch.object(R, "rewrite_variant_models", side_effect=AssertionError("unneeded full parse")):
             r, _ = await call("POST", f"/openai/v1/{path}", content=untouched)
         check(f"{path}: a large body without aliases skips the JSON rewrite path",
               r.status_code == 200 and backend.calls[-1].content == untouched)
@@ -1078,6 +1106,7 @@ async def main():
     await catalog_size_limit()
     await nested_variants()
     await variant_numbers()
+    await variant_request_bytes()
     await variant_catalog_head()
     await variant_etag()
     await large_variant_payloads()
