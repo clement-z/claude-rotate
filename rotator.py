@@ -3678,8 +3678,8 @@ class LargeBodies:
     def __init__(self):
         self.held = 0
 
-    def take(self, size: int) -> Hold:
-        if size <= MAX_REQUEST_BYTES:
+    def take(self, size: int, *, scratch=False) -> Hold:
+        if not scratch and size <= MAX_REQUEST_BYTES:
             return Hold(lambda: None)
         if self.held + size > MAX_IMAGE_BYTES_IN_FLIGHT:
             raise HTTPException(status_code=503, headers={"Retry-After": "5"},
@@ -3757,6 +3757,17 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
     if not isinstance(prov, providers.OpenAISiwc) or not prov.model_variants:
         model = request_model(request, body) if not codex or len(body) <= 65536 else None
         return body, {"model": model}
+    scratch = None
+    if codex and len(body) > 65536:
+        # Slugs are ASCII. UTF-16/32 and JSON Unicode escapes need a parse even
+        # when the slug does not occur literally in the body.
+        aliases = prov.active_model_variants.keys() - prov.model_collisions
+        if not aliases or (b"\x00" not in body[:4] and b"\\u" not in body
+                           and not any(slug.encode() in body for slug in aliases)):
+            return body, {"model": None}
+        # Reserve scratch for the decoded JSON text (up to four bytes per char)
+        # and the serialized text and bytes, in addition to any held wire body.
+        scratch = LARGE_BODIES.take(6 * len(body), scratch=True)
     model = None
     if body:
         try:
@@ -3779,6 +3790,9 @@ def provider_payload(prov, request: Request, path: str, body: bytes, codex: bool
                 return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
         except (ValueError, RecursionError):
             pass
+        finally:
+            if scratch is not None:
+                scratch.release()
     return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
 
 

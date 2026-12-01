@@ -943,6 +943,28 @@ async def variant_etag():
               r.status_code == 200 and r.headers.get("x-models-etag") == expected and r.content == b"data: [DONE]\n\n")
 
 
+async def large_variant_payloads():
+    padding = "A" * 70000
+    for path in ("images/edits", "alpha/search"):
+        untouched = js({"model": "gpt-image-2", "input": padding})
+        with patch.object(R, "load_model_json", side_effect=AssertionError("unneeded full parse")):
+            r, _ = await call("POST", f"/openai/v1/{path}", content=untouched)
+        check(f"{path}: a large body without aliases skips the JSON rewrite path",
+              r.status_code == 200 and backend.calls[-1].content == untouched)
+        alias = js({"model": "gpt-6.2-astra-600k", "input": padding})
+        before = len(backend.calls)
+        with patch.object(R, "MAX_IMAGE_BYTES_IN_FLIGHT", len(alias)):
+            r, _ = await call("POST", f"/openai/v1/{path}", content=alias)
+        check(f"{path}: large variant rewrites need room for their temporary copies",
+              r.status_code == 503 and r.headers.get("retry-after") == "5"
+              and len(backend.calls) == before and R.LARGE_BODIES.held == 0)
+        escaped = alias.replace(b"gpt-6.2-", rb"gpt-\u0036.2-")
+        r, _ = await call("POST", f"/openai/v1/{path}", content=escaped)
+        check(f"{path}: escaped aliases in large requests still map",
+              r.status_code == 200 and json.loads(backend.calls[-1].content)["model"] == "gpt-6.2-astra"
+              and R.LARGE_BODIES.held == 0)
+
+
 async def main():
     global C
     now = time.time()
@@ -959,6 +981,7 @@ async def main():
     await variant_numbers()
     await variant_catalog_head()
     await variant_etag()
+    await large_variant_payloads()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
