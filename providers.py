@@ -62,7 +62,7 @@ IMAGE_PATHS = {"/v1/images/generations": "/images/generations", "/v1/images/edit
 SEARCH_ENDPOINT = "/alpha/search"
 SEARCH_PATH = "/v1" + SEARCH_ENDPOINT
 # The gateway adds the login's bearer and account id.
-CODEX_HEADERS = ("content-type", "originator", "user-agent")
+CODEX_HEADERS = ("content-type", "content-encoding", "originator", "user-agent")
 IMAGE_HEADERS = CODEX_HEADERS + ("x-codex-image-turn-id",)
 SEARCH_HEADERS = CODEX_HEADERS + ("x-codex-turn-metadata", "accept")
 # Refresh refusals Codex treats as permanent for its login (and any 401).

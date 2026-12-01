@@ -3899,6 +3899,24 @@ def decode_provider_body(body: bytes, encoding: str, limit: int) -> bytes:
     return decoded
 
 
+async def prepare_provider_payload(prov, request: Request, path: str, body: bytes, limit: int, *, codex: bool):
+    encoding = request_encoding(request)
+    if encoding in ("", "identity"):
+        payload, model = provider_payload(prov, request, path, body, codex)
+        return payload, model, payload is not body
+    media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    could_map = (body and isinstance(prov, providers.OpenAISiwc)
+                 and prov.model_variants.keys() - prov.model_collisions
+                 and (media in ("", "application/json") or media.endswith("+json")))
+    if not could_map:
+        return body, {"model": None}, False
+    if encoding not in ("gzip", "deflate"):
+        raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
+    decoded = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
+    payload, model = provider_payload(prov, request, path, decoded, codex)
+    return (body, model, False) if payload is decoded else (payload, model, True)
+
+
 async def provider_proxy(request: Request, prov):
     """A plain forward to another provider: its own client and credential, the device
     key stripped, no pacing or rotation, so its 429s never touch a Claude account."""
@@ -3916,29 +3934,25 @@ async def provider_proxy(request: Request, prov):
                          and httpx.URL(prov.upstream).raw_path.strip(b"/") != b"")
     search = request.method == "POST" and path == providers.SEARCH_PATH
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
-    encoding = ""
-    if isinstance(prov, providers.OpenAISiwc):
-        encoding = request_encoding(request)
-        if encoding not in ("", "identity", "gzip", "deflate"):
-            raise HTTPException(status_code=415, detail=f"unsupported Content-Encoding: {encoding}")
     body = await bounded_body(request, limit)
-    if encoding in ("gzip", "deflate"):
-        body = await asyncio.to_thread(decode_provider_body, body, encoding, limit)
     if search and images:
-        body, model = provider_payload(prov, request, path, body, codex=True)
-        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse)
+        body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
+        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
+                                 body_changed=changed)
     endpoint = None
     if images and request.method == "POST":
         endpoint = providers.IMAGE_PATHS.get(path)
     hold = LARGE_BODIES.take(len(body))
     streaming = False
     try:
-        before_rewrite = body
-        body, model = provider_payload(prov, request, path, body, codex=endpoint is not None)
-        changed = body is not before_rewrite or encoding in ("gzip", "deflate")
-        del before_rewrite
+        wire_size = len(body)
+        body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=endpoint is not None)
+        if len(body) > wire_size:
+            hold.release()
+            hold = LARGE_BODIES.take(len(body))
         if endpoint:
-            response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold)
+            response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold,
+                                         body_changed=changed)
         else:
             response = await forward(request, prov, device, path, body, model, hold, refuse, body_changed=changed)
         streaming = isinstance(response, StreamingResponse)
@@ -3999,10 +4013,8 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     """The provider's own route: its upstream and its credential."""
     fwd = forward_headers(request)
     fwd.pop("authorization", None)
-    if isinstance(prov, providers.OpenAISiwc):
-        fwd.pop("content-encoding", None)
     if body_changed:
-        for name in REPRESENTATION_DIGESTS:
+        for name in ("content-encoding", *REPRESENTATION_DIGESTS):
             fwd.pop(name, None)
     variant_catalog = (isinstance(prov, providers.OpenAISiwc) and bool(prov.model_variants)
                        and request.method in ("GET", "HEAD") and path == "/v1/models")
@@ -4151,7 +4163,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
 
 
 async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: str, body: bytes,
-                      model: dict, refuse, hold: Hold | None = None):
+                      model: dict, refuse, hold: Hold | None = None, *, body_changed=False):
     """Forward to the ChatGPT backend with the Codex login."""
     login = prov.images
     search = endpoint == providers.SEARCH_ENDPOINT
@@ -4179,9 +4191,10 @@ async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: 
                 if slot is None:
                     return unavailable(429, f"{IMAGE_LINE_MAX} image requests are already waiting; retry later",
                                        "rate_limit_error")
-            upstream, retries, notes = await login.send(
-                "POST", providers.codex_url(endpoint), providers.codex_headers(forward_headers(request), search),
-                body, alive)
+            fwd = providers.codex_headers(forward_headers(request), search)
+            if body_changed:
+                fwd.pop("content-encoding", None)
+            upstream, retries, notes = await login.send("POST", providers.codex_url(endpoint), fwd, body, alive)
         except providers.ClientGone:
             finish(status=499)
             raise HTTPException(status_code=499, detail="client disconnected")

@@ -916,6 +916,23 @@ async def compressed_variants():
             check(f"{encoding}: invalid or over-limit body returns {status} before forwarding",
                   r.status_code == status and len(siwc["openai"].calls) == n
                   and (status != 415 or encoding in r.json()["detail"]))
+    with patch.object(R, "MAX_REQUEST_BYTES", 128):
+        for encoding, wire in (("zstd", b"opaque"), ("gzip", gzip.compress(data + b" " * 500))):
+            r, _ = await call("POST", "/plain/v1/responses", content=wire, headers={"content-encoding": encoding})
+            sent = siwc["plain"].calls[-1]
+            check("a provider with variants disabled forwards compressed bytes and encoding as received",
+                  r.status_code == 200 and sent.content == wire and sent.headers["content-encoding"] == encoding)
+    r, _ = await call("POST", "/openai/v1/images/edits", content=b"opaque multipart", headers={
+        "content-encoding": "zstd", "content-type": "multipart/form-data; boundary=sample"})
+    check("opaque non-JSON requests preserve content encoding through the image proxy",
+          r.status_code == 200 and backend.calls[-1].content == b"opaque multipart"
+          and backend.calls[-1].headers["content-encoding"] == "zstd")
+    wire = gzip.compress(js({"model": base}))
+    r, new = await call("POST", "/openai/v1/responses", content=wire, headers={"content-encoding": "gzip"})
+    sent = siwc["openai"].calls[-1]
+    check("compressed JSON with no alias keeps the original wire representation",
+          r.status_code == 200 and sent.content == wire and sent.headers["content-encoding"] == "gzip"
+          and one(new).get("model") == base)
 
 
 async def catalog_size_limit():
