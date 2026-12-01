@@ -143,7 +143,7 @@ def record_start_error(root, exc):
         print(f"warning: could not save startup error ({type(error).__name__})", file=sys.stderr)
 
 
-def check_unit_config():
+def check_unit_config(incomplete=False):
     root = Path(__file__).resolve().parent.parent
     manager = "org.freedesktop.systemd1"
 
@@ -174,13 +174,14 @@ def check_unit_config():
             return subprocess.call(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                                     "--uid=claude-rotate", f"--working-directory={root}",
                                     "--property=RuntimeMaxSec=30s", *["--property=" + p for p in properties],
-                                    sys.executable, "-B", str(root / "rotator.py"), "--check-config"])
+                                    sys.executable, "-B", str(root / "rotator.py"), "--check-config",
+                                    *(["--incomplete"] if incomplete else [])])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         print("could not check the effective systemd service environment", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-unit"]:
-        sys.exit(check_unit_config())
+    if sys.argv[1:] in (["--check-unit"], ["--check-unit", "--incomplete"]):
+        sys.exit(check_unit_config(incomplete=sys.argv[2:] == ["--incomplete"]))
     asyncio.run(run())

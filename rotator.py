@@ -130,6 +130,11 @@ class PrivateResponseHeaders:
         await self.app(scope, receive, send_private if scope["type"] == "http" else send)
 
 
+# install.sh checks a configuration that still needs setup (no usable account yet) this way.
+CHECK_ARGS = sys.argv[1:] if __name__ == "__main__" else []
+CHECK_INCOMPLETE = CHECK_ARGS == ["--check-config", "--incomplete"]
+
+
 def load_config() -> dict:
     try:
         cfg = json.loads(CONFIG_PATH.read_text())
@@ -197,7 +202,7 @@ def load_config() -> dict:
             loaded.append(acct)
         else:
             print(f"warning: skipping account with empty {field}", file=sys.stderr)
-    if not loaded:
+    if not loaded and not CHECK_INCOMPLETE:
         raise SystemExit("no accounts with tokens configured — check accounts[].token_file or run ./setup.sh add-account <name>")
     cfg["accounts"], cfg["configured_accounts"], cfg["account_pins"] = loaded, configured, pins
     return cfg
@@ -348,7 +353,7 @@ if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "l
                      "address a client could send Tailscale-User-Login itself and skip the key")
 
 ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
-if __name__ == "__main__" and sys.argv[1:] == ["--check-config"]:
+if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
     # Build the provider objects too, so checks in their constructors run. Construction
     # only reads token and credential files; it opens no connection and writes nothing.
     check_device_grants(providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent))

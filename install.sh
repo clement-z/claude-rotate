@@ -207,9 +207,12 @@ case "$init_rc" in
     0|3) ;;
     *) die "configuration check failed (exit $init_rc); fix $ETC/config.json and rerun" ;;
 esac
-if [ "$init_rc" -eq 3 ] && [ -n "$current_target" ]; then
-    die "configuration needs setup; leaving the current release in place"
+# Activation stops a service whose configuration needs setup; never do that to a running one.
+if [ "$init_rc" -eq 3 ] && [ -n "$current_target" ] && systemctl is-active --quiet claude-rotate.service; then
+    die "configuration needs setup; leaving the running release in place"
 fi
+check_args=()
+[ "$init_rc" -eq 0 ] || check_args=(--incomplete)
 
 # --- rollback record -----------------------------------------------------------------------
 # The release and unit that ran before an upgrade, kept until an activation succeeds,
@@ -283,8 +286,8 @@ else
 fi
 
 # Reload the candidate unit so the check sees its effective environment and drop-ins.
-if ! systemctl daemon-reload || { [ "$init_rc" -eq 0 ] && ! "$release/.venv/bin/python" -IB \
-        "$release/deploy/systemd_runner.py" --check-unit; }; then
+if ! systemctl daemon-reload || ! "$release/.venv/bin/python" -IB \
+        "$release/deploy/systemd_runner.py" --check-unit ${check_args[@]+"${check_args[@]}"}; then
     if [ -n "$undo_unit" ]; then
         install -o root -g root -m 0644 -- "$undo_unit" "$UNIT"
         rm -f -- "$undo_unit"
@@ -342,7 +345,7 @@ case "$activate_rc" in
         say "installed and running. Check with: sudo claude-rotate-admin status"
         ;;
     3)
-        rm -f -- "$ROLLBACK" "$ROLLBACK_UNIT"
+        # The new release has not run yet: keep any rollback record until it does.
         say "installed: setup needed. Next:"
         echo "  sudo claude-rotate-admin add-token acct-1     # paste the output of: claude setup-token"
         echo "  sudo claude-rotate-admin add-user alice-laptop"

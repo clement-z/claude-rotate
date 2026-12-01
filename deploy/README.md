@@ -29,9 +29,10 @@ its unit in `/opt/claude-rotate/rollback` and `rollback.service`, reloads the ne
 unit, and checks the configuration as the service user with the unit's
 environment, including drop-ins. Once the check passes, it installs the admin
 command, switches `current` atomically, verifies the unit, and activates the
-release. An incomplete configuration leaves an existing release in place. On
-a first install, the unit is left disabled and stopped and the script prints
-`installed: setup needed`.
+release. A configuration that still needs setup (no usable account yet) gets
+the same check without the account requirement. If the service is running, the
+installer leaves that release in place; otherwise it switches, leaves the unit
+disabled and stopped, and prints `installed: setup needed`, as on a first install.
 
 The release marker `.claude-rotate-release` identifies directories the installer
 built; `.claude-rotate-building` marks a build in progress. The active release is

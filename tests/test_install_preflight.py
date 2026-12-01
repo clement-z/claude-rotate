@@ -82,10 +82,11 @@ def upgrade_case(name, *, problem):
         unit = f.prefix / "etc/systemd/system/claude-rotate.service"
         old_unit = UNIT_LINE + "# previous unit\n"
         unit.write_text(old_unit)
-        if problem != "missing-token":
+        missing_token = problem.startswith("missing-token")
+        if not missing_token:
             (f.etc / "fake-account").write_text("fake")
         f.config.write_text(json.dumps({
-            "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if problem == "config" else 1}],
+            "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if problem in ("config", "missing-token-config") else 1}],
             "devices": {"fixture": "fake-device"},
         }))
         if problem == "drop-in":
@@ -159,7 +160,7 @@ os.execve(arg, [arg, *args], env)
 """)
         (f.bin / "busctl").chmod(0o700)
         (f.bin / "systemd-run").chmod(0o700)
-        f.set_active(problem != "missing-token")
+        f.set_active(problem not in ("missing-token", "missing-token-config"))
         (f.fake / "fail-start").touch()
         if problem == "interrupted":
             mv = f.bin / "mv"
@@ -173,11 +174,18 @@ os.execve(arg, [arg, *args], env)
             mv.unlink()
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
                            capture_output=True, timeout=30)
-        if problem != "missing-token":
+        if problem != "missing-token-running":
             assert (f.fake / "check-current").read_text().strip() == str(previous)
         errors = {"config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
-                  "missing-token": "configuration needs setup"}
-        if problem in errors:
+                  "missing-token-running": "leaving the running release in place",
+                  "missing-token-config": "weight must be a number > 0"}
+        if problem == "missing-token":
+            # A stopped install that still needs setup upgrades like a first install.
+            assert r.returncode == 0 and "setup needed" in r.stdout, r
+            assert current.resolve() == release and unit.read_text() != old_unit
+            assert not any(line.startswith(("start", "restart")) for line in f.calls()), f.calls()
+            assert (opt / "rollback").exists()
+        elif problem in errors:
             assert r.returncode == 1 and errors[problem].lower() in r.stderr.lower(), r
             assert current.resolve() == previous and unit.read_text() == old_unit
             assert not any(line.startswith(("start", "restart")) for line in f.calls()), f.calls()
@@ -257,7 +265,9 @@ def main():
     upgrade_case("failed start prints a rollback to the saved release and unit", problem="startup")
     upgrade_case("an invalid effective drop-in aborts the upgrade", problem="drop-in")
     upgrade_case("a retry after an interrupted wrapper install retains the rollback unit", problem="interrupted")
-    upgrade_case("stopped installations with missing tokens keep their current release", problem="missing-token")
+    upgrade_case("a stopped installation that needs setup is checked and upgraded", problem="missing-token")
+    upgrade_case("a running installation that needs setup keeps its release", problem="missing-token-running")
+    upgrade_case("a config error still blocks an upgrade that needs setup", problem="missing-token-config")
     print("install preflight checks passed")
 
 
