@@ -1363,6 +1363,9 @@ async def refresh_loop() -> None:
 WEBHOOK_POLL_S = 30
 WEBHOOK_MIN_INTERVAL_S = 60
 WEBHOOK_TIMEOUT_S = 5
+# Two provider maintenance cycles: a stored access token that expired while the gateway
+# was down reads unavailable until maintain_loop refreshes it.
+WEBHOOK_STARTUP_GRACE_S = 120
 STORAGE_ALERT_QUIET_S = 300
 
 
@@ -1444,6 +1447,7 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
 
 async def webhook_loop() -> None:
     opened, attempts = {}, {}
+    await asyncio.sleep(WEBHOOK_STARTUP_GRACE_S)
     async with httpx.AsyncClient(trust_env=False) as client:
         while True:
             try:

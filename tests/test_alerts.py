@@ -235,6 +235,35 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"account a", body)
                 self.assertNotIn(receiver.url, logs.getvalue())
 
+    async def test_first_evaluation_waits_for_provider_maintenance(self):
+        events = []
+
+        async def sleep(seconds):
+            events.append(("sleep", seconds))
+            if len(events) > 2:
+                raise asyncio.CancelledError
+
+        async def deliver(*_):
+            events.append(("deliver",))
+
+        class Client:  # A real client would import anyio's backend while sleep is patched.
+            def __init__(self, **_):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+        with patch.object(R, "deliver_webhook_alerts", deliver), patch.object(R.httpx, "AsyncClient", Client), \
+                patch.object(R.asyncio, "sleep", sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await R.webhook_loop()
+        self.assertEqual(events[0], ("sleep", R.WEBHOOK_STARTUP_GRACE_S))
+        self.assertGreaterEqual(R.WEBHOOK_STARTUP_GRACE_S, 120)
+        self.assertEqual(events[1], ("deliver",))
+
     def test_gateway_validates_webhook_before_opening_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

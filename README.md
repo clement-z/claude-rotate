@@ -1098,7 +1098,8 @@ Omit `events` to receive all six signals.
   successful or 429 inference or probe answers lack a valid per-window quota
   header. The default is five.
 
-The evaluator checks every 30 seconds. It sends one `active` notification and
+The evaluator checks every 30 seconds, starting two minutes after the gateway
+starts so that providers have refreshed expired access tokens. It sends one `active` notification and
 one `cleared` notification per condition, at least 60 seconds apart. It retries
 failed deliveries, coalesces quick transitions, and reports active conditions
 again after a gateway restart.
