@@ -1066,7 +1066,8 @@ def usage_of(event, *, claude=False, charged=False) -> dict | None:
     if claude or ("prompt_tokens" not in usage and "input_tokens_details" not in usage and (
             "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage or "cache_creation" in usage
             or str(event.get("type", "")).startswith("message_"))):
-        return claude_usage(usage) | charge
+        counts = claude_usage(usage)
+        return counts | charge if counts is not None else charge or None
     prompt = usage.get("input_tokens", usage.get("prompt_tokens"))
     output = usage.get("output_tokens", usage.get("completion_tokens"))
     if type(prompt) is not int and type(output) is not int:

@@ -56,6 +56,13 @@ def answer(req):
     seen.append(req)
     if req.headers.get("x-mock-connect-error"):
         raise httpx.ConnectError("mock connection failure", request=req)
+    if req.headers.get("x-mock-empty-usage") == "buffered":
+        return httpx.Response(200, json={"usage": {}})
+    if req.headers.get("x-mock-empty-usage") == "streamed":
+        events = [{"type": "message_start", "message": {"usage": {}}},
+                  {"type": "message_delta", "usage": {"output_tokens": 500}}]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content="".join(f"data: {json.dumps(e)}\n\n" for e in events))
     status = statuses.pop(0) if statuses else 200
     if req.url.host == "api.anthropic.com":
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
@@ -153,6 +160,16 @@ async def main():
         row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
         assert row["api_key_set"] == "gpt-paid"
         assert sum(day["openai"]["requests"] for day in R.ROLLUP["providers"].values()) == 1
+        response = await client.post("/v1/messages", content=body,
+                                     headers=headers | {"x-mock-empty-usage": "buffered"})
+        assert response.status_code == 200 and response.json() == {"usage": {}}
+        row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+        assert row["api_key"] == "primary" and row["usage"] is None
+        response = await client.post("/v1/messages", content=body, headers={
+            "authorization": "Bearer fake-other-key", "x-mock-empty-usage": "streamed"})
+        assert response.status_code == 200 and "message_delta" in response.text
+        row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+        assert row["account"] == "sub" and row["usage"]["output_tokens"] == 500
 
 
 def validate_startup():
