@@ -22,7 +22,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         patches = patch.multiple(R, STATE=state, ACCOUNTS={"a": {"token": "fake"}}, PROVIDERS={},
                                  DEVICE_BY_KEY={"fake-key": "device"}, DEVICE_GRANTS={},
                                  DEVICE_PIN_OVERRIDES={}, save_state=Mock(), REFRESH_IDLE_S=1800,
-                                 _REFRESH_TRIED={}, _CONFIRM_TRIED={}, PROBE_TIMEOUT_S=0.1,
+                                 _REFRESH_TRIED={}, _CONFIRM_NEXT={}, PROBE_TIMEOUT_S=0.1,
                                  AUDIT_PATH=Path(scratch.name) / "audit.jsonl")
         patches.start()
         self.addCleanup(patches.stop)
@@ -74,6 +74,35 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             while "a" in R._PROBING_ACCOUNTS:
                 await asyncio.sleep(0)
             self.assertTrue(R.STATE["accounts"]["a"]["auth_failed"])
+
+    async def test_an_answered_confirmation_waits_the_normal_interval(self):
+        R.STATE["accounts"]["a"] = {"auth_failures": 2}
+        now = time.time()
+        probes = 0
+
+        async def upstream(req):
+            nonlocal probes
+            if json.loads(req.content)["model"] == R.REFRESH_MODEL:
+                probes += 1
+                return httpx.Response(200, json={})
+            return httpx.Response(401, json={})  # e.g. a client without the oauth beta
+
+        async def infer_and_settle():
+            self.assertEqual((await self.infer()).status_code, 401)
+            await asyncio.gather(*R._CONFIRM_TASKS.values())
+
+        self.upstream(upstream)
+        with patch.object(R.time, "time", return_value=now) as clock:
+            await infer_and_settle()
+            self.assertEqual(probes, 1)
+            clock.return_value = now + 10
+            for _ in range(3):
+                await infer_and_settle()
+            await R.refresh_idle_accounts()
+            self.assertEqual(probes, 1, "no second confirmation within the normal interval")
+            clock.return_value = now + R.AUTH_PROBE_S + 10
+            await infer_and_settle()
+            self.assertEqual(probes, 2)
 
     async def test_ordinary_idle_refresh_can_outlast_the_auth_deadline(self):
         async def upstream(_):

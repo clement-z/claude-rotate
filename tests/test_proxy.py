@@ -48,7 +48,7 @@ def fresh_state(active="a", accounts=None):
     R.STATE = {"active_account": active, "accounts": accounts or {}, "events": [],
                "last_switch_ts": 0}
     R.LAST_BLOCKED_ACCOUNT.clear()
-    R._CONFIRM_TRIED.clear()
+    R._CONFIRM_NEXT.clear()
     R.LATEST_RATELIMITS.clear()
     R.RATELIMIT_HEADERS_DIRTY = False
     R.AUDIT_PATH.write_text("")

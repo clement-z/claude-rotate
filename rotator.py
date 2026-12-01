@@ -1300,12 +1300,12 @@ REFRESH_MODEL = "claude-haiku-4-5"
 REFRESH_BODY = json.dumps({"model": REFRESH_MODEL, "max_tokens": 1,
                            "messages": [{"role": "user", "content": "."}]}).encode()
 _REFRESH_TRIED: dict = {}
-_CONFIRM_TRIED: dict = {}
+_CONFIRM_NEXT: dict = {}  # account -> earliest time for its next auth confirmation
 _CONFIRM_TASKS: dict[str, asyncio.Task] = {}
 _PROBING_ACCOUNTS: set[str] = set()
 PROBE_TIMEOUT_S = 5  # auth probes: a client's 401 confirmation should not wait long
 REFRESH_PROBE_TIMEOUT_S = 60  # ordinary idle refreshes: well below the client's 600 s read timeout
-CONFIRM_RETRY_S = 5
+CONFIRM_RETRY_S = 5  # after a confirmation that got no answer; one that answered waits AUTH_PROBE_S
 
 
 async def probe_account(name: str, *, confirm: bool = False) -> None:
@@ -1315,9 +1315,9 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
     info = STATE["accounts"].get(name, {})
     if confirm:
         if (info.get("auth_failed") or info.get("auth_failures", 0) < 3
-                or started_at - _CONFIRM_TRIED.get(name, 0) < CONFIRM_RETRY_S):
+                or started_at < _CONFIRM_NEXT.get(name, 0)):
             return
-        _CONFIRM_TRIED[name] = started_at
+        _CONFIRM_NEXT[name] = started_at + CONFIRM_RETRY_S  # until it answers
     _PROBING_ACCOUNTS.add(name)
     _REFRESH_TRIED[name] = started_at
     try:
@@ -1327,6 +1327,10 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
             "content-type": "application/json"})
         deadline = PROBE_TIMEOUT_S if confirm or info.get("auth_failed") else REFRESH_PROBE_TIMEOUT_S
         r = await asyncio.wait_for(client.send(request, stream=True), deadline)
+        if confirm:
+            # It answered: a client whose own requests keep failing must not drive a
+            # confirmation every few seconds.
+            _CONFIRM_NEXT[name] = started_at + AUTH_PROBE_S
         try:
             await note_response(name, r.headers, r.status_code, family=None, policy="observe",
                                 model=REFRESH_MODEL, path="/v1/messages", received_at=time.time(),
@@ -1342,7 +1346,7 @@ async def probe_account(name: str, *, confirm: bool = False) -> None:
 def queue_auth_confirmation(name: str) -> None:
     info = STATE["accounts"].get(name, {})
     if (info.get("auth_failed") or info.get("auth_failures", 0) < 3 or name in _CONFIRM_TASKS
-            or name in _PROBING_ACCOUNTS or time.time() - _CONFIRM_TRIED.get(name, 0) < CONFIRM_RETRY_S):
+            or name in _PROBING_ACCOUNTS or time.time() < _CONFIRM_NEXT.get(name, 0)):
         return
 
     def done(task: asyncio.Task) -> None:
@@ -1364,11 +1368,14 @@ async def refresh_idle_accounts() -> None:
         now = time.time()
         info = STATE["accounts"].get(name, {})
         confirming = not info.get("auth_failed") and info.get("auth_failures", 0) >= 3
-        interval = CONFIRM_RETRY_S if confirming else AUTH_PROBE_S if info.get("auth_failed") else REFRESH_IDLE_S
-        last = _REFRESH_TRIED.get(name, 0)
         if confirming:
-            last = _CONFIRM_TRIED.get(name, 0)
-        elif not info.get("auth_failed"):
+            if disabled(name) or now < _CONFIRM_NEXT.get(name, 0):
+                continue
+            probes.append(probe_account(name, confirm=True))
+            continue
+        interval = AUTH_PROBE_S if info.get("auth_failed") else REFRESH_IDLE_S
+        last = _REFRESH_TRIED.get(name, 0)
+        if not info.get("auth_failed"):
             last = max(last, info.get("last_seen", 0))
         if disabled(name) or not interval or now - last < interval:
             continue
