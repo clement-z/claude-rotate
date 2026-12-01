@@ -884,6 +884,43 @@ def test_api_key_admin(f):
     assert f.run("remove-api-key", "router", "route").returncode == 0
 
 
+def test_key_write_recovery(f):
+    script = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+
+main = runpy.run_path(sys.argv[1])["main"]
+failure = PermissionError("injected API key update failure")
+if sys.argv[2] == "config":
+    with patch.dict(main.__globals__, write_config=lambda *_: (_ for _ in ()).throw(failure)):
+        sys.exit(main(sys.argv[3:]))
+original = Path.unlink
+def unlink(path, *args, **kwargs):
+    if path.name == "api-key.recover.token":
+        raise failure
+    return original(path, *args, **kwargs)
+with patch.object(Path, "unlink", unlink):
+    sys.exit(main(sys.argv[3:]))
+"""
+    def fail(boundary, *args, input=None):
+        return subprocess.run([sys.executable, "-c", script, str(ADMIN), boundary, *args],
+                              env=f.env, input=input, text=True, capture_output=True, timeout=15)
+
+    add = ("add-api-key", "recover", "recover", "--provider", "anthropic")
+    remove = ("remove-api-key", "recover", "recover")
+    path = f.tokens / "api-key.recover.token"
+    secret = "fake-recovery-test-secret"
+    result = fail("config", *add, input=secret)
+    assert result.returncode == 1 and "injected" in result.stderr
+    assert path.is_file() and "recover" not in f.cfg()["api_key_sets"]
+    assert f.run(*add, input=secret).returncode == 0
+    result = fail("unlink", *remove)
+    assert result.returncode == 1 and "injected" in result.stderr
+    assert path.is_file() and "recover" not in f.cfg()["api_key_sets"]
+    assert f.run(*remove).returncode == 0 and not path.exists()
+
+
 def main():
     f = Fixture()
     order = ["test_init_creates_empty_config_and_modes", "test_invalid_names_do_nothing",
@@ -895,7 +932,8 @@ def main():
              "test_ratelimits_live_offline_and_rotated",
              "test_rotate_rejections_do_not_mutate", "test_rotate_refuses_split_route_noop",
              "test_rotate_switches_after_stop_and_preserves_state",
-             "test_remove_token_and_setup_needed", "test_set_url_and_symlinked_config", "test_api_key_admin"]
+             "test_remove_token_and_setup_needed", "test_set_url_and_symlinked_config", "test_api_key_admin",
+             "test_key_write_recovery"]
     tests = [(n, globals()[n]) for n in order]  # the fixture is built up step by step
     assert sorted(order) == sorted(n for n, g in globals().items() if n.startswith("test_") and callable(g))
     try:
