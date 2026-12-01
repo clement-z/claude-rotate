@@ -349,7 +349,9 @@ if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "l
 
 ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
 if __name__ == "__main__" and sys.argv[1:] == ["--check-config"]:
-    check_device_grants(providers.provider_specs(CFG))
+    # Build the provider objects too, so checks in their constructors run. Construction
+    # only reads token and credential files; it opens no connection and writes nothing.
+    check_device_grants(providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent))
     sys.exit(0)
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)

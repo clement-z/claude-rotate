@@ -45,6 +45,36 @@ class StartupTests(unittest.TestCase):
                     self.assertNotIn("state.json", result.stderr)
                     self.assertTrue(state.is_dir())
 
+    def test_check_constructs_providers_without_touching_state(self):
+        # Stands in for validation that lives in a provider constructor.
+        check = (
+            "import runpy, sys, providers\n"
+            "def reject(self, name, spec, state_dir):\n"
+            "    raise SystemExit(f'providers entry {name}: rejected by its constructor')\n"
+            "providers.OpenAISiwc.__init__ = reject\n"
+            "sys.argv = ['rotator.py', '--check-config']\n"
+            "runpy.run_path('rotator.py', run_name='__main__')\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            state = root / "state.json"
+            state.mkdir()  # A normal state load must fail.
+            (root / "fake-account").write_text("fake")
+            config.write_text(json.dumps({"accounts": [{"name": "fixture", "token_file": "fake-account"}],
+                                          "devices": {"test": "fake-device"}, "refresh_idle_s": 0,
+                                          "providers": {"chatgpt": {"kind": "openai-siwc", "images": True}}}))
+            env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(config), CLAUDE_ROTATE_STATE=str(state),
+                       CLAUDE_ROTATE_AUDIT=str(root / "audit.jsonl"))
+            result = subprocess.run([sys.executable, "-c", check], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("rejected by its constructor", result.stderr)
+            result = subprocess.run([sys.executable, str(ROOT / "rotator.py"), "--check-config"],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["config.json", "fake-account", "state.json"])
+            self.assertTrue(state.is_dir())
+
     def test_runner_records_the_last_start_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
