@@ -161,6 +161,7 @@ def load_config() -> dict:
         raise SystemExit("devices must map names to nonempty device keys")
     try:
         key_sets = api_key_config.key_sets(cfg)
+        api_key_config.validate_key_identities(cfg, key_sets, CONFIG_PATH.parent, STATE_PATH.parent)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     grants, pins, key_pins = {}, {}, {}

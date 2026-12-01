@@ -198,6 +198,16 @@ def validate_startup():
     assert child.returncode != 0 and "0600 token file" in child.stderr
     path.unlink()
     target.rename(path)
+    candidate = deepcopy(cfg)
+    candidate["providers"]["legacy"] = {"kind": "static-bearer", "upstream": "https://legacy.test",
+                                        "token_file": "tokens/legacy.token"}
+    alias = BASE / "tokens" / "legacy.token"
+    for link in (alias.symlink_to, alias.hardlink_to):
+        link(path)
+        child = startup(candidate)
+        assert child.returncode != 0 and "shares a credential file" in child.stderr
+        assert "fake-secret" not in child.stderr
+        alias.unlink()
 
 
 if __name__ == "__main__":

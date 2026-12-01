@@ -93,3 +93,37 @@ def device_pins(entry: dict, grants: list, sets: dict) -> dict:
     if "anthropic" in pins and "account_pin" in entry:
         raise ConfigError("an Anthropic API key pin conflicts with account_pin")
     return pins
+
+
+def credential_identity(path):
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise ConfigError("unable to check credential file identity") from None
+    return info.st_dev, info.st_ino
+
+
+def other_credentials(cfg: dict, config_dir, state_dir):
+    providers = cfg.get("providers") or {}
+    for spec in [*cfg.get("accounts", []), *providers.values()]:
+        if isinstance(spec, dict) and isinstance(spec.get("token_file"), str):
+            yield config_dir / spec["token_file"]
+    for name, spec in providers.items():
+        if PROVIDER.fullmatch(name) and isinstance(spec, dict) and spec.get("kind") == "openai-siwc":
+            yield state_dir / "credentials" / f"{name}.json"
+            if spec.get("images") is True:
+                yield state_dir / "credentials" / f"{name}.codex.json"
+
+
+def validate_key_identities(cfg: dict, sets: dict, config_dir, state_dir) -> None:
+    if not sets:
+        return
+    others = {credential_identity(path) for path in other_credentials(cfg, config_dir, state_dir)}
+    for spec in sets.values():
+        for key in spec["keys"]:
+            identity = credential_identity(config_dir / "tokens" / token_name(key))
+            if identity is not None and identity in others:
+                raise ConfigError(f"API key '{key}' shares a credential file with another key, account or provider")
+            others.add(identity)

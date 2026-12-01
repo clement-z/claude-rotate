@@ -444,6 +444,7 @@ def readiness(cfg: dict):
     known = known_providers(cfg)
     try:
         sets = api_key_config.key_sets(cfg)
+        api_key_config.validate_key_identities(cfg, sets, CONFIG.parent, STATE_DIR)
     except ValueError as exc:
         problems.append(str(exc))
         sets = {}
