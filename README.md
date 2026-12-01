@@ -756,6 +756,9 @@ Use unique slugs reserved for the gateway and set `base` to an upstream model.
 upstream JSON requests, preserves upstream response model names, and records
 `model` and `model_variant` in the audit log. Usage totals group by base model,
 and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
+Request aliases come from the latest catalog served by this gateway process.
+After a restart, fetch the catalog again before using a cached variant. A slug
+seen in an upstream catalog is reserved for the real model until restart.
 
 To verify in a team on the gateway route, run this command and note the
 `thread_id` and the reply `ok`:

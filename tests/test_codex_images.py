@@ -821,6 +821,22 @@ async def variant_requests():
               and one(new).get("model_variant") == (model if expected != model else None))
 
 
+async def variant_collision():
+    slug = "astra-team"
+    body = js({"model": slug})
+    base = {"slug": "gpt-6.2-astra", "display_name": "Astra", "max_context_window": 872000}
+    real = base | {"slug": slug, "display_name": "Upstream Team"}
+    for models in ([base, real], [base]):
+        with patch.object(siwc["draw"], "answer", lambda _: httpx.Response(200, json={"models": models})):
+            r, _ = await call("GET", "/draw/v1/models")
+        check("a slug seen as a real model is never synthesized again during this process",
+              r.json()["models"] == models)
+        r, new = await call("POST", "/draw/v1/responses", content=body)
+        check("a colliding upstream model reaches upstream and audit as the real model",
+              r.status_code == 200 and siwc["draw"].calls[-1].content == body
+              and one(new).get("model") == slug and "model_variant" not in one(new))
+
+
 async def main():
     global C
     now = time.time()
@@ -830,6 +846,7 @@ async def main():
     C = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy")
     await variant_catalog()
     await variant_requests()
+    await variant_collision()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

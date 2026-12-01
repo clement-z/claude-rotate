@@ -3706,10 +3706,10 @@ def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[
         try:
             data = json.loads(body)
             model = data.get("model") if isinstance(data, dict) else None
-            if isinstance(model, str) and (variant := prov.model_variants.get(model)):
-                data["model"] = variant["base"]
+            if isinstance(model, str) and (base := prov.active_model_variants.get(model)):
+                data["model"] = base
                 payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
-                return payload, {"model": variant["base"], "model_variant": model}
+                return payload, {"model": base, "model_variant": model}
         except (ValueError, RecursionError):
             pass
     return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
@@ -3883,11 +3883,14 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         await upstream.aclose()
         audit(rec | {"status": 502, "upstream_status": upstream.status_code})
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
+    if catalog:
+        prov.active_model_variants = {}
     try:
         data = json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
-        if catalog and prov.add_model_variants(data):
+        if catalog and (aliases := prov.add_model_variants(data)):
             content = json.dumps(data, separators=(",", ":")).encode()
+            prov.active_model_variants = aliases
             for name in ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5"):
                 resp_headers.pop(name, None)
     except (ValueError, RecursionError):

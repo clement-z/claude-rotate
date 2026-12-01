@@ -366,6 +366,8 @@ class OpenAISiwc:
     def __init__(self, name: str, spec: dict, state_dir: Path):
         self.name, self.prefix = name, spec["prefix"]
         self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
+        self.active_model_variants: dict[str, str] = {}
+        self.model_collisions: set[str] = set()
         # Named after the provider, in a directory of its own: two providers can never
         # hold the same rotating credential, and no other file shares the names.
         self.path = state_dir / "credentials" / f"{name}{self.suffix}"
@@ -381,25 +383,28 @@ class OpenAISiwc:
         self.rec = self._load()
         self.images = CodexLogin(name, state_dir) if spec.get("images") is True else None
 
-    def add_model_variants(self, catalog) -> bool:
+    def add_model_variants(self, catalog) -> dict[str, str]:
         """Append variants of bases in this catalog, keeping all upstream entries."""
         if not isinstance(catalog, dict) or not isinstance(models := catalog.get("models"), list):
-            return False
+            return {}
         bases = {entry["slug"]: entry for entry in models
                  if isinstance(entry, dict) and isinstance(entry.get("slug"), str)}
-        added = []
+        # Catalogs can differ by client version. Once known to be real, a slug
+        # stays reserved for upstream even when a later catalog omits it.
+        self.model_collisions.update(bases.keys() & self.model_variants.keys())
+        added = {}
         for slug, variant in self.model_variants.items():
             base = bases.get(variant["base"])
-            if base is None or slug in bases:
+            if base is None or slug in self.model_collisions:
                 continue
             ceiling, name = base.get("max_context_window"), base.get("display_name")
             if type(ceiling) is not int or ceiling <= 0 or not isinstance(name, str):
                 continue
             window = variant["context_window"]
-            added.append(base | {"slug": slug, "display_name": name + variant["display_suffix"],
-                                 "context_window": ceiling if window == "max" else min(window, ceiling)})
-        models.extend(added)
-        return bool(added)
+            models.append(base | {"slug": slug, "display_name": name + variant["display_suffix"],
+                                  "context_window": ceiling if window == "max" else min(window, ceiling)})
+            added[slug] = variant["base"]
+        return added
 
     def _usable(self, rec) -> bool:
         return usable_record(rec)
