@@ -772,5 +772,25 @@ cases += [("openai-siwc with credential_file, from an earlier build",
 for label, specs, word in cases:
     check(f"provider refused: {label}", refuses(providers_with, specs, word))
 
+variant = {"slug": "astra-team", "base": "gpt-6.2-astra", "context_window": 700000, "display_suffix": " (Team)"}
+for label, value, message in (
+        ("not an array", None, "must be an array"),
+        ("missing fields", [{"slug": "astra-team"}], "must contain"),
+        ("unknown field", [variant | {"display_name": "Team"}], "must contain"),
+        ("bad slug", [variant | {"slug": "has space"}], "slug and base"),
+        ("bad base", [variant | {"base": []}], "slug and base"),
+        ("zero window", [variant | {"context_window": 0}], "positive integer or 'max'"),
+        ("boolean window", [variant | {"context_window": True}], "positive integer or 'max'"),
+        ("unknown window keyword", [variant | {"context_window": "maximum"}], "positive integer or 'max'"),
+        ("blank suffix", [variant | {"display_suffix": " "}], "display_suffix"),
+        ("duplicate slug", [variant, variant], "duplicate slug"),
+        ("self alias", [variant | {"base": "astra-team"}], "must be upstream models"),
+        ("chained alias", [variant | {"base": "other"}, variant | {"slug": "other"}], "must be upstream models"),
+):
+    check(f"model_variants rejects {label}", refuses(providers_with, {
+        "openai": {"kind": "openai-siwc", "model_variants": value}}, message))
+check("static-bearer rejects model_variants", refuses(providers_with,
+      {"lan": LAN_SPEC | {"model_variants": []}}, "unknown key"))
+
 asyncio.run(main())
 print(f"\nall {PASS} checks passed")

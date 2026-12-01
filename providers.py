@@ -40,8 +40,14 @@ ANTHROPIC = "anthropic"  # the rotated Claude accounts on the bare root
 RESERVED = {"v1", "api", "rotate", "docs", "redoc", ANTHROPIC}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 URL_RE = re.compile(r"^https?://[^/?#\s@]+(/[^?#\s]*)?$")  # no userinfo, query or fragment
+MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 KEYS = {"static-bearer": {"kind", "prefix", "upstream", "token_file"},
-        "openai-siwc": {"kind", "prefix", "images", "billing"}}
+        "openai-siwc": {"kind", "prefix", "images", "billing", "model_variants"}}
+DEFAULT_MODEL_VARIANTS = [
+    {"slug": f"{base}-{label}", "base": base, "context_window": window, "display_suffix": f" ({label})"}
+    for base in ("gpt-6.2-astra", "gpt-6.2-sol")
+    for label, window in (("600k", 632000), ("828k", "max"))
+]
 TIMEOUT = httpx.Timeout(600.0, connect=15.0)
 # Pinned: a refresh sends the rotating refresh token, so no config may redirect it.
 SIWC_API = "https://api.openai.com"
@@ -167,6 +173,30 @@ async def maintain_loop(table: dict) -> None:
         await asyncio.sleep(60)
 
 
+def load_model_variants(name: str, entries) -> dict:
+    field = f"provider '{name}': model_variants"
+    if not isinstance(entries, list):
+        raise SystemExit(f"{field} must be an array")
+    variants = {}
+    for i, entry in enumerate(entries):
+        label = f"{field}[{i}]"
+        if not isinstance(entry, dict) or set(entry) != {"slug", "base", "context_window", "display_suffix"}:
+            raise SystemExit(f"{label} must contain slug, base, context_window and display_suffix")
+        slug, base, window, suffix = (entry[k] for k in ("slug", "base", "context_window", "display_suffix"))
+        if not all(isinstance(model, str) and MODEL_SLUG.fullmatch(model) for model in (slug, base)):
+            raise SystemExit(f"{label}: slug and base must be model identifiers of 1-128 characters")
+        if window != "max" and (type(window) is not int or window <= 0):
+            raise SystemExit(f"{label}: context_window must be a positive integer or 'max'")
+        if not isinstance(suffix, str) or not suffix.strip() or not suffix.isprintable() or len(suffix) > 128:
+            raise SystemExit(f"{label}: display_suffix must be printable text of 1-128 characters")
+        if slug in variants:
+            raise SystemExit(f"{label}: duplicate slug")
+        variants[slug] = entry
+    if any(entry["base"] in variants for entry in variants.values()):
+        raise SystemExit(f"{field}: bases must be upstream models")
+    return variants
+
+
 def usable_origin(url: str) -> bool:
     try:
         parsed = httpx.URL(url)
@@ -284,6 +314,7 @@ class OpenAISiwc:
 
     def __init__(self, name: str, spec: dict, state_dir: Path):
         self.name, self.prefix = name, spec["prefix"]
+        self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         # Named after the provider, in a directory of its own: two providers can never
         # hold the same rotating credential, and no other file shares the names.
         self.path = state_dir / "credentials" / f"{name}{self.suffix}"
@@ -298,6 +329,26 @@ class OpenAISiwc:
         self.quota_history = QuotaHistory()
         self.rec = self._load()
         self.images = CodexLogin(name, state_dir) if spec.get("images") is True else None
+
+    def add_model_variants(self, catalog) -> bool:
+        """Append variants of bases in this catalog, keeping all upstream entries."""
+        if not isinstance(catalog, dict) or not isinstance(models := catalog.get("models"), list):
+            return False
+        bases = {entry["slug"]: entry for entry in models
+                 if isinstance(entry, dict) and isinstance(entry.get("slug"), str)}
+        added = []
+        for slug, variant in self.model_variants.items():
+            base = bases.get(variant["base"])
+            if base is None or slug in bases:
+                continue
+            ceiling, name = base.get("max_context_window"), base.get("display_name")
+            if type(ceiling) is not int or ceiling <= 0 or not isinstance(name, str):
+                continue
+            window = variant["context_window"]
+            added.append(base | {"slug": slug, "display_name": name + variant["display_suffix"],
+                                 "context_window": ceiling if window == "max" else min(window, ceiling)})
+        models.extend(added)
+        return bool(added)
 
     def _usable(self, rec) -> bool:
         return usable_record(rec)

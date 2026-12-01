@@ -98,8 +98,10 @@ CX_PATH.write_text(json.dumps(codex_record(1)))
                 "lanonly": {"key": LANONLY, "providers": ["lan"]}},
     "providers": {"lan": {"kind": "static-bearer", "upstream": "http://lan.test/base", "token_file": "lan.token"},
                   "openai": {"kind": "openai-siwc", "images": True},
-                  "plain": {"kind": "openai-siwc"},
-                  "draw": {"kind": "openai-siwc", "images": True}},
+                  "plain": {"kind": "openai-siwc", "model_variants": []},
+                  "draw": {"kind": "openai-siwc", "images": True, "model_variants": [
+                      {"slug": "astra-team", "base": "gpt-6.2-astra", "context_window": 700000,
+                       "display_suffix": " (Team)"}]}},
     "max_concurrent_requests": 32, "refresh_idle_s": 0, "hold_max_s": 0}))
 for _var in list(os.environ):
     if _var.startswith("CLAUDE_ROTATE_") or _var.lower().endswith("_proxy"):
@@ -721,6 +723,104 @@ async def search_checks():
           not any(s in R.AUDIT_PATH.read_text() for s in (query, result, "fake-secret-repo")))
 
 
+async def variant_catalog():
+    astra = {"slug": "gpt-6.2-astra", "display_name": "Astra", "context_window": 272000,
+             "max_context_window": 872000, "visibility": "list", "input_modalities": ["text", "image"]}
+    sol = astra | {"slug": "gpt-6.2-sol", "display_name": "Sol", "context_window": 500000}
+    headers = {"etag": '"upstream"', "content-type": "application/json"}
+    for entries, sized, variants in (
+        ([astra, sol], True, [
+            (astra, "600k", 632000), (astra, "828k", 872000),
+            (sol, "600k", 632000), (sol, "828k", 872000),
+        ]),
+        ([astra | {"max_context_window": 580000}], False, [
+            (astra | {"max_context_window": 580000}, "600k", 580000),
+            (astra | {"max_context_window": 580000}, "828k", 580000),
+        ]),
+    ):
+        catalog = {"models": entries, "metadata": {"version": 1}}
+        serialized = js(catalog)
+        answer = (lambda _: httpx.Response(200, headers=headers, content=serialized)) if sized else (
+            lambda _: httpx.Response(200, headers=headers, stream=Body(serialized[:10], serialized[10:])))
+        with patch.object(siwc["openai"], "answer", answer):
+            r, _ = await call("GET", "/openai/v1/models?client_version=0.172.0&extra=a%20b")
+        models = r.json()["models"]
+        expected = {f"{base['slug']}-{suffix}": base | {"slug": f"{base['slug']}-{suffix}",
+                    "display_name": f"{base['display_name']} ({suffix})", "context_window": window}
+                    for base, suffix, window in variants}
+        check(f"model catalog {'sized' if sized else 'streamed'}: originals, variants, caps and missing base",
+              r.status_code == 200 and models[:len(entries)] == entries
+              and len(models) == len(entries) + len(expected)
+              and {m["slug"]: m for m in models[len(entries):]} == expected
+              and r.json()["metadata"] == catalog["metadata"])
+        check("catalog rewrite keeps the query and replaces stale representation headers",
+              siwc["openai"].calls[-1].url.query == b"client_version=0.172.0&extra=a%20b"
+              and r.headers.get("etag") != headers["etag"] and int(r.headers["content-length"]) == len(r.content))
+
+    for raw in (b"not JSON", b'{ "data": [] }', b'{ "models": {} }', b'[ ]', b'{ "models": [] }'):
+        with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(200, headers=headers, content=raw)):
+            r, _ = await call("GET", "/openai/v1/models")
+        check(f"unmodified catalog body {raw!r} keeps its bytes and ETag",
+              r.status_code == 200 and r.content == raw and r.headers.get("etag") == headers["etag"])
+
+    for provider, entries in (("plain", [astra]), ("draw", [astra, astra | {
+            "slug": "astra-team", "context_window": 700000, "display_name": "Astra (Team)"}])):
+        raw = js({"models": [astra]})
+        with patch.object(siwc[provider], "answer", lambda _: httpx.Response(200, headers=headers, content=raw)):
+            r, _ = await call("GET", f"/{provider}/v1/models")
+        check(f"{provider} serves only its configured variants", r.status_code == 200 and r.json()["models"] == entries
+              and (provider != "plain" or (r.content == raw and r.headers.get("etag") == headers["etag"])))
+
+    def revalidate(req):
+        if "if-none-match" in req.headers or "if-modified-since" in req.headers:
+            return httpx.Response(304, headers=headers)
+        return httpx.Response(200, headers=headers, json={"models": [astra]})
+
+    with patch.object(siwc["openai"], "answer", revalidate):
+        r, _ = await call("GET", "/openai/v1/models", headers={
+            "if-none-match": '"upstream"', "if-modified-since": "Sun, 29 Nov 2026 00:00:00 GMT"})
+    check("a pre-variant upstream validator cannot hide the new catalog",
+          r.status_code == 200 and len(r.json()["models"]) == 3)
+
+
+async def variant_requests():
+    real, slug = "gpt-6.2-astra", "gpt-6.2-astra-600k"
+    payload = {"model": slug, "input": {"model": slug}, "prompt": "unescaped é"}
+    routes = [("POST", "responses", siwc["openai"]), ("POST", "responses/compact", siwc["openai"]),
+              ("PUT", "other", siwc["openai"]), ("POST", "images/generations", backend),
+              ("POST", "images/edits", backend), ("POST", "alpha/search", backend)]
+    for method, route, upstream in routes:
+        data = payload | ({"image": "a" * 70000} if route == "images/edits" else {})
+        echoed = js({"model": real})
+        with patch.object(upstream, "answer", lambda _: httpx.Response(200, content=echoed)):
+            r, new = await call(method, f"/openai/v1/{route}", content=json.dumps(data, ensure_ascii=False).encode(),
+                                headers={"content-type": "application/json"})
+        sent = upstream.calls[-1]
+        check(f"{method} {route}: only the top-level model is mapped upstream",
+              r.status_code == 200 and json.loads(sent.content) == data | {"model": real}
+              and int(sent.headers["content-length"]) == len(sent.content) and r.content == echoed)
+        check(f"{method} {route}: audit includes the real model and requested variant",
+              one(new).get("model") == real and one(new).get("model_variant") == slug)
+
+    stats, _ = await call("GET", "/rotate/stats")
+    stats = stats.json()
+    check("statistics group under the real model and retain the device's last variant",
+          all(t[real]["requests"] == len(routes) and slug not in t
+              for t in (stats["by_model"], stats["periods"]["all"]["model"]))
+          and stats["devices"]["desk"]["last_model"] == real
+          and stats["devices"]["desk"]["last_model_variant"] == slug)
+
+    for provider, model, expected in (("draw", "astra-team", real), ("plain", slug, slug), ("openai", real, real)):
+        body = js({"model": model})
+        r, new = await call("POST", f"/{provider}/v1/responses", content=body)
+        sent = siwc[provider].calls[-1]
+        check(f"{provider} maps only its own aliases",
+              r.status_code == 200 and json.loads(sent.content)["model"] == expected
+              and (expected != model or sent.content == body)
+              and one(new).get("model") == expected
+              and one(new).get("model_variant") == (model if expected != model else None))
+
+
 async def main():
     global C
     now = time.time()
@@ -728,6 +828,8 @@ async def main():
                "accounts": {"a": {"util_5h": 0.1, "util_7d": 0.1, "last_seen": now - 5, "pace_until": now - 30}},
                "events": []}
     C = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy")
+    await variant_catalog()
+    await variant_requests()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

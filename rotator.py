@@ -2228,7 +2228,9 @@ def aggregate_audit() -> dict:
         dev = rec.get("device", "?")
         meta = device_meta.setdefault(dev, {})
         if ts >= meta.get("last_ts", 0):
+            variant = rec.get("model_variant")
             meta.update({"last_ts": ts, "last_model": model,
+                         "last_model_variant": variant if isinstance(variant, str) else None,
                          "last_account": rec.get("account"), "last_provider": provider})
         bump(by_device, rec.get("device", "?"), usage, cost)
         bump(by_model, model or "?", usage, cost)
@@ -2276,6 +2278,7 @@ def aggregate_audit() -> dict:
             "online": bool(last_ts and now - last_ts < 600),
             "last_seen_min": round((now - last_ts) / 60) if last_ts else None,
             "last_model": meta.get("last_model"),
+            "last_model_variant": meta.get("last_model_variant"),
             "last_account": meta.get("last_account"),
             "last_provider": meta.get("last_provider"),
             "providers": sorted(DEVICE_GRANTS.get(name, (ANTHROPIC,))),
@@ -3626,6 +3629,24 @@ def request_model(request: Request, body: bytes) -> str | None:
     return None
 
 
+def provider_payload(prov, request: Request, body: bytes, codex: bool) -> tuple[bytes, dict]:
+    if not isinstance(prov, providers.OpenAISiwc) or not prov.model_variants:
+        model = request_model(request, body) if not codex or len(body) <= 65536 else None
+        return body, {"model": model}
+    model = None
+    if body:
+        try:
+            data = json.loads(body)
+            model = data.get("model") if isinstance(data, dict) else None
+            if isinstance(model, str) and (variant := prov.model_variants.get(model)):
+                data["model"] = variant["base"]
+                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+                return payload, {"model": variant["base"], "model_variant": model}
+        except (ValueError, RecursionError):
+            pass
+    return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
+
+
 async def provider_proxy(request: Request, prov):
     """A plain forward to another provider: its own client and credential, the device
     key stripped, no pacing or rotation, so its 429s never touch a Claude account."""
@@ -3644,15 +3665,19 @@ async def provider_proxy(request: Request, prov):
     search = request.method == "POST" and path == providers.SEARCH_PATH
     body = await bounded_body(request, MAX_IMAGE_REQUEST_BYTES if images and not search else None)
     if search and images:
-        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, refuse)
+        body, model = provider_payload(prov, request, body, codex=True)
+        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse)
+    endpoint = None
+    if images and request.method == "POST":
+        endpoint = providers.IMAGE_PATHS.get(path)
     hold = LARGE_BODIES.take(len(body))
     streaming = False
     try:
-        endpoint = providers.IMAGE_PATHS.get(path) if images and request.method == "POST" else None
+        body, model = provider_payload(prov, request, body, codex=endpoint is not None)
         if endpoint:
-            response = await codex_proxy(request, prov, device, endpoint, path, body, refuse, hold)
+            response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold)
         else:
-            response = await forward(request, prov, device, path, body, hold, refuse)
+            response = await forward(request, prov, device, path, body, model, hold, refuse)
         streaming = isinstance(response, StreamingResponse)
         return response
     finally:
@@ -3660,13 +3685,19 @@ async def provider_proxy(request: Request, prov):
             hold.release()
 
 
-async def forward(request: Request, prov, device: str, path: str, body: bytes, hold: Hold, refuse):
+async def forward(request: Request, prov, device: str, path: str, body: bytes, model: dict, hold: Hold, refuse):
     """The provider's own route: its upstream and its credential."""
     fwd = forward_headers(request)
     fwd.pop("authorization", None)
+    catalog = (isinstance(prov, providers.OpenAISiwc) and prov.model_variants
+               and request.method == "GET" and path == "/v1/models")
+    if catalog:
+        # A client may still have validators from before the gateway rewrote the list.
+        fwd.pop("if-none-match", None)
+        fwd.pop("if-modified-since", None)
     url = upstream_url(prov.upstream, path, upstream_query(request))
     rec = {"device": device, "provider": prov.name, "path": prov.prefix + path,
-           "method": request.method, "model": request_model(request, body)}
+           "method": request.method} | model
 
     async def alive():
         return not await request.is_disconnected()
@@ -3695,11 +3726,12 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, h
     resp_headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'none'"
     resp_headers["x-rotate-provider"] = prov.name
 
-    # Relayed as it arrives unless the upstream sent a sized answer, which is complete
-    # once read: OpenAI's /v1/responses streams carry no Content-Type, so that header
-    # cannot decide. Only a sized answer is buffered, so only it meets max_response_bytes.
-    if request.method != "HEAD" and ("text/event-stream" in upstream.headers.get("content-type", "")
-                                     or "content-length" not in upstream.headers):
+    catalog = catalog and upstream.status_code == 200
+    # Buffer the catalog for rewriting, as well as sized answers. Other replies
+    # stream: OpenAI's /v1/responses streams can arrive without Content-Type.
+    if not catalog and request.method != "HEAD" and (
+            "text/event-stream" in upstream.headers.get("content-type", "")
+            or "content-length" not in upstream.headers):
         async def relay():
             meter = providers.StreamUsage()
             done = ended = False
@@ -3745,7 +3777,12 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, h
         audit(rec | {"status": 502, "upstream_status": upstream.status_code})
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
     try:
-        rec["usage"] = providers.usage_of(json.loads(content))
+        data = json.loads(content)
+        rec["usage"] = providers.usage_of(data)
+        if catalog and prov.add_model_variants(data):
+            content = json.dumps(data, separators=(",", ":")).encode()
+            for name in ("etag", "last-modified", "content-digest", "repr-digest", "digest", "content-md5"):
+                resp_headers.pop(name, None)
     except (ValueError, RecursionError):
         pass
     audit(rec)
@@ -3754,14 +3791,13 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, h
 
 
 async def codex_proxy(request: Request, prov, device: str, endpoint: str, path: str, body: bytes,
-                      refuse, hold: Hold | None = None):
-    """Forward to the ChatGPT backend with the Codex login, body unchanged."""
+                      model: dict, refuse, hold: Hold | None = None):
+    """Forward to the ChatGPT backend with the Codex login."""
     login = prov.images
     search = endpoint == providers.SEARCH_ENDPOINT
     operation = "web search" if search else "image generation"
     rec = {"device": device, "provider": prov.name, "path": prov.prefix + path, "method": "POST",
-           "route": "codex-search" if search else "codex-images",
-           "model": request_model(request, body) if len(body) <= 65536 else None}
+           "route": "codex-search" if search else "codex-images"} | model
     started = time.monotonic()
 
     async def alive():

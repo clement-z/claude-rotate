@@ -726,6 +726,58 @@ that answer to the client byte for byte, without a refresh or a replay, since a 
 token would get the same answer. The audit record carries `upstream_error` (OpenAI's
 error type) and `refresh_after_401` (skipped, held back, or attempted) for any 401.
 
+**Context window variants.** The gateway includes the original `gpt-6.2-astra`
+and `gpt-6.2-sol` entries and adds two choices per model when its base is in the
+upstream catalog. Select a variant from Codex's model menu or pass its slug with `-m`.
+
+| Slug | Catalog window | Usable at 95% |
+| --- | ---: | ---: |
+| `gpt-6.2-astra-600k`, `gpt-6.2-sol-600k` | 632,000, capped at the base maximum | 600,400 today |
+| `gpt-6.2-astra-828k`, `gpt-6.2-sol-828k` | Base maximum (872,000 today) | 828,400 today |
+
+Set `model_variants` on an `openai-siwc` provider to replace these defaults. An
+empty array disables variants. For example, this array defines one variant with
+513,000 usable tokens at 95%:
+
+```json
+{
+  "kind": "openai-siwc",
+  "model_variants": [
+    {"slug": "gpt-6.2-astra-512k", "base": "gpt-6.2-astra",
+     "context_window": 540000, "display_suffix": " (512k)"}
+  ]
+}
+```
+
+Use unique slugs reserved for the gateway and set `base` to an upstream model.
+`context_window` accepts a positive integer, capped at the base's
+`max_context_window`, or `"max"` to use that ceiling. The gateway appends
+`display_suffix` verbatim to the base display name. It sends the base model in
+upstream JSON requests, preserves upstream response model names, and records
+`model` and `model_variant` in the audit log. Usage totals group by base model,
+and `/rotate/stats` reports the device's `last_model_variant` alongside `last_model`.
+
+To verify in a team on the gateway route, run this command and note the
+`thread_id` and the reply `ok`:
+
+```sh
+codex-team exec --json --skip-git-repo-check -m gpt-6.2-astra-600k "Reply with ok." </dev/null
+# Set THREAD_ID to the thread_id from that run.
+grep -o '"model_context_window":[0-9]*' ~/.codex/sessions/*/*/*/rollout-*"$THREAD_ID".jsonl | sort -u
+```
+
+Expect `600400` for `gpt-6.2-astra-600k` and `828400` for `gpt-6.2-astra-828k`
+at today's ceiling. With the example custom table, use `gpt-6.2-astra-512k`
+and expect `513000`. Plain `gpt-6.2-astra` gives `258400` when the team's
+`CODEX_CONTEXT` leaves that base entry alone. A client `model_context_window`
+setting overrides catalog windows for every model, and `model_auto_compact_token_limit`
+sets a separate compaction threshold.
+
+Then select a variant in a running Paseo session, check the rollout's new
+window after the switch, and take that session past Astra's 272k default
+catalog window without a server error. Check for a model-mismatch warning if
+the upstream reports a model name.
+
 **Image generation and web search.** The Sign in with ChatGPT route refuses images, but Codex's
 `image_gen` tool is one JSON request to `<base_url>/images/generations` (or
 `/images/edits`), which Codex makes itself. With `"images": true` in an `openai-siwc`
