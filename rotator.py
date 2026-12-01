@@ -3834,6 +3834,7 @@ class ImageLine:
 
 
 LARGE_BODIES = LargeBodies()
+LARGE_PARSE = asyncio.Semaphore(1)
 IMAGE_LINE = ImageLine()
 
 
@@ -3985,23 +3986,33 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
         model = request_model(request, body) if not codex or len(body) <= 65536 else None
         return body, {"model": model}
     aliases = prov.model_variants.keys() - prov.model_collisions
-    scratch = None
-    if codex and len(body) > 65536:
-        # Slugs are ASCII. UTF-16/32 and JSON Unicode escapes need a parse even
-        # when the slug does not occur literally in the body.
-        if not aliases or (b"\x00" not in body[:4] and b"\\u" not in body
-                           and not any(slug.encode() in body for slug in aliases)):
-            return body, {"model": None}
-        # Reserve scratch for the decoded JSON text (up to four bytes per char)
-        # and the spliced text and bytes, in addition to any held wire body.
-        scratch = LARGE_BODIES.take(6 * len(body), scratch=True)
+    large = len(body) > 65536
+    # Slugs are ASCII. UTF-16/32 and JSON Unicode escapes need a parse even
+    # when the slug does not occur literally in the body.
+    if codex and large and (not aliases or (b"\x00" not in body[:4] and b"\\u" not in body
+                                            and not any(slug.encode() in body for slug in aliases))):
+        return body, {"model": None}
     model = None
     if body:
         args = (body, unquote(path), dict(prov.model_variants), set(prov.model_collisions))
         try:
-            # Parsing a large body in C still takes long enough to stall other streams.
-            payload, model, primary_base = (await asyncio.to_thread(rewrite_variant_models, *args)
-                                            if len(body) > 65536 else rewrite_variant_models(*args))
+            if large:
+                # The C decoder holds the GIL, so a thread alone does not free the loop:
+                # one large parse at a time, with scratch for the decoded JSON text (up to
+                # four bytes per char) and the spliced text and bytes.
+                async with LARGE_PARSE:
+                    scratch = LARGE_BODIES.take(6 * len(body), scratch=True)
+                    parse = asyncio.ensure_future(asyncio.to_thread(rewrite_variant_models, *args))
+                    try:
+                        result = await asyncio.shield(parse)
+                    finally:
+                        # A cancelled request leaves its thread running: hold both until it ends.
+                        await asyncio.wait((parse,))
+                        scratch.release()
+                        parse.exception()  # retrieved, so an abandoned parse logs nothing
+            else:
+                result = rewrite_variant_models(*args)
+            payload, model, primary_base = result
             if payload is not None:
                 return payload, {"model": primary_base, "model_variant": model} if primary_base else {"model": model}
         except RecursionError:
@@ -4009,10 +4020,7 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
                 raise HTTPException(status_code=413, detail="request JSON is nested too deeply to map its model")
         except ValueError:
             pass
-        finally:
-            if scratch is not None:
-                scratch.release()
-    return body, {"model": model if isinstance(model, str) and (not codex or len(body) <= 65536) else None}
+    return body, {"model": model if isinstance(model, str) and (not codex or not large) else None}
 
 
 def request_encoding(request: Request) -> str:

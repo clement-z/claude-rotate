@@ -18,6 +18,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from contextlib import suppress
@@ -1076,6 +1077,35 @@ async def variant_etag():
               r.status_code == 200 and r.headers.get("x-models-etag") == expected and r.content == b"data: [DONE]\n\n")
 
 
+async def large_variant_parses():
+    alias = js({"model": "gpt-6.2-astra-600k", "input": "A" * 70000})
+    before = len(siwc["openai"].calls)
+    with patch.object(R, "MAX_IMAGE_BYTES_IN_FLIGHT", len(alias)):
+        r, _ = await call("POST", "/openai/v1/responses", content=alias)
+    check("a large responses body reserves room for its parse like image bodies",
+          r.status_code == 503 and len(siwc["openai"].calls) == before and R.LARGE_BODIES.held == 0)
+    active, peak = [0], [0]
+    lock = threading.Lock()
+    original = R.rewrite_variant_models
+
+    def tracked(*args):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        try:
+            time.sleep(0.05)
+            return original(*args)
+        finally:
+            with lock:
+                active[0] -= 1
+
+    with patch.object(R, "rewrite_variant_models", tracked):
+        results = await asyncio.gather(*(call("POST", f"/openai/v1/{path}", content=alias)
+                                         for path in ("responses", "responses", "images/edits")))
+    check("large variant parses run one at a time",
+          all(r.status_code == 200 for r, _ in results) and peak[0] == 1 and R.LARGE_BODIES.held == 0)
+
+
 async def large_variant_payloads():
     padding = "A" * 70000
     for path in ("images/edits", "alpha/search"):
@@ -1135,6 +1165,7 @@ async def main():
     await variant_catalog_head()
     await variant_etag()
     await large_variant_payloads()
+    await large_variant_parses()
     await variant_base_metadata()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
