@@ -269,6 +269,7 @@ class APIKeySet:
             raise SystemExit(f"API key set '{name}' has an invalid upstream")
         self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}
         self.keys = {key: None if key in skip else self.load_key(tokens_dir, key) for key in spec["keys"]}
+        self.rejected: set[str] = set()  # keys whose last answer was 401 or 402
         self.client = httpx.AsyncClient(timeout=TIMEOUT, cookies=NO_COOKIES)
 
     @staticmethod
@@ -291,7 +292,8 @@ class APIKeySet:
     def status(self) -> dict:
         unavailable = [name for name, key in self.keys.items() if key is None]
         state = "down" if len(unavailable) == len(self.keys) else "degraded" if unavailable else "ok"
-        return {"provider": self.name, "keys": list(self.keys), "state": state, "unavailable": unavailable}
+        return {"provider": self.name, "keys": list(self.keys), "state": state, "unavailable": unavailable,
+                "rejected": [name for name in self.keys if name in self.rejected]}
 
     async def send(self, method: str, url: httpx.URL, headers: dict, body: bytes, alive=None):
         available = [(name, key) for name, key in self.keys.items() if key is not None]
@@ -308,6 +310,10 @@ class APIKeySet:
             auth = {"x-api-key": key} if self.name == ANTHROPIC else {"authorization": f"Bearer {key}"}
             request = self.client.build_request(method, url, headers=headers | auth, content=body)
             upstream = await self.client.send(request, stream=True)
+            if upstream.status_code in (401, 402):
+                self.rejected.add(name)
+            else:
+                self.rejected.discard(name)
             if upstream.status_code not in (401, 402, 429) or i == len(available) - 1:
                 return upstream, i, {"api_key": name}
             await upstream.aclose()

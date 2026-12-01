@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tempfile
 import zlib
 from copy import deepcopy
@@ -266,6 +267,13 @@ async def main():
                                             f"{key[1:6]}***"), response.text
         assert response.headers["www-authenticate"] == 'Bearer error="key ...[redacted]"'
         assert response.headers["x-error-key"] == "[redacted]***[redacted]"
+        statuses.extend([401, 402, 401])
+        assert (await client.post("/v1/messages", headers=headers, content=body)).status_code == 401
+        assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == key_names[:3]
+        assert ("api_key_set_failing", "claude-paid") in R.webhook_alerts(time.time())
+        assert (await client.post("/v1/messages", headers=headers, content=body)).status_code == 200
+        assert R.API_KEY_SETS["claude-paid"].status()["rejected"] == key_names[1:3]
+        assert ("api_key_set_failing", "claude-paid") not in R.webhook_alerts(time.time())
         before = len(seen)
         response = await client.post("/openai/v1/responses", content=body,
                                      headers={"authorization": "Bearer fake-unavailable-key"})

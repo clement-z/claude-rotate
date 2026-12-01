@@ -306,7 +306,7 @@ def check_device_grants(provider_names) -> None:
             raise SystemExit(f"devices entry {index}: providers contains an unknown provider")
 
 
-WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "refresh_loop",
+WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "api_key_set_failing", "refresh_loop",
                            "storage_error", "quota_headers_missing"})
 
 
@@ -1427,6 +1427,17 @@ def webhook_alerts(now: float) -> dict:
     for name, provider in PROVIDERS.items():
         if provider.status()["state"] in ("down", "unavailable"):
             alerts["provider_down", name] = {"provider": name, "detail": "The provider is unavailable."}
+    for name, route in API_KEY_SETS.items():
+        info = route.status()
+        usable = [key for key in info["keys"] if key not in info["unavailable"]]
+        if info["state"] != "ok":
+            detail = ("No key in the set is usable." if info["state"] == "down"
+                      else "Some keys in the set are unusable.")
+        elif usable and set(usable) <= set(info["rejected"]):
+            detail = "Every usable key in the set last answered 401 or 402."
+        else:
+            continue
+        alerts["api_key_set_failing", name] = {"api_key_set": name, "detail": detail}
     if REFRESH_LOOP_DEAD:
         alerts["refresh_loop", ""] = {"detail": "The refresh loop stopped."}
     elif now - (LAST_LOOP_OK or REFRESH_LOOP_STARTED_AT) >= 3 * REFRESH_LOOP_INTERVAL:
@@ -1440,7 +1451,8 @@ def webhook_alerts(now: float) -> dict:
 async def post_webhook(client, webhook: dict, payload: dict) -> None:
     if webhook["format"] == "ntfy":
         active = payload["state"] == "active"
-        context = ", ".join(f"{key} {payload[key]}" for key in ("account", "provider", "family", "operation")
+        context = ", ".join(f"{key} {payload[key]}" for key in ("account", "provider", "api_key_set", "family",
+                                                                 "operation")
                             if key in payload)
         message = (context + ": " if context else "") + payload["detail"]
         kwargs = {"content": message.encode(), "headers": {

@@ -1197,17 +1197,19 @@ Add an `alerts.webhook` object to `config.json` and restart the gateway.
 ```
 
 Use `"format": "json"` for a JSON POST with `event`, `state`, `time` in Unix
-seconds, `detail`, and the affected account, provider, family or operation
-when applicable. The `ntfy` format sends a plain-text body with `Title`,
+seconds, `detail`, and the affected account, provider, API key set, family or
+operation when applicable. The `ntfy` format sends a plain-text body with `Title`,
 `Priority`, and `Tags` headers. Use an HTTP or HTTPS URL without user info
 or a fragment.
 
-Omit `events` to receive all six signals.
+Omit `events` to receive all seven signals.
 
 - `family_spent` when quota blocks every account with a usable token for a family
   until a reset. Five-minute blocks after bursts do not count.
 - `auth_failed` when a gateway inference probe confirms token rejection.
 - `provider_down` when a provider reports that it is down or unavailable.
+- `api_key_set_failing` when an API key set is down or degraded by unusable key
+  files, or when every usable key in it last answered 401 or 402.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
 - `storage_error` for each operation that has failed within the last five minutes.
 - `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive

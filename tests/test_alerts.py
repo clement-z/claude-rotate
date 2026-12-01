@@ -226,6 +226,26 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(cleared), 7)
                 self.assertEqual({row["state"] for row in cleared}, {"cleared"})
 
+    async def test_api_key_sets_alert_when_down_degraded_or_rejected(self):
+        def key_set(state, unavailable=(), rejected=()):
+            route = Mock()
+            route.status.return_value = {"provider": "anthropic", "keys": ["one", "two"], "state": state,
+                                         "unavailable": list(unavailable), "rejected": list(rejected)}
+            return route
+
+        sets = {"down": key_set("down", ["one", "two"]), "degraded": key_set("degraded", ["two"]),
+                "rejected": key_set("ok", rejected=["one", "two"]),
+                "rejected-usable": key_set("degraded", ["two"], ["one"]),
+                "partly": key_set("ok", rejected=["one"])}
+        with patch.multiple(R, STATE={"accounts": {}}, ACCOUNTS={}, PROVIDERS={}, API_KEY_SETS=sets,
+                            STORAGE_ERRORS={}, REFRESH_LOOP_DEAD=False, LAST_LOOP_OK=time.time()):
+            alerts = R.webhook_alerts(time.time())
+        found = {subject: details for (event, subject), details in alerts.items() if event == "api_key_set_failing"}
+        self.assertEqual(set(found), {"down", "degraded", "rejected", "rejected-usable"})
+        self.assertEqual(found["rejected"]["api_key_set"], "rejected")
+        self.assertIn("401 or 402", found["rejected"]["detail"])
+        self.assertIn("api_key_set_failing", R.WEBHOOK_EVENTS)
+
     async def test_ntfy_event_filter_and_failed_delivery_retry(self):
         with Receiver() as receiver, patch.multiple(
                 R, STATE={"accounts": {"a": {"auth_failed": True, "answers_without_quota_headers": 5}}},
