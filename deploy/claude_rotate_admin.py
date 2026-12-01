@@ -455,13 +455,20 @@ def read_state():
     refuse_symlink(STATE, "state file")
     if not STATE.exists():
         return None
+    statefile = statefile_module()
     try:
         state = json.loads(STATE.read_text())
-    except (OSError, ValueError) as exc:
-        raise Refused(f"{STATE} is not valid JSON ({exc}); the service cannot start either. "
-                      "Stop the service and move the file aside to reset rotation state")
-    if not isinstance(state, dict):
-        raise Refused(f"{STATE} must contain a JSON object")
+        statefile.check_state(state)
+    except statefile.NewerStateVersion as exc:
+        raise Refused(f"{STATE} has state version {exc.version}, written by a newer release; this release "
+                      "cannot use it and the service refuses to start with it. Start the newer release, "
+                      "or move the file aside to reset rotation state")
+    except OSError as exc:
+        raise Refused(f"{STATE} could not be read ({type(exc).__name__})")
+    except (ValueError, RecursionError) as exc:
+        reason = "not valid JSON" if isinstance(exc, (json.JSONDecodeError, RecursionError)) else str(exc)
+        raise Refused(f"{STATE} is damaged ({reason}); on its next start the service will quarantine it "
+                      f"as {STATE.name}.corrupt-<time> and start with default rotation state")
     return state
 
 
@@ -1650,6 +1657,19 @@ def attempt_time(entry, record):
         except (ValueError, OverflowError, OSError):
             pass
     return -1, timestamp
+
+
+def statefile_module():
+    # The installed admin runs with -I. Load only from its trusted release directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        import statefile
+    finally:
+        sys.dont_write_bytecode = bytecode
+        sys.path.pop(0)
+    return statefile
 
 
 def quota_rate_modules():

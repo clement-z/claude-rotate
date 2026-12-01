@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
     # Exercise the installed layout with -I and no dependency on the runtime package.
     release = root / "release"
     (release / "deploy").mkdir(parents=True)
-    for path in ("deploy/claude_rotate_admin.py", "pricing.py", "quota_rate.py"):
+    for path in ("deploy/claude_rotate_admin.py", "pricing.py", "quota_rate.py", "statefile.py"):
         shutil.copyfile(ROOT / path, release / path)
     config = root / "etc/claude-rotate/config.json"
     config.parent.mkdir(parents=True)

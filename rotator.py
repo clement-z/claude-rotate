@@ -57,6 +57,7 @@ from starlette.datastructures import MutableHeaders
 import pricing
 import providers
 import quota_rate
+import statefile
 from oai_compat import SseToOai, anthropic_to_oai, claude_usage as summarize_usage, oai_to_anthropic
 from pricing import BUILTIN_PRICES, DEFAULT_PRICE
 from providers import ANTHROPIC, HISTORY_DAYS
@@ -413,8 +414,8 @@ def save_storage_errors() -> None:
 load_storage_errors()
 
 
-STATE_VERSION = 1
-MODEL_FAMILIES = ("default", "fable")
+STATE_VERSION = statefile.STATE_VERSION
+MODEL_FAMILIES = statefile.MODEL_FAMILIES
 GENERAL_CLAIMS = ("5h", "7d")
 KNOWN_CLAIMS = {"5h": MODEL_FAMILIES, "7d": MODEL_FAMILIES, "7d_oi": ("fable",)}
 CLAIM_LABELS = {"5h": "5h", "7d": "7d", "7d_oi": "Fable 7d"}
@@ -469,7 +470,12 @@ def seed_routes(state: dict) -> None:
                                 "manual_account": manual} for family in MODEL_FAMILIES}
 
 
+STATE_WRITES_BLOCKED = False
+
+
 def write_state(state: dict) -> bool:
+    if STATE_WRITES_BLOCKED:
+        return False
     try:
         providers.write_private(STATE_PATH, json.dumps(state, indent=2), backup=False)
     except OSError as exc:
@@ -479,59 +485,28 @@ def write_state(state: dict) -> bool:
 
 
 def read_saved_state() -> dict | None:
+    global STATE_WRITES_BLOCKED
     try:
         state = json.loads(STATE_PATH.read_text())
-        if (not isinstance(state, dict) or not isinstance(state.get("accounts"), dict)
-                or any(not isinstance(info, dict) for info in state["accounts"].values())
-                or not isinstance(state.get("events"), list)
-                or any(not isinstance(event, dict) for event in state["events"])):
-            raise ValueError("invalid accounts or events")
-        if state.get("active_account") is not None and not isinstance(state["active_account"], str):
-            raise ValueError("invalid active account")
-        for info in state["accounts"].values():
-            claims = info.get("claims", {})
-            blocks = info.get("blocks_by_family", {})
-            learned = info.get("learned_claims", {})
-            if (not isinstance(claims, dict)
-                    or any(not isinstance(reading, dict) or any(
-                        field in reading and not providers.number(reading[field])
-                        for field in ("reset", "utilization", "recheck_at")) for reading in claims.values())
-                    or not isinstance(blocks, dict)
-                    or any(not isinstance(block, dict) or not providers.number(block.get("until"))
-                           for block in blocks.values())
-                    or not isinstance(learned, dict)
-                    or any(not isinstance(ids, list) or any(not isinstance(claim, str) for claim in ids)
-                           for ids in learned.values())
-                    or not isinstance(info.get("last_success_claims", {}), dict)
-                    or not providers.number(info.get("last_seen", 0))
-                    or type(info.get("auth_failed", False)) is not bool
-                    or any(not providers.number(info.get(field, 0)) or info.get(field, 0) < 0
-                           for field in ("last_401_at", "auth_failed_since", "last_auth_success_at"))
-                    or any(type(info.get(field, 0)) is not int or info.get(field, 0) < 0
-                           for field in ("auth_failures", "answers_without_quota_headers"))):
-                raise ValueError("invalid account readings")
-        audit_claim_ids = state.get("audit_claim_ids", {})
-        if not isinstance(audit_claim_ids, dict) or any(not isinstance(ids, dict) for ids in audit_claim_ids.values()):
-            raise ValueError("invalid audit claim IDs")
-        if "version" in state and (type(state["version"]) is not int or state["version"] != STATE_VERSION):
-            raise ValueError("unsupported state version")
-        if "routes" in state or "version" in state:
-            routes = state.get("routes")
-            if (not isinstance(routes, dict) or not all(f in routes for f in MODEL_FAMILIES)
-                    or any(not isinstance(route, dict) or not isinstance(route.get("active_account"), str)
-                           for route in routes.values())):
-                raise ValueError("invalid routes")
+        statefile.check_state(state)
         return state
     except FileNotFoundError:
         return None
+    except statefile.NewerStateVersion as exc:
+        raise SystemExit(f"{STATE_PATH} has newer state version {exc.version} than this release supports "
+                         f"({STATE_VERSION}); start the release that wrote it, or move the file aside "
+                         "to reset rotation state") from None
     except (ValueError, RecursionError) as exc:
         storage_error("state_load", exc)
         backup = STATE_PATH.with_name(f"{STATE_PATH.name}.corrupt-{time.time_ns()}")
         try:
             STATE_PATH.rename(backup)
         except OSError as error:
+            # Never let a later save replace the only copy of the damaged file.
+            STATE_WRITES_BLOCKED = True
             storage_error("state_quarantine", error)
-            print(f"error: corrupt {STATE_PATH} could not be quarantined; using defaults", file=sys.stderr)
+            print(f"error: corrupt {STATE_PATH} could not be quarantined; using defaults without saving",
+                  file=sys.stderr)
         else:
             print(f"error: corrupt {STATE_PATH} moved to {backup}; using defaults", file=sys.stderr)
         return None

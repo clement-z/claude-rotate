@@ -88,7 +88,7 @@ produces, and what any hand-built release must match:
 
 | Path | Owner / mode | Notes |
 | --- | --- | --- |
-| `/opt/claude-rotate/releases/<id>/` | root, dirs `0755`, files `0644` | `rotator.py`, `providers.py`, `oai_compat.py`, `pricing.py`, `quota_rate.py`, `requirements*.txt/.lock`, `config.example.json`, `deploy/systemd_runner.py`, `deploy/claude_rotate_admin.py`, `.venv/`, `installed-requirements.txt`, `.claude-rotate-release` |
+| `/opt/claude-rotate/releases/<id>/` | root, dirs `0755`, files `0644` | `rotator.py`, `providers.py`, `oai_compat.py`, `pricing.py`, `quota_rate.py`, `statefile.py`, `requirements*.txt/.lock`, `config.example.json`, `deploy/systemd_runner.py`, `deploy/claude_rotate_admin.py`, `.venv/`, `installed-requirements.txt`, `.claude-rotate-release` |
 | `/opt/claude-rotate/current` | root symlink | switched atomically to a complete release only |
 | `/usr/local/sbin/claude-rotate-admin` | root `0755` | wrapper; runs the admin module from `current` with the release interpreter |
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | copy of `deploy/claude-rotate.service` |
@@ -277,7 +277,11 @@ No zero-downtime or exactly-once guarantee is provided.
 
 An invalid `state.json` is moved to `state.json.corrupt-<timestamp>` in the
 state directory. The gateway logs the move and starts with default routing
-state. State writes sync the file and parent directory. Graceful shutdown
+state. If the move fails, it keeps running on default state without saving, so
+the damaged file stays the only copy until you move it. A `state.json` whose
+`version` is newer than the release supports (left by a newer release after a
+rollback) is not moved: the gateway refuses to start and records why, and
+`claude-rotate-admin status` reports it. State writes sync the file and parent directory. Graceful shutdown
 flushes the usage rollup and OpenAI quota data.
 
 ```sh
