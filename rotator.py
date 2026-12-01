@@ -277,7 +277,7 @@ COOLDOWN_S = CFG.get("switch_cooldown_s", 300)
 SWITCH_MARGIN = CFG.get("switch_margin", 0.05)
 CF_MARGIN_S = CFG.get("consume_first_margin_s", 3600)
 HOLD_MAX_S = CFG.get("hold_max_s", 0)  # 0 = return 429 when every account is spent
-REFRESH_IDLE_S = resource_limit("refresh_idle_s", 1800, allow_zero=True)  # 0 = off
+REFRESH_IDLE_S = resource_limit("refresh_idle_s", 1800, allow_zero=True)
 PANEL_TAILNET = CFG.get("panel_tailnet", False)
 if type(PANEL_TAILNET) is not bool:
     raise SystemExit("panel_tailnet must be true or false")
@@ -578,7 +578,12 @@ def disabled(name: str) -> bool:
 
 
 RECHECK_S = 300
+AUTH_PROBE_S = 300
 LAST_BLOCKED_ACCOUNT: dict[str | None, str] = {}
+
+
+def routable(name: str) -> bool:
+    return not disabled(name) and not STATE["accounts"].get(name, {}).get("auth_failed")
 
 
 def family_route(family: str) -> dict:
@@ -628,16 +633,20 @@ def soft_limited(name: str, family: str, now: float) -> bool:
 
 def usable(name: str, family: str = "default") -> bool:
     now = time.time()
-    return not disabled(name) and blocker_deadline(name, family, now) <= now and not soft_limited(name, family, now)
+    return routable(name) and blocker_deadline(name, family, now) <= now and not soft_limited(name, family, now)
 
 
-def weekly_reset(name: str) -> float:
-    return claim_reading(name, "7d").get("reset") or float("inf")
+def weekly_reset(name: str, now: float) -> float:
+    reset = claim_reading(name, "7d").get("reset") or float("inf")
+    if reset <= now:
+        week = 7 * 86400
+        reset += ((now - reset) // week + 1) * week
+    return reset
 
 
 def earliest_relief(family: str = "default", now: float | None = None) -> float:
     now = time.time() if now is None else now
-    return min((max(now, blocker_deadline(name, family, now)) for name in ACCOUNTS if not disabled(name)),
+    return min((max(now, blocker_deadline(name, family, now)) for name in ACCOUNTS if routable(name)),
                default=now + RECHECK_S)
 
 
@@ -660,12 +669,12 @@ def routing_util(name: str, family: str, now: float) -> float:
 
 def ordered_pick(pool: list, family: str, now: float) -> str | None:
     return min(pool, key=lambda name: (
-        priority(name), weekly_reset(name) if STRATEGY == "consume-first" else 0,
+        priority(name), weekly_reset(name, now) if STRATEGY == "consume-first" else 0,
         routing_util(name, family, now)), default=None)
 
 
 def route_pool(family: str, now: float) -> list:
-    return [name for name in ACCOUNTS if not disabled(name) and blocker_deadline(name, family, now) <= now]
+    return [name for name in ACCOUNTS if routable(name) and blocker_deadline(name, family, now) <= now]
 
 
 def pick_account(family: str = "default") -> str | None:
@@ -702,7 +711,10 @@ def select_account(family: str, now: float, *, update: bool = True) -> str | Non
         return None
     if current not in pool:
         target = ordered_pick(under or pool, family, now)
-        reason = "account_disabled" if current not in ACCOUNTS or disabled(current) else "quota_exhausted"
+        if current not in ACCOUNTS or disabled(current):
+            reason = "account_disabled"
+        else:
+            reason = "quota_exhausted" if routable(current) else "auth_failed"
     elif not under or manual or now - route["last_switch_ts"] < COOLDOWN_S:
         return current
     else:
@@ -717,7 +729,7 @@ def select_account(family: str, now: float, *, update: bool = True) -> str | Non
             reason = f"utilization>={THRESHOLD}"
         elif priority(target) < priority(current):
             reason = "priority_recovery"
-        elif STRATEGY == "consume-first" and weekly_reset(target) < weekly_reset(current) - CF_MARGIN_S:
+        elif STRATEGY == "consume-first" and weekly_reset(target, now) < weekly_reset(current, now) - CF_MARGIN_S:
             reason = "consume_first"
         else:
             return current
@@ -965,10 +977,25 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
     async with state_lock:
         info = STATE["accounts"].setdefault(account, {})
         now = time.time()
+        at = now if received_at is None else received_at
+        if status == 401:
+            count = info.get("auth_failures", 0) + 1
+            info.update(auth_failures=count, last_401_at=at)
+            info.setdefault("auth_failed_since", at)
+            if count == 3:
+                info["auth_failed"] = True
+                STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "auth_failed",
+                                        "account": account, "reason": "3 consecutive upstream 401s"})
+                STATE["events"] = STATE["events"][-200:]
+                for route_family in MODEL_FAMILIES:
+                    if family_route(route_family)["active_account"] == account:
+                        select_account(route_family, now)
+        else:
+            for key in ("auth_failed", "auth_failures", "auth_failed_since", "last_401_at"):
+                info.pop(key, None)
         claims = account_claims(info)
         reported = parse_claims(headers, claims)
         if path is not None:
-            at = now if received_at is None else received_at
             record_ratelimit_diagnostics(account, model, path, status, headers, at,
                                          rec=rec, family=family, reported=reported)
         observe_claims(info, claims, reported, status, family, now,
@@ -976,8 +1003,12 @@ async def note_response(account: str, headers: httpx.Headers, status: int, *, fa
         aggregate = headers.get("anthropic-ratelimit-unified-status")
         if aggregate:
             info["status"] = aggregate
-        info["last_seen"] = now
+        has_claims = any(reported.values())
+        if has_claims:
+            info["last_seen"] = now
         if policy == "observe":
+            if not has_claims:
+                print(f"warning: usage refresh of {account}: HTTP {status} without usage headers", file=sys.stderr)
             save_state()
             return None
         family = family or "default"
@@ -1022,12 +1053,16 @@ _REFRESH_TRIED: dict = {}
 async def refresh_idle_accounts() -> None:
     """Usage headers only arrive with traffic, so an idle account's numbers go
     stale and quota spent outside the proxy (claude.ai, a direct Claude Code
-    login) stays invisible until a switch lands on it. Send each account not
-    seen or tried for REFRESH_IDLE_S a 1-token request and record its headers."""
-    now = time.time()
+    login) stays invisible until a switch lands on it. Probe idle accounts for
+    quota and check rejected tokens again every five minutes."""
     for name in ACCOUNTS:
-        last = max(STATE["accounts"].get(name, {}).get("last_seen", 0), _REFRESH_TRIED.get(name, 0))
-        if disabled(name) or now - last < REFRESH_IDLE_S:
+        now = time.time()
+        info = STATE["accounts"].get(name, {})
+        interval = AUTH_PROBE_S if info.get("auth_failed") else REFRESH_IDLE_S
+        last = _REFRESH_TRIED.get(name, 0)
+        if not info.get("auth_failed"):
+            last = max(last, info.get("last_seen", 0))
+        if disabled(name) or not interval or now - last < interval:
             continue
         _REFRESH_TRIED[name] = now
         try:
@@ -1038,19 +1073,13 @@ async def refresh_idle_accounts() -> None:
         except httpx.HTTPError as exc:
             print(f"warning: usage refresh of {name} failed ({type(exc).__name__})", file=sys.stderr)
             continue
-        if "anthropic-ratelimit-unified-status" in r.headers:
-            await note_response(name, r.headers, r.status_code, family=None, policy="observe",
-                                model=REFRESH_MODEL, path="/v1/messages")
-        else:
-            record_ratelimit_diagnostics(name, REFRESH_MODEL, "/v1/messages", r.status_code, r.headers, time.time())
-            print(f"warning: usage refresh of {name}: HTTP {r.status_code} without usage headers",
-                  file=sys.stderr)
+        await note_response(name, r.headers, r.status_code, family=None, policy="observe",
+                            model=REFRESH_MODEL, path="/v1/messages")
 
 
 async def refresh_loop() -> None:
     while True:
-        if REFRESH_IDLE_S:
-            await refresh_idle_accounts()
+        await refresh_idle_accounts()
         now = time.time()
         record_history(now)
         save_rollup()
@@ -1352,6 +1381,9 @@ async def rotate_status(request: Request):
                 info[f"effective_util_{claim}"] = reading["effective_utilization"] or 0.0
         info["priority"] = priority(name)
         info["disabled"] = disabled(name)
+        info["auth_failed"] = bool(info.get("auth_failed"))
+        info["auth_failures"] = info.get("auth_failures", 0)
+        info["auth_failed_since"] = info.get("auth_failed_since") if info["auth_failed"] else None
         info["eligible_by_family"] = {family: usable(name, family) for family in MODEL_FAMILIES}
         info["blocks_by_family"] = {f: b for f, b in info.get("blocks_by_family", {}).items() if b["until"] > now}
         if info.get("reset_5h"):
@@ -2660,6 +2692,7 @@ async function refresh(){
       `<span class="badge"><span class="dot" style="background:var(--good)"></span>${familyLabel(f)} active${manual[f]===name?' &middot; manual':''}</span>`);
     if(bl)badges.push(`<span class="badge">${esc(bl.plan)}${bl.renews?' &middot; renews '+esc(day(Date.parse(bl.renews+'T00:00')/1000)):''}</span>`);
     if(a.disabled)badges.push('<span class="badge">disabled</span>');
+    if(a.auth_failed)badges.push(`<span class="badge" style="color:var(--crit)" title="${esc(a.auth_failures)} consecutive upstream 401s">Token rejected${a.auth_failed_since?' since '+esc(when(a.auth_failed_since)):''}</span>`);
     if(a.priority!==100)badges.push(`<span class="badge">prio ${esc(a.priority)}</span>`);
     return `<div class="card"><div class="acct-head"><b>${esc(name)}</b>`
       +`<span class="acct-side"><span class="muted small">upstream: ${esc(a.status||'n/a')} &middot; seen ${seen}</span>`
@@ -2690,7 +2723,11 @@ async function refresh(){
   $('models').innerHTML=head.replace('{}','Model')+rows(PERIODS[period]==='24h'?stats.by_model:(per[PERIODS[period]]||{}).model);
   $('by-account').innerHTML=head.replace('{}','Account')+rows(stats.by_account)
     +rows(Object.fromEntries(Object.entries(stats.by_provider||{}).map(([n,b])=>[n+' (provider)',b])));
-  $('events').innerHTML=(st.recent_events||[]).slice().reverse().map(e=>`<div><span class="muted">${esc(String(e.ts||'').slice(5,16).replace('T',' '))}</span><span>${e.family?familyLabel(e.family)+' · ':''}${esc(e.from)} &rarr; ${esc(e.to)}</span><span class="badge" style="margin-left:auto">${esc(e.reason)}</span></div>`).join('')||'<span class="muted">none</span>';
+  $('events').innerHTML=(st.recent_events||[]).slice().reverse().map(e=>{
+    const label=e.type==='auth_failed'?`${esc(e.account)} · Token rejected`:
+      `${e.family?familyLabel(e.family)+' · ':''}${esc(e.from)} &rarr; ${esc(e.to)}`;
+    return `<div><span class="muted">${esc(String(e.ts||'').slice(5,16).replace('T',' '))}</span><span>${label}</span><span class="badge" style="margin-left:auto">${esc(e.reason)}</span></div>`;
+  }).join('')||'<span class="muted">none</span>';
   $('upd').textContent='updated '+new Date().toLocaleTimeString();
 }
 refresh(); setInterval(refresh, 10000);
@@ -2784,14 +2821,17 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
                     available = target in ACCOUNTS and not disabled(target) and bool(ACCOUNTS[target].get("token"))
                     if policy == "strict" and not available:
                         raise HTTPException(status_code=503, detail=f"strict pin target '{target}' is unavailable")
-                    if available and (policy == "strict" or blocker_deadline(target, route_family, now) <= now):
+                    if available and (policy == "strict" or (
+                            routable(target) and blocker_deadline(target, route_family, now) <= now)):
                         account = target
                 if account is None:
                     account = select_account(route_family, now, update=policy == "automatic")
                 all_blocked = account is None
                 if all_blocked:
-                    enabled = [name for name in ACCOUNTS if not disabled(name)]
+                    enabled = [name for name in ACCOUNTS if routable(name)]
                     if not enabled:
+                        if any(not disabled(name) for name in ACCOUNTS):
+                            raise HTTPException(status_code=503, detail="all enabled account tokens were rejected")
                         raise HTTPException(status_code=503, detail="no enabled accounts")
                     wait = min(earliest_relief(route_family, now) - now, hold_deadline - time.monotonic())
                     if wait > 0:

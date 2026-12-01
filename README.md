@@ -811,7 +811,7 @@ can lose readings since the last successful save.
 | `switch_margin` | hysteresis: a threshold switch needs a candidate this much better (default 0.05) |
 | `consume_first_margin_s` | proactive switch only if the candidate's weekly reset is this much sooner (default 3600) |
 | `hold_max_s` | wait up to this many seconds for a usable account when a model family is blocked on every account (default 0 = off) |
-| `refresh_idle_s` | send an account with no traffic for this long a 1-token `claude-haiku-4-5` request (~9 tokens of its quota) to read its current usage, so quota spent outside the proxy is seen before a switch (default 1800; 0 = off). Usage is otherwise only learned from traffic. |
+| `refresh_idle_s` | send an account with no quota headers for this long a 1-token `claude-haiku-4-5` request (~9 tokens of its quota) to read current usage (default 1800). Set to 0 to skip ordinary idle probes. Rejected tokens are checked every five minutes. |
 | `panel_tailnet` | `true` lets tailnet users open the panel without a device key, trusting the `Tailscale-User-Login` header from Tailscale Serve; requires a loopback `bind` (default false). See [SECURITY.md](SECURITY.md). |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cached input]` dollars per MTok for the cost columns. The longest pattern in the model ID wins. Entries change or add to `BUILTIN_PRICES` in `pricing.py`. Without a cached-input price, cache reads cost 0.1× input. Default `{}`. |
 | `alerts` | `device_tokens_per_hour`, `util_warn` |
@@ -845,22 +845,27 @@ answer. The weekly chart and billing use general weekly quota.
   resets soonest** — weekly quota is use-it-or-lose-it, so the perishable
   account is spent first and no paid quota expires unused. The proxy also
   switches *proactively* (below the threshold) when another usable account's
-  weekly reset is at least `consume_first_margin_s` sooner.
+  weekly reset is at least `consume_first_margin_s` sooner. Until a new
+  reading arrives, a passed reset advances by whole weeks for ranking.
 - **`least-used`**: compare 5h utilization if present, otherwise the highest
   applicable utilization.
 - A cooldown plus a hysteresis margin stop accounts ping-ponging at the
   threshold; a hard limit (quota actually rejected) always switches
   immediately.
+- **Rejected tokens**: three consecutive upstream 401s from requests or probes
+  remove the account from both automatic routes and fallback routing. The
+  gateway probes it every five minutes and restores eligibility on a non-401
+  answer, subject to its quota. Strict pins still send to the pinned account.
 - **Burst vs quota 429s**: an ambiguous 429 paces that account and family
   using bounded `Retry-After`. A repeated ambiguous Fable 429 can temporarily
   exclude the account for Fable. An unexplained aggregate rejection blocks
   the affected family until recheck. Shared-claim exhaustion blocks both.
-- **Holds and recovery**: if every enabled account is blocked for a family,
+- **Holds and recovery**: if every account with a usable token is blocked for a family,
   its earliest relief is the first account whose applicable blockers all
   end. With `hold_max_s` set, the proxy waits until that relief or the hold
   deadline, then reselects. With holds off or the budget spent, if every account
   is still blocked, the proxy sends one upstream attempt. Each family cycles
-  through enabled accounts, starting with the one due to recover first, so
+  through those accounts, starting with the one due to recover first, so
   traffic can refresh stale quota readings.
 
 ### Preferring one account over another
@@ -947,7 +952,9 @@ Anthropic). The device's `CLAUDE_CODE_OAUTH_TOKEN` doesn't match any entry in
 **Client gets a 401 whose error body comes from Anthropic.** The *account
 token* the proxy swapped in was rejected upstream — on a previously working
 account this almost always means the setup token died (revoked, or hit its
-~1-year expiry). Re-mint with `claude setup-token`, then replace
+~1-year expiry). After three consecutive 401s the panel and
+`claude-rotate-admin status` show **Token rejected** with the time the streak
+began. Re-mint with `claude setup-token`, then replace
 `tokens/<name>.token` and restart, or on the Debian service run
 `sudo claude-rotate-admin add-token <name>` for the existing account.
 
@@ -959,7 +966,7 @@ that budget. Check `recent_events` in `/rotate/status` for a
 **"Why did it switch accounts?"** Every switch is an event in
 `/rotate/status` → `recent_events` (and the panel's *Recent switches*), with a
 reason: `quota_exhausted`, `utilization>=<threshold>`, `consume_first`,
-`priority_recovery`, `account_disabled`, or `manual` (someone used the panel's
+`priority_recovery`, `account_disabled`, `auth_failed`, or `manual` (someone used the panel's
 switch or ran `claude-rotate-admin rotate`). If you saw a 429 upstream but *no*
 switch, the verdict in the request's `rate_limits` audit entries identifies
 the outcome. See [Rotation policy](#rotation-policy).

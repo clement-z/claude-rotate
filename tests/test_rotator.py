@@ -140,6 +140,15 @@ R.STATE["accounts"] = {
 v = run(R.note_response("a", headers(u5=0.3, u7=0.4), 200))
 check("consume-first margin prevents churn", v is None and R.STATE["active_account"] == "a")
 
+fresh_state("a")
+R.STATE["accounts"] = {
+    "a": {"util_7d": 0.4, "reset_7d": now + 100000},
+    "b": {"util_7d": 0.4, "reset_7d": now - 10},
+}
+v = run(R.note_response("a", headers(u7=0.4), 200))
+check("consume-first does not switch to an account whose weekly window just rolled over",
+      v is None and R.STATE["active_account"] == "a")
+
 # 8. window that passed its reset counts as 0
 fresh_state("a")
 R.STATE["accounts"] = {"a": {"util_5h": 1.0, "reset_5h": now - 10, "util_7d": 0.9, "reset_7d": now - 10}}
@@ -351,7 +360,7 @@ with tempfile.TemporaryDirectory() as tmp:
         outlook = R.weekly_outlook(sample_time)
         check("weekly history, projection and billing use general 7d and its reset",
               R.HISTORY[-1]["accounts"] == {"a": [0.69, now + 200000]}
-              and R.weekly_reset("a") == now + 200000 and outlook["capacity"] == 100
+              and R.weekly_reset("a", now) == now + 200000 and outlook["capacity"] == 100
               and outlook["projection"][0][1:] == [69, 100]
               and abs(ledger[0] - 19) < 0.01 and ledger[1] == 0)
         check("weekly history stores when its underlying general reading arrived",

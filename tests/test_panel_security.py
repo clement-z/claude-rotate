@@ -298,6 +298,16 @@ elements.tip.parentNode=new Element();
   assert.equal(claims.match(/rejected/g)?.length,1);
   assert(!claims.includes('limit reached')&&!claims.includes('blocked'));
   assert(!claims.includes('>5h<')&&!claims.includes('<b>0%</b>'),'absent and expired usage do not show zero');
+  const rejectedAt=receipt-3600;
+  Object.assign(status.accounts[value+'2'],{auth_failed:true,auth_failures:3,auth_failed_since:rejectedAt});
+  status.recent_events.push({type:'auth_failed',account:value+'2',reason:'3 consecutive upstream 401s'});
+  await timers.get(10000)();
+  const since=new Date(rejectedAt*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'});
+  assert(elements.accounts.innerHTML.includes('Token rejected since '+since),'auth-failed card shows when rejection began');
+  assert(elements.accounts.innerHTML.includes('title="3 consecutive upstream 401s"'));
+  assert(elements.events.innerHTML.includes('&lt;mark')&&elements.events.innerHTML.includes('Token rejected'));
+  status.recent_events.pop();
+  delete status.accounts[value+'2'].auth_failed;
   Object.assign(status.accounts[value].claims['7d_oi'],{effective_utilization:null,freshness:'awaiting_reading',
     reset:receipt-60,blocked_until:receipt+300});
   await timers.get(10000)();

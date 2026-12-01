@@ -587,6 +587,8 @@ def account_eligibility(cfg: dict, state, name: str, family: str = "default"):
     reasons = account_unavailable(acct, token_status(acct))
     info = ((state or {}).get("accounts") or {}).get(name) or {}
     if isinstance(info, dict):
+        if info.get("auth_failed") is True:
+            reasons.append("token rejected upstream")
         now = time.time()
         reasons += claim_eligibility(status_claims(cfg, info, now), active_family_blocks(info, now), family)
     return reasons
@@ -1337,7 +1339,8 @@ def live_claim_view(claim: str, reading: dict) -> dict:
 
 def live_account_view(cfg: dict, account: dict, now: float) -> dict:
     out = {k: account[k] for k in ("effective_util_5h", "effective_util_7d", "last_seen", "status",
-                                   "disabled") if k in account}
+                                   "disabled", "auth_failed", "auth_failures", "auth_failed_since")
+           if k in account}
     if isinstance(account.get("eligible_by_family"), dict):
         out["eligible_by_family"] = {f: account["eligible_by_family"].get(f) is True for f in MODEL_FAMILIES}
     if isinstance(claims := account.get("claims"), dict):
@@ -1395,7 +1398,8 @@ def collect_status():
         info = info if isinstance(info, dict) else {}
         claims = status_claims(cfg, info, now)
         blocks = active_family_blocks(info, now)
-        available = not account_unavailable(acct, status)
+        auth_failed = info.get("auth_failed") is True
+        available = not auth_failed and not account_unavailable(acct, status)
         eligible = {f: available and not claim_eligibility(claims, blocks, f) for f in MODEL_FAMILIES}
         account = {
             "name": acct["name"], "disabled": bool(acct.get("disabled")), "priority": acct.get("priority", 100),
@@ -1403,6 +1407,8 @@ def collect_status():
             "token_file_bytes": status.get("bytes"), "token_file_mode": status.get("mode"),
             "claims": claims, "blocks_by_family": blocks, "eligible_by_family": eligible,
             "last_seen": info.get("last_seen"), "upstream_status": info.get("status"),
+            "auth_failed": auth_failed, "auth_failures": info.get("auth_failures", 0),
+            "auth_failed_since": info.get("auth_failed_since") if auth_failed else None,
             "eligible_for_rotate": eligible["default"],
         }
         for claim in ("5h", "7d"):
@@ -1525,6 +1531,9 @@ def cmd_status(args) -> int:
         out(f"  {acct['name']}: {token}; last seen {fmt_time(view['last_seen'])}; "
             f"upstream status {view.get('status', view['upstream_status']) or 'n/a'}"
             + (f" [{', '.join(flags)}]" if flags else ""))
+        if view["auth_failed"] is True:
+            out(f"    Token rejected since {fmt_time(view['auth_failed_since'])} "
+                f"({view['auth_failures']} consecutive upstream 401s)")
         for reading in view["claims"].values():
             if line := claim_line(reading, view["last_seen"], now):
                 out(line)
@@ -1587,6 +1596,9 @@ def cmd_status(args) -> int:
     if events:
         out("recent events:")
         for event in events:
+            if event.get("type") == "auth_failed":
+                out(f"  {event.get('ts')} {event.get('account')}: Token rejected ({event.get('reason')})")
+                continue
             family = event.get("family")
             out(f"  {event.get('ts')} " + (f"{family} " if family else "")
                 + f"{event.get('type')} {event.get('from')} -> {event.get('to')} ({event.get('reason')})")

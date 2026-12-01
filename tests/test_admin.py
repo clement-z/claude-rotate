@@ -425,6 +425,19 @@ def test_status_live_query_uses_header(f):
         assert set(report["live"]["accounts"]["acct-1"]["claims"]) == {"7d"}
         assert report["device_pins"][device] == {"account_pin": pin, "source": "config"}
         assert "device_pins" not in report["live"]
+
+        auth = {"auth_failed": True, "auth_failures": 3, "auth_failed_since": now - 120}
+        live_payload["accounts"]["acct-1"].update(auth, eligible_by_family=dict.fromkeys(active, False))
+        stored = json.loads(f.state.read_text())
+        stored["accounts"]["acct-1"].update(auth)
+        write_state(f, stored)
+        human = f.run("status")
+        assert "Token rejected since " in human.stdout and "3 consecutive upstream 401s" in human.stdout
+        f.set_active(False)
+        offline = f.run("status")
+        assert "Token rejected since " in offline.stdout and "3 consecutive upstream 401s" in offline.stdout
+        report = json.loads(f.run("status", "--json").stdout)
+        assert not any(report["accounts"][0]["eligible_by_family"].values())
     finally:
         server.shutdown()
         server.server_close()

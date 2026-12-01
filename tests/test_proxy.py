@@ -780,6 +780,72 @@ check("panel refuses to be framed", r.headers["content-security-policy"] == "fra
       and r.headers["x-frame-options"] == "DENY")
 
 # --- 9. idle-account usage refresh -------------------------------------------
+now = time.time()
+fresh_state(active="b", accounts={"a": {"last_seen": now}, "b": {"last_seen": now - 3600}})
+R.REFRESH_IDLE_S = 1800
+R._REFRESH_TRIED.clear()
+probes = []
+use_upstream(lambda req: httpx.Response(200, json={}))
+assert call().status_code == 200
+use_upstream(lambda req: probes.append(req.headers["authorization"]) or httpx.Response(200, json={}))
+asyncio.run(R.refresh_idle_accounts())
+check("a headerless answer does not delay a due quota probe",
+      probes == ["Bearer tok-b"] and R.STATE["accounts"]["b"]["last_seen"] == now - 3600)
+
+now = time.time()
+fresh_state(active="b", accounts={"a": {"last_seen": now}, "b": {"last_seen": now - 600}})
+R.STATE["version"] = R.STATE_VERSION
+R.REFRESH_IDLE_S = 1800
+R._REFRESH_TRIED.clear()
+R._REFRESH_TRIED["b"] = now - 30
+auth_calls = []
+
+
+def auth_upstream(req):
+    account = req.headers["authorization"][-1]
+    auth_calls.append(account)
+    return httpx.Response(401 if account == "b" else 200, json={})
+
+
+use_upstream(auth_upstream)
+with patch.object(R, "STATE_PATH", tmp / "auth-state.json"), \
+        patch.object(R, "save_state", lambda: R.write_state(R.STATE)), \
+        patch.object(R.time, "time", return_value=now) as clock:
+    replies = []
+    for step in range(3):
+        clock.return_value = now + step
+        replies.append(call().status_code)
+    status = call(path="/rotate/status", method="GET").json()
+    check("three upstream 401s drain both routes while passing the original answers to the caller",
+          replies == [401] * 3 and auth_calls == ["b"] * 3
+          and status["active_by_family"] == {"default": "a", "fable": "a"}
+          and status["accounts"]["b"]["auth_failed"]
+          and status["accounts"]["b"]["auth_failures"] == 3
+          and status["accounts"]["b"]["auth_failed_since"] == now
+          and not any(status["accounts"]["b"]["eligible_by_family"].values())
+          and sum(e["type"] == "auth_failed" for e in status["recent_events"]) == 1)
+    R.STATE = R.load_state()
+    view = call(path="/rotate/status", method="GET").json()["accounts"]["b"]
+    check("the first and last upstream 401 times survive a reload",
+          view["auth_failed"] and view["auth_failed_since"] == now and view["last_401_at"] == now + 2)
+    with patch.dict(R.CFG, {"account_pins": {"laptop": {"account": "b", "mode": "fallback"}}}):
+        assert call().status_code == 200 and auth_calls[-1] == "a"
+    with patch.dict(R.CFG, {"account_pins": {"laptop": {"account": "b", "mode": "strict"}}}):
+        assert call().status_code == 401 and auth_calls[-1] == "b"
+    check("fallback skips an auth-failed account and a strict pin still reaches it", auth_calls == list("bbbab"))
+
+    probes = []
+    use_upstream(lambda req: probes.append(req.headers["authorization"]) or httpx.Response(200, json={}))
+    with patch.object(R.time, "time", return_value=now + 269):
+        asyncio.run(R.refresh_idle_accounts())
+    assert not probes
+    with patch.object(R.time, "time", return_value=now + 270):
+        asyncio.run(R.refresh_idle_accounts())
+        view = call(path="/rotate/status", method="GET").json()["accounts"]["b"]
+    check("a headerless 200 at the five-minute probe clears and restores the account",
+          probes == ["Bearer tok-b"] and not view["auth_failed"] and view["auth_failures"] == 0
+          and view["auth_failed_since"] is None and all(view["eligible_by_family"].values()))
+
 fresh_state(active="a", accounts={"a": {"last_seen": time.time()},
                                   "b": {"last_seen": time.time() - 7200, "util_7d": 0.01}})
 R.REFRESH_IDLE_S = 1800
