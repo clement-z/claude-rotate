@@ -878,9 +878,11 @@ device key in its API key setting. Requests on a pinned path start with the
 first key in the set. A 401, 402, or 429 replays the request with the next key,
 if any, including for non-idempotent requests such as POST. The gateway returns
 the final upstream response and masks any echo of the API key in its error
-headers or body. Native Anthropic pins forward raw
-Anthropic paths and bypass the root Chat Completions translator. API requests
-bypass subscription selection, family routing, pacing, Fable limits and SIWC
+headers or body. It also masks the last four or more characters of the key
+where they follow a redaction marker (`***`, `...` or `…`), as in a provider's
+partly hidden `sk-...abcd`; a key tail without a marker passes through. Native
+Anthropic pins forward raw Anthropic paths and bypass the root Chat Completions
+translator. API requests bypass subscription selection, family routing, pacing, Fable limits and SIWC
 catalog aliases. The service still requires a configured Claude subscription
 account at startup.
 

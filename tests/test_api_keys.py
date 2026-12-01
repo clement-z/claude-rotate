@@ -87,6 +87,10 @@ def answer(req):
         if req.headers["x-mock-echo-key"] == "stream":
             return httpx.Response(status, headers=headers | {"content-type": "text/event-stream"},
                                   stream=EchoedError(f"data: rejected Bearer {key}\n\n"))
+        if req.headers["x-mock-echo-key"] == "partial":
+            return httpx.Response(status, headers={"www-authenticate": f'Bearer error="key ...{key[-7:]}"'},
+                                  json={"error": f"Incorrect API key provided: {key[:5]}{'*' * 20}{key[-6:]}. "
+                                                 f"Not a marker: ...{key[-3:]}, {key[-6:]}"})
         return httpx.Response(status, headers=headers, json={"error": f"rejected Bearer {key}"})
     if req.url.host == "api.anthropic.com":
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
@@ -233,6 +237,13 @@ async def main():
             assert response.headers["x-request-id"] == "mock-id"
             assert "etag" not in response.headers and "content-digest" not in response.headers
             assert "fake-secret" not in R.AUDIT_PATH.read_text()
+        statuses.append(401)
+        response = await client.post("/openai/v1/responses", content=body,
+                                     headers=headers | {"x-mock-echo-key": "partial"})
+        key = seen[-1].headers["authorization"].removeprefix("Bearer ")
+        assert response.json()["error"] == (f"Incorrect API key provided: {key[:5]}{'*' * 20}[redacted]. "
+                                            f"Not a marker: ...{key[-3:]}, {key[-6:]}"), response.text
+        assert response.headers["www-authenticate"] == 'Bearer error="key ...[redacted]"'
         before = len(seen)
         response = await client.post("/openai/v1/responses", content=body,
                                      headers={"authorization": "Bearer fake-unavailable-key"})

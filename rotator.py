@@ -4114,6 +4114,30 @@ def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
     audit(rec)
 
 
+REDACTION_MARK = r"(?:\*{3,}|\.{3,}|…|(?:•){3,})"
+REDACTION_MARKS = {str: re.compile(REDACTION_MARK), bytes: re.compile(REDACTION_MARK.encode())}
+
+
+def mask_key_echo(text, secret, redaction):
+    """Mask the key, and a tail of 4 or more of its last characters that follows a
+    redaction marker, as in a provider's "sk-...abcd" or "sk-****abcd". A tail
+    without a marker is left alone: it cannot be told apart from other text."""
+    text = text.replace(secret, redaction)
+    pieces, done = [], 0
+    for mark in REDACTION_MARKS[type(text)].finditer(text):
+        at = mark.end()
+        if mark.start() < done or len(head := text[at:at + 4]) < 4:
+            continue
+        i = secret.find(head)
+        while i != -1 and not text.startswith(secret[i:], at):
+            i = secret.find(head, i + 1)
+        if i != -1:
+            pieces += (text[done:at], redaction)
+            done = at + len(secret) - i
+    pieces.append(text[done:])
+    return text[:0].join(pieces)
+
+
 async def forward(request: Request, prov, device: str, path: str, body: bytes, model: dict, hold: Hold, refuse,
                   *, body_changed=False):
     """The provider's own route: its upstream and its credential."""
@@ -4166,7 +4190,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     error_secret = prov.keys[notes["api_key"]] if api_key and upstream.is_error else None
     if error_secret:
         redaction = "#" if error_secret in "[redacted]" else "[redacted]"
-        resp_headers = {name: value.replace(error_secret, redaction) for name, value in resp_headers.items()
+        resp_headers = {name: mask_key_echo(value, error_secret, redaction) for name, value in resp_headers.items()
                         if error_secret.lower() not in name}
     if isinstance(prov, providers.OpenAISiwc) and path == "/v1/responses":
         if gateway_tag := prov.catalog_etags.get(resp_headers.get("x-models-etag")):
@@ -4231,7 +4255,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         targets = {error_secret.encode(), json.dumps(error_secret)[1:-1].encode()}
         original = content
         for target in sorted(targets, key=len, reverse=True):
-            content = content.replace(target, redaction.encode())
+            content = mask_key_echo(content, target, redaction.encode())
         if content != original:
             for name in REPRESENTATION_VALIDATORS:
                 resp_headers.pop(name, None)
