@@ -860,6 +860,12 @@ def test_api_key_admin(f):
                                           "CLAUDE_ROTATE_STATE": str(f.state),
                                           "CLAUDE_ROTATE_AUDIT": str(f.tmp / "audit.jsonl")}, timeout=15)
     assert startup.returncode == 0, startup.stderr
+    path.chmod(0o640)
+    f.reset_calls()
+    result = f.run("activate")
+    assert result.returncode == 0 and "warning: API key 'first'" in result.stdout
+    assert not any("disable --now" in c for c in f.calls())
+    path.chmod(0o600)
     assert f.run("add-api-key", "paid", "second", input=secret + "-second").returncode == 0
     assert f.cfg()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
     assert f.run("pin-api-key-set", "paid-test-device", "paid").returncode == 0

@@ -29,10 +29,13 @@ cfg = {
         "desk": {"key": "fake-desk-key", "providers": ["anthropic", "openai", "openrouter"],
                  "api_key_pins": {"anthropic": "claude-paid", "openai": "gpt-paid", "openrouter": "router"}},
         "other": {"key": "fake-other-key", "providers": ["anthropic", "openai", "openrouter"]},
+        "unavailable": {"key": "fake-unavailable-key", "providers": ["openai"],
+                        "api_key_pins": {"openai": "down-set"}},
     },
     "api_key_sets": {
         "claude-paid": {"provider": "anthropic", "keys": ["primary", "backup", "last"]},
-        "gpt-paid": {"provider": "openai", "keys": ["openai-paid"]},
+        "gpt-paid": {"provider": "openai", "keys": ["missing-first", "openai-paid"]},
+        "down-set": {"provider": "openai", "keys": ["missing-only"]},
         "router": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["router-paid"]},
     },
     "prices_per_mtok": {"paid-model": [2, 4]},
@@ -215,12 +218,20 @@ async def main():
             assert response.headers["x-request-id"] == "mock-id"
             assert "etag" not in response.headers and "content-digest" not in response.headers
             assert "fake-secret" not in R.AUDIT_PATH.read_text()
+        before = len(seen)
+        response = await client.post("/openai/v1/responses", content=body,
+                                     headers={"authorization": "Bearer fake-unavailable-key"})
+        assert response.status_code == 503 and "down-set" in response.text and len(seen) == before
+        status = (await client.get("/rotate/status", headers=headers)).json()
+        assert status["api_key_sets"]["down-set"]["state"] == "down"
+        assert status["api_key_sets"]["gpt-paid"]["unavailable"] == ["missing-first"]
+        stats = (await client.get("/rotate/stats", headers=headers)).json()
+        assert any("down-set" in alert["text"] for alert in stats["alerts"])
 
 
 def validate_startup():
     failures = []
     for section, name, value, message in (
-        ("api_key_sets", "missing", {"provider": "openai", "keys": ["missing"]}, "0600 token file"),
         ("api_key_sets", "duplicate", {"provider": "openai", "keys": ["primary"]}, "unique across sets"),
         ("api_key_sets", "native", {"provider": "anthropic", "upstream": "https://fake.test", "keys": ["extra"]},
          "needs provider and keys"),
@@ -241,23 +252,29 @@ def validate_startup():
         candidate = deepcopy(cfg)
         candidate[section][name] = value
         failures.append((candidate, message))
-    def startup(candidate):
+    def startup(candidate, command="import rotator"):
         config.write_text(json.dumps(candidate))
-        return subprocess.run([sys.executable, "-c", "import rotator"], capture_output=True, text=True, timeout=15)
+        return subprocess.run([sys.executable, "-c", command], capture_output=True, text=True, timeout=15)
     for candidate, message in failures:
         child = startup(candidate)
         assert child.returncode != 0 and message in child.stderr, (message, child.stderr)
         assert "fake-secret" not in child.stderr
     path = BASE / "tokens" / "api-key.primary.token"
+    check_unavailable = ('import rotator as R; assert "primary" in '
+                         'R.API_KEY_SETS["claude-paid"].status()["unavailable"]')
     path.chmod(0o640)
-    child = startup(cfg)
-    assert child.returncode != 0 and "0600 token file" in child.stderr
+    assert startup(cfg, check_unavailable).returncode == 0
     path.chmod(0o600)
     target = BASE / "tokens" / "api-key.other.token"
     path.rename(target)
     path.symlink_to(target)
-    child = startup(cfg)
-    assert child.returncode != 0 and "0600 token file" in child.stderr
+    assert startup(cfg, check_unavailable).returncode == 0
+    path.unlink()
+    path.symlink_to(path.name)
+    assert startup(cfg, check_unavailable).returncode == 0
+    path.unlink()
+    path.touch(mode=0o600)
+    assert startup(cfg, check_unavailable).returncode == 0
     path.unlink()
     target.rename(path)
     candidate = deepcopy(cfg)

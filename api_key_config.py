@@ -1,5 +1,6 @@
 """Shared API-key set and device-pin validation for the gateway and admin CLI."""
 import re
+import stat
 from pathlib import PurePath
 from urllib.parse import urlsplit
 
@@ -95,14 +96,14 @@ def device_pins(entry: dict, grants: list, sets: dict) -> dict:
     return pins
 
 
-def credential_identity(path):
+def credential_identity(path, *, follow_symlinks=True):
     try:
-        info = path.stat()
+        info = path.stat(follow_symlinks=follow_symlinks)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError:
         raise ConfigError("unable to check credential file identity") from None
-    return info.st_dev, info.st_ino
+    return (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else None
 
 
 def other_credentials(cfg: dict, config_dir, state_dir):
@@ -123,7 +124,7 @@ def validate_key_identities(cfg: dict, sets: dict, config_dir, state_dir) -> Non
     others = {credential_identity(path) for path in other_credentials(cfg, config_dir, state_dir)}
     for spec in sets.values():
         for key in spec["keys"]:
-            identity = credential_identity(config_dir / "tokens" / token_name(key))
+            identity = credential_identity(config_dir / "tokens" / token_name(key), follow_symlinks=False)
             if identity is not None and identity in others:
                 raise ConfigError(f"API key '{key}' shares a credential file with another key, account or provider")
             others.add(identity)

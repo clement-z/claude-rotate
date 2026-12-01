@@ -272,7 +272,7 @@ class APIKeySet:
         self.client = httpx.AsyncClient(timeout=TIMEOUT, cookies=NO_COOKIES)
 
     @staticmethod
-    def load_key(directory: Path, name: str) -> str:
+    def load_key(directory: Path, name: str) -> str | None:
         try:
             if directory.is_symlink():
                 raise OSError("symlink")
@@ -285,22 +285,30 @@ class APIKeySet:
             if not token or len(token) > 8192 or any(not 33 <= ord(ch) <= 126 for ch in token):
                 raise ValueError("invalid token")
         except (OSError, ValueError):
-            raise SystemExit(f"API key '{name}' needs a nonempty, regular 0600 token file") from None
+            return None
         return token
 
+    def status(self) -> dict:
+        unavailable = [name for name, key in self.keys.items() if key is None]
+        state = "down" if len(unavailable) == len(self.keys) else "degraded" if unavailable else "ok"
+        return {"provider": self.name, "keys": list(self.keys), "state": state, "unavailable": unavailable}
+
     async def send(self, method: str, url: httpx.URL, headers: dict, body: bytes, alive=None):
+        available = [(name, key) for name, key in self.keys.items() if key is not None]
+        if not available:
+            raise ProviderDown(f"API key set '{self.set_name}' has no usable keys")
         if self.name == ANTHROPIC:
             headers.setdefault("anthropic-version", "2023-06-01")
             beta = [v.strip() for v in headers.pop("anthropic-beta", "").split(",")
                     if v.strip() and v.strip().lower() != "oauth-2025-04-20"]
             if beta:
                 headers["anthropic-beta"] = ", ".join(beta)
-        for i, (name, key) in enumerate(self.keys.items()):
+        for i, (name, key) in enumerate(available):
             await _check(alive)
             auth = {"x-api-key": key} if self.name == ANTHROPIC else {"authorization": f"Bearer {key}"}
             request = self.client.build_request(method, url, headers=headers | auth, content=body)
             upstream = await self.client.send(request, stream=True)
-            if upstream.status_code not in (401, 402, 429) or i == len(self.keys) - 1:
+            if upstream.status_code not in (401, 402, 429) or i == len(available) - 1:
                 return upstream, i, {"api_key": name}
             await upstream.aclose()
 

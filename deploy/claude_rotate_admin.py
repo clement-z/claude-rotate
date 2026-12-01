@@ -454,7 +454,7 @@ def readiness(cfg: dict):
             status = token_status({"token_file": str(path)})
             if (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
                     or not inside_tokens_dir(path)):
-                problems.append(f"API key '{name}' needs a nonempty, regular 0600 token file")
+                warnings.append(f"API key '{name}' needs a nonempty, regular 0600 token file and will be skipped")
     account_names = {account["name"] for account in cfg["accounts"]}
     for k, v in devices.items():
         names = device_providers(v)

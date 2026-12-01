@@ -1868,6 +1868,7 @@ async def rotate_status(request: Request):
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
         "weekly": weekly_outlook(now),
+        "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
     }
@@ -2355,6 +2356,11 @@ def aggregate_audit() -> dict:
     limited = now < _AUDIT_CACHE.get("limited_until", 0)
     alerts = ([{"level": "warn", "text": "Statistics are partial: older history was "
                 "rotated, skipped or dropped to stay within resource limits."}] if limited else [])
+    api_key_status = {name: route.status() for name, route in API_KEY_SETS.items()}
+    for name, info in api_key_status.items():
+        if info["unavailable"]:
+            alerts.append({"level": "warn", "text": f"API key set {name}: {info['state']} · "
+                                                     + ", ".join(info["unavailable"])})
     for dev, toks in device_hour_tokens.items():
         if toks > ALERT_CFG["device_tokens_per_hour"]:
             alerts.append({"level": "warn",
@@ -2399,8 +2405,7 @@ def aggregate_audit() -> dict:
             "devices": devices, "by_device": by_device,
             "by_model": by_model, "by_account": by_account, "by_provider": by_provider, "alerts": alerts,
             "api_keys": {"by_key": by_api_key, "by_device": api_keys_by_device,
-                         "sets": {name: {"provider": s["provider"], "keys": s["keys"]}
-                                  for name, s in CFG.get("api_key_sets", {}).items()}}}
+                         "sets": api_key_status}}
 
 
 USAGE_PATH = STATE_PATH.with_name("device_usage.json")
