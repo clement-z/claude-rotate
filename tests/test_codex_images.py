@@ -12,6 +12,7 @@ temporary directory, and the JWTs are made here.
 import asyncio
 import base64
 import gzip
+import hashlib
 import json
 import os
 import stat
@@ -757,7 +758,8 @@ async def variant_catalog():
               and r.json()["metadata"] == catalog["metadata"])
         check("catalog rewrite keeps the query and replaces stale representation headers",
               siwc["openai"].calls[-1].url.query == b"client_version=0.172.0&extra=a%20b"
-              and r.headers.get("etag") != headers["etag"] and int(r.headers["content-length"]) == len(r.content))
+              and r.headers.get("etag") == f'"{hashlib.sha256(r.content).hexdigest()}"'
+              and int(r.headers["content-length"]) == len(r.content))
 
     for raw in (b"not JSON", b'{ "data": [] }', b'{ "models": {} }', b'[ ]', b'{ "models": [] }'):
         with patch.object(siwc["openai"], "answer", lambda _: httpx.Response(200, headers=headers, content=raw)):
@@ -922,6 +924,25 @@ async def variant_catalog_head():
               and all(r.headers.get(h) == (None if mutates else headers[h]) for h in headers if h != "content-type"))
 
 
+async def variant_etag():
+    base = {"slug": "gpt-6.2-astra", "display_name": "Astra", "max_context_window": 872000}
+    tag = '"upstream"'
+    def catalog(_):
+        return httpx.Response(200, headers={"etag": tag}, json={"models": [base]})
+    with patch.object(siwc["openai"], "answer", catalog):
+        first, _ = await call("GET", "/openai/v1/models")
+        again, _ = await call("GET", "/openai/v1/models")
+    check("rewritten catalogs use a stable strong ETag for their actual bytes",
+          first.headers.get("etag") == again.headers.get("etag") == f'"{hashlib.sha256(first.content).hexdigest()}"')
+    for header, expected in ((tag, first.headers.get("etag")), ('"new-upstream"', '"new-upstream"')):
+        def streamed(_):
+            return httpx.Response(200, headers={"x-models-etag": header}, stream=Body(b"data: [DONE]\n\n"))
+        with patch.object(siwc["openai"], "answer", streamed):
+            r, _ = await call("POST", "/openai/v1/responses")
+        check(f"responses model catalog validator {header} signals a refresh only for an unknown upstream tag",
+              r.status_code == 200 and r.headers.get("x-models-etag") == expected and r.content == b"data: [DONE]\n\n")
+
+
 async def main():
     global C
     now = time.time()
@@ -937,6 +958,7 @@ async def main():
     await nested_variants()
     await variant_numbers()
     await variant_catalog_head()
+    await variant_etag()
 
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None

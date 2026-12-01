@@ -35,6 +35,7 @@ A device key given as a string reaches the Claude accounts only; an object
 
 import asyncio
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -3926,6 +3927,10 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
     resp_headers = response_headers(upstream, "set-cookie", "content-security-policy", "date", "server")
     resp_headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'none'"
     resp_headers["x-rotate-provider"] = prov.name
+    if isinstance(prov, providers.OpenAISiwc) and path == "/v1/responses" and prov.catalog_etags:
+        upstream_tag, gateway_tag = prov.catalog_etags
+        if resp_headers.get("x-models-etag") == upstream_tag:
+            resp_headers["x-models-etag"] = gateway_tag
 
     catalog = variant_catalog and upstream.status_code == 200 and request.method == "GET"
     catalog_head = variant_catalog and upstream.status_code == 200 and request.method == "HEAD"
@@ -3981,14 +3986,19 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         await upstream.aclose()
         audit(rec | {"status": 502, "upstream_status": upstream.status_code})
         return refuse(502, f"provider '{prov.name}' broke off its answer ({type(exc).__name__})", "api_error")
-    aliases = {}
+    aliases, catalog_etags = {}, None
     try:
         data = load_model_json(content) if catalog else json.loads(content)
         rec["usage"] = providers.usage_of(data, **metering)
         if catalog and (aliases := prov.add_model_variants(data)):
             content = encode_catalog(data)
+            upstream_tag = resp_headers.get("etag")
             for name in REPRESENTATION_VALIDATORS:
                 resp_headers.pop(name, None)
+            gateway_tag = f'"{hashlib.sha256(content).hexdigest()}"'
+            resp_headers["etag"] = gateway_tag
+            if upstream_tag:
+                catalog_etags = upstream_tag, gateway_tag
     except HTTPException as exc:
         audit(rec | {"status": exc.status_code, "upstream_status": upstream.status_code})
         return refuse(exc.status_code, exc.detail, "api_error")
@@ -3996,6 +4006,7 @@ async def forward(request: Request, prov, device: str, path: str, body: bytes, m
         aliases = {}
     if catalog:
         prov.active_model_variants = aliases
+        prov.catalog_etags = catalog_etags
     audit_api_answer(rec, api_key, metering["charged"])
     return head_length(Response(content=content, status_code=upstream.status_code, headers=resp_headers),
                        request, upstream, omit=catalog_head)

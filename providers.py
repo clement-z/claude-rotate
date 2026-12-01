@@ -368,6 +368,7 @@ class OpenAISiwc:
         self.model_variants = load_model_variants(name, spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         self.active_model_variants: dict[str, str] = {}
         self.model_collisions: set[str] = set()
+        self.catalog_etags: tuple[str, str] | None = None
         # Named after the provider, in a directory of its own: two providers can never
         # hold the same rotating credential, and no other file shares the names.
         self.path = state_dir / "credentials" / f"{name}{self.suffix}"
