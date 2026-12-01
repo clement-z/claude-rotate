@@ -306,6 +306,12 @@ elements.tip.parentNode=new Element();
   assert(elements.accounts.innerHTML.includes('Token rejected since '+since),'auth-failed card shows when rejection began');
   assert(elements.accounts.innerHTML.includes('title="3 consecutive upstream 401s"'));
   assert(elements.events.innerHTML.includes('&lt;mark')&&elements.events.innerHTML.includes('Token rejected'));
+  const activeBefore=status.active_by_family;
+  status.active_by_family={default:null,fable:null};
+  await timers.get(10000)();
+  assert(elements.pills.innerHTML.includes('Default: no route')&&elements.pills.innerHTML.includes('Fable: no route'));
+  assert(!elements.accounts.innerHTML.includes('Default active')&&!elements.accounts.innerHTML.includes('Fable active'));
+  status.active_by_family=activeBefore;
   status.recent_events.pop();
   delete status.accounts[value+'2'].auth_failed;
   Object.assign(status.accounts[value].claims['7d_oi'],{effective_utilization:null,freshness:'awaiting_reading',

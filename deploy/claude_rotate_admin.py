@@ -1405,8 +1405,6 @@ def collect_status():
     state = state or {}
     legacy_active = state.get("active_account") or default_state(cfg)["active_account"]
     routes = state.get("routes") or {}
-    report["active_by_family"] = {f: routes.get(f, {}).get("active_account", legacy_active) for f in MODEL_FAMILIES}
-    report["active_account"] = report["active_by_family"]["default"]
     report["active_account_source"] = "state file" if state else "default (first account)"
     report["last_switch_ts"] = routes.get("default", {}).get("last_switch_ts", state.get("last_switch_ts"))
     accounts = []
@@ -1435,6 +1433,10 @@ def collect_status():
                 account[f"reset_{claim}"] = claims[claim]["reset"]
         accounts.append(account)
     report["accounts"] = accounts
+    active = {f: routes.get(f, {}).get("active_account", legacy_active) for f in MODEL_FAMILIES}
+    available_names = [acct["name"] for acct in accounts if not acct["auth_failed"] and not acct["disabled"]]
+    report["active_by_family"] = {f: name if name in available_names else None for f, name in active.items()}
+    report["active_account"] = report["active_by_family"]["default"]
     report["devices"], report["device_pins"] = [], {}
     for name, entry in cfg["devices"].items():
         key = device_key(entry) or ""

@@ -1190,4 +1190,40 @@ check("panel_tailnet: a cross-site post through Serve is refused",
                                                    "sec-fetch-site": "cross-site"}).status_code == 403)
 R.PANEL_TAILNET = False
 
+fresh_state()
+assert sw({"account": "b"}).status_code == 200
+use_upstream(lambda req: httpx.Response(401, json={}))
+for _ in range(3):
+    assert call().status_code == 401
+routes = call(path="/rotate/status", method="GET").json()
+refusal = sw({"account": "b"})
+check("a confirmed token rejection drops manual preferences and a new switch explains why",
+      routes["active_by_family"] == {"default": "a", "fable": "a"}
+      and routes["manual_by_family"] == {"default": None, "fable": None}
+      and refusal.status_code == 409 and "token rejected" in refusal.json()["error"])
+
+failed = {"auth_failed": True, "auth_failures": 3, "last_401_at": time.time() - 10}
+fresh_state(accounts={"a": failed.copy(), "b": failed.copy()})
+routes = call(path="/rotate/status", method="GET").json()
+seen = []
+def recovery_upstream(req):
+    seen.append(req.headers["authorization"][-1])
+    return httpx.Response(401 if len(seen) <= 2 else 200, json={})
+use_upstream(recovery_upstream)
+with patch.object(R, "HOLD_MAX_S", 0.3):
+    replies = [call().status_code for _ in range(4)]
+records = audit_recs()
+check("when all tokens are rejected, traffic rotates once per request and audits the real answers",
+      replies == [401, 401, 200, 200] and seen == list("abaa")
+      and [(rec["account"], rec["status"]) for rec in records] == list(zip(seen, replies)))
+check("status shows no active route while all enabled tokens are rejected",
+      routes["active_account"] is None and routes["active_by_family"] == {"default": None, "fable": None})
+
+fresh_state(accounts={"a": failed.copy(), "b": failed.copy()})
+use_upstream(lambda req: httpx.Response(429, headers=unified(u7="1", status="rejected"), json=returned_error))
+recovery = call(chat, body=chat_body)
+record, = audit_recs()
+check("chat relays and audits the upstream 429 from an all-rejected recovery attempt",
+      recovery.status_code == record["status"] == 429 and len(record["rate_limits"]) == 1)
+
 print(f"\nall {PASS} checks passed")

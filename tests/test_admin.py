@@ -451,6 +451,7 @@ def test_status_live_query_uses_header(f):
         assert "Token rejected since " in offline.stdout and "3 consecutive upstream 401s" in offline.stdout
         report = json.loads(f.run("status", "--json").stdout)
         assert not any(report["accounts"][0]["eligible_by_family"].values())
+        assert report["active_by_family"] == {"default": None, "fable": "acct-2"}
     finally:
         server.shutdown()
         server.server_close()

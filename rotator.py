@@ -657,6 +657,11 @@ def family_route(family: str) -> dict:
     return STATE["routes"][family]
 
 
+def active_route_account(family: str) -> str | None:
+    account = family_route(family)["active_account"]
+    return account if account in ACCOUNTS and routable(account) else None
+
+
 def project_default_route() -> None:
     route = family_route("default")
     STATE.update(active_account=route["active_account"], last_switch_ts=route["last_switch_ts"])
@@ -1489,8 +1494,9 @@ async def rotate_status(request: Request):
         if info.get("reset_7d"):
             info["reset_7d_in_h"] = max(0, round((info["reset_7d"] - now) / 3600, 1))
         accounts[name] = info
-    active = {family: family_route(family)["active_account"] for family in MODEL_FAMILIES}
-    manual = {family: family_route(family).get("manual_account") for family in MODEL_FAMILIES}
+    active = {family: active_route_account(family) for family in MODEL_FAMILIES}
+    manual = {family: family_route(family).get("manual_account") if active[family] else None
+              for family in MODEL_FAMILIES}
     pins = {}
     for device in CFG["devices"]:
         if granted(device, ANTHROPIC):
@@ -1563,10 +1569,12 @@ async def rotate_switch(request: Request):
                 family_route(family)["manual_account"] = None
             project_default_route()
             save_state()
-            return {"active_account": STATE["active_account"], "pinned": None}
+            return {"active_account": active_route_account("default"), "pinned": None}
         target = body.get("account")
         if not isinstance(target, str) or target not in ACCOUNTS:
             return JSONResponse({"error": "unknown account"}, status_code=404)
+        if STATE["accounts"].get(target, {}).get("auth_failed"):
+            return JSONResponse({"error": f"{target} token rejected"}, status_code=409)
         eligible = [family for family in MODEL_FAMILIES if usable(target, family)]
         if not eligible:
             return JSONResponse({"error": f"{target} is disabled or at a switch threshold"},
@@ -1579,7 +1587,7 @@ async def rotate_switch(request: Request):
             route["manual_account"] = target
         project_default_route()
         save_state()
-    return {"active_account": STATE["active_account"], "pinned": STATE.get("pinned")}
+    return {"active_account": active_route_account("default"), "pinned": STATE.get("pinned")}
 
 
 def same_origin_json(request: Request) -> bool:
@@ -2769,7 +2777,7 @@ async function refresh(){
   const i=accts.findIndex(([n])=>n===active.default);
   const nxt=accts.slice(i+1).concat(accts.slice(0,i+1)).find(([n,a])=>canRotate(n,a))?.[0];
   $('host').textContent=location.host||'';
-  $('pills').innerHTML=Object.entries(active).map(([f,n])=>`<span class="pill">${familyLabel(f)}: ${esc(n||'–')}</span>`).join('')
+  $('pills').innerHTML=Object.entries(active).map(([f,n])=>`<span class="pill">${familyLabel(f)}: ${esc(n||'no route')}</span>`).join('')
     +`<button class="linkbtn" data-sw="${esc(nxt)}"${nxt?'':' disabled title="no other account is eligible"'}>Rotate</button> <span class="pill">${esc(st.strategy)} &middot; ${accts.length} accounts &middot; ${Object.keys(stats.devices||{}).length} devices</span>`
     +Object.entries(st.providers||{}).map(([n,p])=>`<span class="pill" title="${esc(p.reason||p.unsaved||p.last_error||p.kind)}"><span class="dot" style="background:var(--${['down','unavailable'].includes(p.state)?'crit':p.state!=='ok'||p.unsaved||p.last_error?'warn':'good'})"></span>${esc(n)}</span>`).join('');
   $('alerts').innerHTML=(stats.alerts||[]).map(a=>`<div class="banner ${a.level==='warn'?'warn':''}">&#9888; <span><b>${a.level==='warn'?'Warning':'Note'}</b> ${esc(a.text)}</span></div>`).join('');
@@ -2923,13 +2931,16 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
                 if account is None:
                     account = select_account(route_family, now, update=policy == "automatic")
                 all_blocked = account is None
+                all_rejected = False
                 if all_blocked:
                     enabled = [name for name in ACCOUNTS if routable(name)]
-                    if not enabled:
-                        if any(not disabled(name) for name in ACCOUNTS):
-                            raise HTTPException(status_code=503, detail="all enabled account tokens were rejected")
-                        raise HTTPException(status_code=503, detail="no enabled accounts")
-                    wait = min(earliest_relief(route_family, now) - now, hold_deadline - time.monotonic())
+                    all_rejected = not enabled
+                    if all_rejected:
+                        enabled = [name for name in ACCOUNTS if not disabled(name)]
+                        if not enabled:
+                            raise HTTPException(status_code=503, detail="no enabled accounts")
+                    wait = 0 if all_rejected else min(earliest_relief(route_family, now) - now,
+                                                     hold_deadline - time.monotonic())
                     if wait > 0:
                         source = family_route(route_family)["active_account"]
                         STATE["events"].append({
@@ -2992,7 +3003,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
             retry = (verdict == "exhausted" and time.monotonic() < hold_deadline
                      or verdict in ("switched", "burst") and retries < 5)
             if all_blocked or not retry:
-                return upstream, account, retries, verdict
+                return upstream, account, retries, None if all_rejected else verdict
             content = await bounded_response(upstream)
             rate_limit_error(entry, content, upstream.headers)
             if verdict == "burst":

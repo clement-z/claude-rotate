@@ -856,7 +856,10 @@ answer. The weekly chart and billing use general weekly quota.
   gateway requires a 401 from its own inference probe before excluding the
   account from automatic and fallback routing. It checks rejected tokens every
   five minutes. A 2xx or valid quota headers can restore eligibility, subject
-  to quota. Strict pins still send to the pinned account.
+  to quota. Strict pins still send to the pinned account. If every enabled
+  token is rejected, each request tries one of them in round-robin order and
+  relays the upstream result. The panel shows no active route when the selected
+  token is rejected.
 - **Burst vs quota 429s**: an ambiguous 429 paces that account and family
   using bounded `Retry-After`. A repeated ambiguous Fable 429 can temporarily
   exclude the account for Fable. An unexplained aggregate rejection blocks
