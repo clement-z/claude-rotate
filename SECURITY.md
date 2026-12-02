@@ -1,189 +1,118 @@
-# Security and deployment
+# Security
 
-This proxy holds account credentials and grants every registered device access
-to the shared account pool. Treat device keys as secrets and give them only to
-trusted clients. All device keys can view the account and device usage dashboard
-and switch the active account from it; there is no separate administrator role or
-per-device quota enforcement.
+The gateway holds every account credential and lends the pool to every
+registered device. It is built for a trusted private deployment: no tenant
+isolation, no per-device quota, no administrator role. Any key with the
+`anthropic` grant can use all Claude accounts and view the panel; changing
+routing from the panel also needs the panel PIN code.
 
-## Tailscale deployment
+## Network
 
-Keep `bind` at `127.0.0.1` and use Tailscale Serve:
+Keep `bind` at `127.0.0.1` and publish with Tailscale Serve
+(`tailscale serve --bg http://127.0.0.1:8484`), never Funnel. Restrict tailnet
+access to the users and devices that need it. Binding to the server's Tailscale
+IP also works; avoid `0.0.0.0` unless a firewall closes every other interface.
+The gateway speaks plain HTTP, so the transport must be private.
 
-```sh
-tailscale serve --bg http://127.0.0.1:8484
-```
+`panel_tailnet: true` opens the panel and its JSON endpoints to any request that
+carries `Tailscale-User-Login`. Serve sets that header for tailnet users (not
+tagged devices, not Funnel) and strips client copies, and the setting requires a
+loopback bind, so only Serve or a process on the server itself can add it. The
+panel shows account and device names, the last 4 characters of device keys and
+usage, never tokens or message content. Proxy routes always need a device key.
 
-Use the resulting HTTPS URL as `public_url` and `ANTHROPIC_BASE_URL`, and restrict
-tailnet access to the users/devices that need the service. Tailscale Serve is
-available within the tailnet; Tailscale Funnel exposes a service to the internet.
-See the [official Serve documentation](https://tailscale.com/docs/features/tailscale-serve).
-Binding directly to the server's Tailscale IP is also supported. Avoid `0.0.0.0`
-unless a separately configured firewall restricts every other interface.
+Panel writes (`/rotate/switch`, `/rotate/device-pin`, the usage reset writes)
+accept only `application/json`, refuse requests a browser marks cross-site
+(`Sec-Fetch-Site`), and the panel forbids framing, so another page in a tailnet
+user's browser cannot send a write or trick a click. Each write also needs an
+unlock by the panel PIN code: an `HttpOnly`, `SameSite=Strict` cookie valid for
+5 minutes, bound to the identity that entered the code and held in memory. The
+code is stored as a salted PBKDF2-SHA256 hash and compared in constant time. 5
+wrong codes from one identity within 15 minutes lock out that identity for 15
+minutes; 20 from everyone together lock out everyone, so one user cannot lock
+out the others with a few guesses. A restart clears lockouts.
 
-`panel_tailnet: true` opens the dashboard, its JSON endpoints and its account switch to any
-request carrying `Tailscale-User-Login`. Serve sets that header for tailnet users
-(not tagged devices, not Funnel) and strips client-supplied copies, so with the
-required loopback bind only Serve can add it — or any process on the server
-itself, which can then read the dashboard without a key. The dashboard shows
-account and device names, the last 4 characters of device keys and per-device
-usage; never tokens or message content. Proxy endpoints still require a device key.
-The panel writes (`POST /rotate/switch`, `/rotate/device-pin` and the usage
-reset writes) accept only `application/json` and refuse a request a browser marks
-as cross-site (`Sec-Fetch-Site`), and the panel forbids framing, so another web
-page open in a tailnet user's browser can neither send a write nor trick a click
-on the panel's buttons. Each write also needs an unlock by the panel PIN code
-(`claude-rotate-admin set-panel-pin`), so a viewer of the panel cannot change
-routing without it. The unlock is an `HttpOnly`, `SameSite=Strict` cookie for 5
-minutes, bound to the identity that entered the code and held in memory only;
-the code is stored as a salted PBKDF2-SHA256 hash and compared in constant time.
-5 wrong codes from one identity within 15 minutes lock that identity out for 15
-minutes, and 20 from all identities together lock everyone out, so one tailnet
-user cannot lock out the others with a few guesses. A restart clears the lockout.
+## Host
 
-Run the service as a dedicated unprivileged user. Keep the installation directory
-and backups private. `setup.sh` enforces mode 0600 for configuration and tokens,
-and 0700 for the token directory. A token file or configuration manually edited
-outside setup must receive equivalent protection. Do not use `phase0_proxy.py`
-as a shared service: it is an unauthenticated, loopback-only diagnostic harness.
-
-For Debian 12, use [the hardened systemd unit and installation guide](deploy/README.md).
-Its config/tokens are `0640 root:claude-rotate` inside private `0750` directories,
-readable only by root and the dedicated service group. The service can write its
-private state/log directories, but cannot modify installed code or credentials.
+Run the Debian unit ([deploy/README.md](deploy/README.md)): a dedicated
+unprivileged user, root-owned code, config and tokens `0640 root:claude-rotate`
+in `0750` directories, private `0700` state and log directories, no core dumps.
+Give the host nothing else to do: a compromise of the process, its user or the
+host exposes every credential at once. `setup.sh` keeps a standalone checkout's
+config and tokens at `0600` in a `0700` directory; protect hand-made files the
+same way. `phase0_proxy.py` is an unauthenticated loopback diagnostic; never run
+it as a shared service.
 
 ## Credentials and requests
 
-- Use the `Authorization: Bearer ...` header for API calls. Query-string keys
-  remain supported for initial dashboard links, but can appear in the first
-  request's access logs and in copied links. Disable or redact query logging in
-  any front-end proxy. The dashboard removes its key from the address bar and
-  uses headers for polling; reopening the original link is required after a
-  manual reload. Private responses use `no-store` and `no-referrer`.
-- The transparent proxy removes local query keys, browser cookies/referrers,
-  and Tailscale/forwarding identity headers before contacting Anthropic, and its
-  upstream client keeps no cookies between requests. It still forwards ordinary
-  API headers and permits all upstream paths/methods, except path segments that
-  decode to `.` or `..` or hide a separator, which get 400.
-  Treat a device key as permission to use the shared upstream identity.
-- Empty, non-string, duplicate, and public placeholder device keys fail startup.
-  Revoke a device by removing its entry from `config.json` and restarting.
-  Configuration is not hot-reloaded.
-- A disabled or removed active account is replaced before the next request is
-  sent. If every account is disabled, requests return 503 without using a token.
-  Already-running requests are not revoked by editing configuration.
-- `max_request_bytes` defaults to 33554432 (32 MiB). Both API front doors enforce
-  the actual streamed byte count and return 413 above the limit, including for
-  chunked requests. Set a positive integer in `config.json` to change it.
-- Buffered upstream responses also have a byte limit (`max_response_bytes`,
-  default 32 MiB); larger responses return 502 and close the upstream response.
-  SSE is relayed incrementally; under a provider prefix, so is any answer whose
-  length the upstream does not give. The Debian unit overrides request/response limits
-  to 4/8 MiB and permits 48 concurrent proxy requests, including their streams
-  and quota waits. Overload returns 503 with `Retry-After`; this is a global
-  admission limit, not per-device fairness or a durable queue.
-- Quota holds and burst pacing poll for client disconnects at one-second intervals
-  while waiting, and before retrying. A network operation already in progress
-  can continue until its own completion or timeout.
+- Send device keys as `Authorization: Bearer`. A `?key=` in a panel link can end
+  up in access logs and copied links; the panel drops it from the address bar and
+  polls with headers. Private responses are `no-store` and `no-referrer`.
+- Empty, duplicate and the example config's placeholder keys fail startup.
+  Revoke a device with `claude-rotate-admin remove-user`, which restarts the
+  service; requests already running are not cut by a config edit alone.
+- Toward Anthropic the passthrough removes local query keys, cookies, referrers
+  and Tailscale and forwarding headers, and keeps no cookies between requests. It
+  forwards other API headers and allows every path and method, except path
+  segments that decode to `.` or `..` or hide a separator (400). A device key is
+  permission to use the shared upstream identity.
+- Body and buffered-response limits, the admission limit and the image limits
+  are in [OPERATIONS.md](OPERATIONS.md#configuration). Waits poll for client
+  disconnects every second; a network operation already running finishes or
+  times out on its own.
+- Tokens never appear in the audit log, status, alerts or error bodies; a refused
+  refresh shows only the OAuth error code. Echoes of a paid API key in upstream
+  errors are masked.
 
 ## Other providers
 
-With a `providers` table, this one process holds every provider credential: the
-Claude account tokens, each static bearer token and the Sign in with ChatGPT
-credential. What that changes:
+- A device key reaches only what its entry grants; anything else gets 403. Give an
+  agent container a key with only what it needs. Only keys with the `anthropic`
+  grant open the panel; with `panel_tailnet`, tailnet identity is a separate way in.
+- Under a provider prefix the device key (`Authorization`, `x-api-key`, `?key=`),
+  cookies and forwarding headers are dropped; the provider's own credential is
+  the only one sent, and only to its upstream. Upstream `Set-Cookie` is dropped
+  and upstream clients keep no cookies. Provider answers get
+  `Content-Security-Policy: default-src 'none'; sandbox`, so provider HTML cannot
+  run script on the gateway's origin.
+- The upstream URL is built from the raw path and must stay under the configured
+  base. For a static upstream under a base path, segments that would turn into a
+  dot segment or separator after further decoding or `;` stripping are refused.
+  That covers common re-readings, not all: if the bearer token is valid for other
+  applications on the same origin, prefer an upstream at the root of its own
+  origin. Static upstream URLs may not carry user info.
+- The ChatGPT credential sits in `/var/lib/claude-rotate/credentials`, mode 0600
+  and owned by the service, since every refresh rotates the refresh token and the
+  service writes the replacement. `install-credential` writes it as the service
+  user. The `.prev` copy is dead after the next refresh. The OpenAI origins are
+  fixed in the code, so no configuration can send the refresh token elsewhere.
+- One holder per ChatGPT credential: a second holder that refreshes kills it for
+  both, so delete the copy on the sign-in machine. OpenAI documents this route for
+  a user's own open-source or self-hosted tool and says nothing about a gateway
+  serving several of one person's agents. To cut the gateway off, disconnect it
+  in ChatGPT's settings.
+- With `"images": true` the gateway also holds a Codex ChatGPT login
+  (`credentials/<provider>.codex.json`) and uses it for image generation, web
+  search (which forwards the conversation items Codex sends) and a read of plan
+  usage every 5 minutes, all at `https://chatgpt.com/backend-api`, fixed in the
+  code. These are private endpoints of the Codex CLI. OpenAI's Terms of Use
+  (effective 2026-01-01) forbid circumventing rate limits or restrictions and
+  programmatically extracting data or output, and this use can be read as either.
+  An action against the account would also end the plan route for every device.
+  The requests come from httpx on the server without Codex's cookies or version
+  header; they do not pass as the Codex CLI.
+- That login is broader than the Sign in with ChatGPT token: it reaches Codex
+  cloud tasks and the account's connectors. The gateway keeps only its access and
+  refresh tokens and account id. Deleting the file does not end the login; revoke
+  it in ChatGPT's settings.
+- The `x-openai-actor-authorization` header that turns on Codex's image tool is
+  dropped before any upstream, on every path.
 
-- A compromise of the service process, its user or the host exposes all of them at
-  once, not only the Claude accounts. Keep the existing hardening (dedicated user,
-  root-owned code, private directories, loopback bind behind Tailscale Serve) and
-  give the host nothing else to do.
-- A device key reaches only what its entry grants. The string form keeps meaning
-  the Claude accounts alone; a device calling a provider it was not granted gets
-  403. Give a team or agent container a key that lists only what it needs. A key
-  opens the dashboard and its JSON endpoints, including the account switch, only
-  with the `anthropic` grant. With `panel_tailnet` the tailnet identity is a
-  separate way in: any tailnet user can open the dashboard whatever key the
-  request carries, as before.
-- Under a provider prefix the device key (`Authorization`, `x-api-key` and the
-  `key` query parameter), browser cookies and forwarding headers are dropped; the
-  provider's own bearer is the only credential sent, and only to that provider's
-  upstream. Upstream `Set-Cookie` headers are dropped on the way back, and the
-  upstream clients keep no cookies, so one device's cookie never reaches another
-  device's request. Provider responses get `Content-Security-Policy: default-src
-  'none'; sandbox`, so HTML from a provider opened in a browser cannot run script
-  on this origin, where device keys and the dashboard live. The upstream URL is
-  built from the raw request path; a segment that decodes to `.` or `..` or hides a
-  separator is refused, and the result must stay under the configured base URL.
-  For a static upstream mounted under a base path (`https://host/api`), segments
-  that would become a dot segment or a separator after more decoding, or once a
-  server strips `;` parameters, are refused too. That covers the common ways a
-  server behind the upstream re-reads a path, not every one: if the provider's
-  bearer is also valid for other applications on that origin, prefer an upstream
-  at the root of an origin of its own. Other request headers and the body pass
-  through unchanged; a stream the upstream breaks off reaches the client as a
-  broken connection, not a clean end.
-- Static bearer tokens sit with the account tokens under `/etc/claude-rotate/tokens`
-  (read-only to the service). The ChatGPT credential sits in
-  `/var/lib/claude-rotate/credentials`, owned by the service with mode 0600,
-  because each refresh rotates the refresh token and the service must write the
-  replacement. `claude-rotate-admin install-credential` writes it as the service
-  user, not as root. The previous file is kept as `.prev`; its refresh token is
-  dead once the next refresh succeeds. Back up the state directory as a secret.
-- The OpenAI origins of `openai-siwc` are fixed in the code, so no configuration
-  can send the refresh token elsewhere. Static upstream URLs may not carry user
-  info.
-- Tokens are never written to the audit log, status, alerts or error bodies. A
-  refused refresh shows only the OAuth error code.
-- One holder per ChatGPT credential. OpenAI's CI guidance warns against sharing one
-  login across machines, and a second holder that refreshes kills the credential
-  for both. Delete the copy on the machine where the sign-in ran. OpenAI documents
-  the plan route for a user's own open-source or self-hosted tool; it says nothing
-  about a gateway serving several of one person's agents. Revoking plan access per
-  transferred session is not available yet on OpenAI's side; disconnect the agent
-  in ChatGPT's settings to cut it off.
-- With `"images": true`, the proxy also holds a Codex ChatGPT login,
-  `credentials/<provider>.codex.json`, and sends Codex's image and web search
-  requests to `https://chatgpt.com/backend-api/codex` with it. Search forwards
-  the conversation items and turn metadata that Codex sends. These are private
-  endpoints used by the Codex CLI. OpenAI's Terms of
-  Use (effective 2026-01-01) forbid to "circumvent any rate limits or restrictions"
-  and to "automatically or programmatically extract data or Output", and this use
-  can be read as either. An action against the account would also end the Sign in
-  with ChatGPT route for every device. The requests come from httpx on the server's
-  address, without Codex's cookies or version header; they do not pass as the Codex
-  CLI and do not try to.
-- That login is broader than the Sign in with ChatGPT token: it runs the plan
-  without the token-sharing limits, reaches Codex cloud tasks and the account's
-  connectors. The proxy keeps only its access and refresh tokens and the account id
-  (not the id token, not an API key `codex login` may have stored), mode 0600 under
-  the service user, and sends it only to the two image URLs, `/alpha/search`
-  and a read of the plan's usage (`/wham/usage`) every five minutes, all fixed
-  in the code. Devices can use the image and search routes. Deleting the file
-  does not end the login: revoke it in ChatGPT's settings or with `codex logout` on
-  a copy.
-- Codex turns its image tool on for a provider of its own when the provider sends
-  the header `x-openai-actor-authorization`. The proxy drops that header before any
-  upstream, on every path, so a value meant for the proxy never reaches OpenAI or
-  Anthropic as a credential.
-- Revoking a device is still a config edit and a restart.
+## Limits
 
-## Remaining limits
-
-This is intended for a trusted private deployment. It does not provide tenant
-isolation, per-device rate/concurrency quotas, or a filesystem quota. Audit files
-now rotate automatically and analytics retention is bounded, with explicit partial
-history warnings. Rotated files, journals and unrelated data still need disk
-monitoring. State/audit writes are best effort if storage fails: errors appear in
-stderr and authenticated status, while requests continue with in-memory state.
-A compromised authorized client can still consume all admitted capacity.
-SSE content and provider response metadata still trust Anthropic. Keep dependencies updated in an isolated environment
-and scan the versions actually installed. `requirements.lock` pins the tested
-Debian 12/Python 3.11 deployment graph; `requirements.txt` retains minimum versions
-for other development environments. Version pins are not package-integrity proofs.
-
-The 2026-10-24 source audit found no explicit malicious payload, hidden downloader,
-or unexpected runtime upstream in baseline `19529c6`. It did find and remediate
-input handling, dashboard rendering, credential forwarding, account-disable,
-configuration, and resource-handling defects. This is a bounded source review,
-not a guarantee about future commits, installed packages, the host, or vendor
-account compatibility. Tests use dummy credentials and a mocked Anthropic API;
-the disconnect regression additionally exercises a real local TCP/Uvicorn server.
+A compromised authorized client can use all admitted capacity. SSE content and
+response metadata from Anthropic are trusted. Storage failures are best effort:
+requests continue from memory and audit records can be lost. Rotated audit
+files and the journal need disk monitoring. `requirements.lock` pins the tested
+Debian 12 / Python 3.11 versions without hashes; keep dependencies updated and
+scan what is installed. Tests use dummy credentials and a mocked upstream.
