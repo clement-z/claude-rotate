@@ -233,8 +233,12 @@ body (up to the 4 MiB limit) until its stream ends, so 48 requests can hold up t
 smaller. Under a provider with `"images": true` a body may reach
 `max_image_request_bytes` (32 MiB, set in `config.json`), and the bodies above
 4 MiB held at once are capped by `max_image_bytes_in_flight` (256 MiB). One
-model variant rewrite at a time adds about two to three times its body, so the
-worst case stays inside the 768M limit. Codex web search uses the ordinary
+model variant rewrite runs at a time. It typically adds two to three times its
+body, about five times when the text has a character above U+FFFF, and up to
+about 20 times for a body of empty arrays. At the 32 MiB image limit that last
+case is about 700 MB, over `MemoryMax`, and systemd would kill and restart the
+service. Bodies that large reach only providers with `"images": true`; at the
+4 MiB limit elsewhere a rewrite stays under about 80 MiB. Codex web search uses the ordinary
 request limit. With `"images": true`, it buffers Codex login replies up to
 4 MiB or the configured response limit, whichever is lower. Existing swap
 is sufficient as an emergency buffer, but heavy swapping makes streaming and the
