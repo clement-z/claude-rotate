@@ -286,7 +286,13 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   quotaHistory.as_of+=60;
   await timers.get(60000)();
   assert.equal(lines('openai'),1);
+  assert(chartHTML().includes(context.esc(value)+' 40%</text>'),'with several providers configured the line keeps its name');
+  const bare=status.providers[value+'-bare'];
+  delete status.providers[value+'-bare'];
+  await timers.get(10000)();
   assert(chartHTML().includes('>OpenAI 40%</text>'),'a single OpenAI provider is labeled OpenAI');
+  status.providers[value+'-bare']=bare;
+  await timers.get(10000)();
   assert(!html(elements.oai).includes('<svg'),'the OpenAI cards keep only their meters');
 
   assert(elements.devices.innerHTML.includes('removed'),'removed device not listed');

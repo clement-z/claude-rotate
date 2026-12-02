@@ -3987,7 +3987,7 @@ function weeklyLines(){
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length) lines.push({key:'anthropic',label:'Anthropic',points,projection:(wk.projection||[]).filter(q=>q[2]>0).map(pct)});
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
-  for(const [n,s] of oai) lines.push({key:'openai',label:oai.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
+  for(const [n,s] of oai) lines.push({key:'openai',label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
   return {wk,names,lines};
 }
 function weeklyAt(l,t,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
