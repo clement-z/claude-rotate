@@ -229,6 +229,11 @@ after_reset = [[t0 - 4 * H, 80, t0 - 3.5 * H, "usage"], [t0 - 3 * H, 2, None, "i
 out = R.codex_projection(after_reset, t0, 10080)
 check("a new window counts once: 8 points in 4 h, not the first reading with the new reset again",
       out["eta"] == t0 + 46 * H)
+out = R.codex_projection(codex([50 - k / 2 for k in range(49)], t0 + 50 * H), t0, 10080)
+check("falling usage is no spend: no projection, a note",
+      out["projection"] == [] and out["eta"] is None and "did not rise" in out["note"])
+out = R.codex_projection([], t0, 10080)
+check("no history: no projection, a note", out["projection"] == [] and "not enough history" in out["note"])
 moved = [[t0 - 4 * H, 10, t0 + 50 * H, "usage"], [t0 - 3 * H, 10, t0 + 50 * H, "usage"], [t0 - 2 * H, 12, t0 + 50 * H, "usage"],
          [t0 - H, 12, t0 + 60 * H, "usage"], [t0, 14, t0 + 60 * H, "usage"]]
 out = R.codex_projection(moved, t0, 10080)

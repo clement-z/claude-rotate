@@ -329,6 +329,10 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   const bands=key=>[...svg().matchAll(new RegExp('class="limit-band '+key+'" x="([\\d.]+)" y="[\\d.]+" width="([\\d.]+)"[^>]*fill="url\\(#wk-hatch-'+key+'\\)"','g'))].map(m=>[+m[1],+m[1]+ +m[2]]);
   assert(bands('anthropic').some(([a])=>a>nowX()),'red hatch in projected time while every Claude account is at its limit');
   assert(bands('openai').some(([a,b])=>a>nowX()&&b>a),'blue hatch in projected time while OpenAI is at 100%');
+  // At 336 px the plot runs 40 to 328 px over now-3 d to now+3 d: 48 px a day.
+  const at=(t)=>40+288*(t-(now-3*D))/(6*D), same=(got,want)=>got.length===want.length&&got.every((r,i)=>r.every((x,j)=>Math.abs(x-want[i][j])<0.2));
+  assert(same(bands('openai'),[[at(now+D),at(now+2*D)]]),'blue hatch from the projected run-out to the reset: '+bands('openai'));
+  assert(same(bands('anthropic'),[[at(now+D),at(now+2*D)]]),'red hatch from the projected run-out to the end of the projection: '+bands('anthropic'));
   const texts=[...svg().matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m=>m[1]);
   assert(texts.every(t=>!t.includes('Anthropic')&&!t.includes('OpenAI')&&!t.includes(context.esc(value))),'no provider name inside the plot: '+texts);
   for(const k of ['></span>Anthropic</span>','></span>'+context.esc(value)+'</span>','key dash','>Projected</span>',
@@ -363,6 +367,23 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(lbls.length===2&&lbls.every((a,i)=>lbls.every((b,j)=>i===j||a.x1<=b.x0||b.x1<=a.x0||a.y1<=b.y0||b.y1<=a.y0)),
     'two close labels do not overlap');
   codexSeries.points.at(-1)[1]=40;
+  // Readings at 100%: each holds to the next reading or its reset, adjacent stretches merge, the last joins the projection.
+  const pointsBefore=codexSeries.points, projectionBefore=codexSeries.projection;
+  codexSeries.points=[[now-2.5*D,100,now-2*D,'usage'],[now-2.4*D,100,now-2*D,'usage'],[now-D,20,now+5*D,'usage'],[now-H,100,now+5*D,'usage']];
+  codexSeries.projection=[[now,100],[now+D,100],[now+D,0],[now+3*D,60]];
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
+  assert(same(bands('openai'),[[at(now-2.5*D),at(now-2*D)],[at(now-H),at(now+D)]]),'history hatch cut at the reset and joined with the projection: '+bands('openai'));
+  codexSeries.points=pointsBefore; codexSeries.projection=projectionBefore;
+  // With no projection the dots sit at the right edge: the labels go left of them.
+  const anthProjection=status.weekly.projection;
+  status.weekly.projection=[];
+  delete codexSeries.projection;
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
+  ({dots,lbls}=geometry());
+  assert(lbls.length===2&&lbls.every((b,i)=>b.anchor==='end'&&b.x1<dots[i][0]&&b.x0>=40),'labels left of dots at the right edge');
+  status.weekly.projection=anthProjection;
   for(const k of ['projection','eta','note']) delete codexSeries[k];
   codexWeek.resets_at=resetsAt;
   elements.weekly.clientWidth=360;
