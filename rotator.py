@@ -2658,15 +2658,14 @@ def reset_refusal(error: str, status: int = 400, reason: str | None = None) -> J
     return JSONResponse({"error": error} | ({"reason": reason} if reason else {}), status_code=status)
 
 
-RESET_STORAGE_ERROR = ("Done in memory, but usage_resets.json could not be saved: check the data disk. "
-                       "The change is retried each minute and is lost if the gateway restarts first.")
-
-
 def reset_saved(result: dict, saved: bool) -> dict | JSONResponse:
     """The answer to a reset write, from this request's save: 500 when it did not save."""
-    if not saved:
-        return JSONResponse(result | {"error": RESET_STORAGE_ERROR, "reason": "storage"}, status_code=500)
-    return result
+    if saved:
+        return result
+    why = ("usage_resets.json could not be read at startup and is not overwritten" if USAGE_RESETS_BLOCKED
+           else "writing usage_resets.json failed, check the data disk")
+    return JSONResponse(result | {"error": f"Recorded in memory, not saved: {why}; lost if the gateway restarts.",
+                                  "reason": "storage", "storage_error": why}, status_code=500)
 
 
 @app.post("/rotate/resets")
@@ -4218,8 +4217,9 @@ $('reset-add').onclick=async()=>{
   const body={target:$('reset-target').value,type:$('reset-type').value,expires_at:expires};
   if(note) body.note=note;
   $('reset-add').disabled=true;
-  try{const r=await panelWrite('/rotate/resets',body);
-    if(r.ok){$('reset-error').textContent=''; $('reset-expires').value=''; $('reset-note').value=''; refresh()}
+  try{const r=await panelWrite('/rotate/resets',body), stored=r.status===500&&r.data.reason==='storage';
+    // Recorded in memory but not saved is still recorded: clear the form so a second click adds no duplicate.
+    if(r.ok||stored){$('reset-error').textContent=stored?r.data.error:''; $('reset-expires').value=''; $('reset-note').value=''; refresh()}
     else $('reset-error').textContent=r.data.error??'error '+r.status}
   catch(err){$('reset-error').textContent='request failed'} finally{$('reset-add').disabled=false}};
 let pinDevice;

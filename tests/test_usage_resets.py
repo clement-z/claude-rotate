@@ -383,7 +383,11 @@ class ResetApiTests(Gateway):
             answers.append(await self.post(client, "/rotate/resets/delete", {"id": "b1b2c3d4e5f6", "confirm": True}))
         for r in answers:
             self.assertEqual((r.status_code, r.json()["reason"]), (500, "storage"), r.text)
-            self.assertIn("could not be saved", r.json()["error"])
+            self.assertTrue(r.json()["error"].startswith("Recorded in memory, not saved: "))
+            self.assertIn(r.json()["storage_error"], r.json()["error"])
+            self.assertTrue(r.json()["error"].endswith("lost if the gateway restarts."))
+        self.assertIn(answers[0].json()["reset"]["id"], R.USAGE_RESETS)
+        self.assertIn("read", answers[2].json()["storage_error"], "a blocked file has its own reason")
         await self.settle()
 
     async def test_status_flags_changes_that_exist_only_in_memory(self):

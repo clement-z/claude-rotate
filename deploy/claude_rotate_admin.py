@@ -1598,12 +1598,20 @@ def unlock_cookie(cfg: dict) -> str:
     return f"{UNLOCK_COOKIE}={jar[UNLOCK_COOKIE].value}"
 
 
-def reset_write(cfg: dict, path: str, body: dict) -> dict:
+def reset_write(cfg: dict, path: str, body: dict) -> tuple[dict, str | None]:
+    """The gateway's answer, and why it was not saved when it holds the change in memory only."""
     cookie = unlock_cookie(cfg)
     status, payload, _ = gateway_post(cfg, path, body, cookie)
+    if status == 500 and payload.get("reason") == "storage":
+        return payload, str(payload.get("storage_error") or "usage_resets.json could not be written")
     if status != 200:
         raise Refused(f"{payload.get('error') or f'HTTP {status}'}; nothing changed")
-    return payload
+    return payload, None
+
+
+def not_saved(what: str, why: str) -> int:
+    err(f"{what} in memory, not saved: {why}; lost if the gateway restarts")
+    return EXIT_REFUSED
 
 
 def reset_rows(cfg: dict):
@@ -1657,8 +1665,10 @@ def cmd_add_reset(args) -> int:
     body = {"target": args.target, "type": args.type, "expires_at": expires}
     if args.note:
         body["note"] = args.note
-    answer = reset_write(load_config(), "/rotate/resets", body)
+    answer, unsaved = reset_write(load_config(), "/rotate/resets", body)
     rec = answer.get("reset") or {}
+    if unsaved:
+        return not_saved(f"recorded {reset_name(rec)} as {rec.get('id')}", unsaved)
     out(f"recorded {reset_name(rec)} as {rec.get('id')}")
     if answer.get("reset_reminders_enabled") is False:
         out("warning: no reminder will be sent: configure alerts.webhook, and add reset_expiring "
@@ -1684,7 +1694,9 @@ def cmd_reset_applied(args) -> int:
     if not confirmed_reset(cfg, args.id, lambda what: f"Mark {what}, as applied? "
                            "Apply it in Claude or Codex settings first."):
         return EXIT_REFUSED
-    payload = reset_write(cfg, "/rotate/resets/applied", {"id": args.id, "confirm": True})
+    payload, unsaved = reset_write(cfg, "/rotate/resets/applied", {"id": args.id, "confirm": True})
+    if unsaved:
+        return not_saved(f"recorded {args.id} as applied", unsaved)
     refresh = {"probe": "the account is being probed now",
                "usage_query": "the provider's usage is being read now",
                "no_usage_query": "the provider has no images login to read usage with; its figures "
@@ -1697,7 +1709,9 @@ def cmd_remove_reset(args) -> int:
     cfg = load_config()
     if not confirmed_reset(cfg, args.id, lambda what: f"Delete {what}?"):
         return EXIT_REFUSED
-    reset_write(cfg, "/rotate/resets/delete", {"id": args.id, "confirm": True})
+    _, unsaved = reset_write(cfg, "/rotate/resets/delete", {"id": args.id, "confirm": True})
+    if unsaved:
+        return not_saved(f"recorded the deletion of {args.id}", unsaved)
     out(f"deleted usage reset {args.id}")
     return EXIT_OK
 

@@ -441,6 +441,14 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(add.opts.method==='POST'&&add.opts.headers['Content-Type']==='application/json');
   assert.deepEqual(JSON.parse(add.opts.body),{target:value+'x',type:'weekly',
     expires_at:new Date(2030,0,2,3,4).getTime()/1000,note:'fake note'},'local time becomes Unix seconds');
+  replies['/rotate/resets']=[answer(500,{reason:'storage',reset:{id:'c1c2c3c4c5c6'},
+    error:'Recorded in memory, not saved: writing usage_resets.json failed; lost if the gateway restarts.'})];
+  field('reset-expires').value='2030-01-02T03:04'; field('reset-note').value='fake note';
+  const refreshes=urls.filter(u=>u.url==='/rotate/status').length;
+  await elements['reset-add'].onclick();
+  assert(field('reset-expires').value===''&&field('reset-note').value==='','a reset recorded in memory clears the form');
+  assert(elements['reset-error'].textContent.startsWith('Recorded in memory, not saved'));
+  assert(urls.filter(u=>u.url==='/rotate/status').length>refreshes,'and refreshes the list');
   field('reset-expires').value='';
   await elements['reset-add'].onclick();
   assert.equal(elements['reset-error'].textContent,'Pick when the reset expires.');

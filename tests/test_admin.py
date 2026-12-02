@@ -999,7 +999,7 @@ class FakeGateway:
     """Answers the admin's loopback calls the way the gateway would."""
 
     def __init__(self, resets):
-        self.requests, self.resets = [], resets
+        self.requests, self.resets, self.storage = [], resets, False
         gateway = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1027,6 +1027,11 @@ class FakeGateway:
                         self.answer(401, {"error": "wrong PIN code", "reason": "wrong_pin"})
                 elif self.headers.get("Cookie") != "claude_rotate_unlock=fake-token":
                     self.answer(401, {"error": "Enter the panel PIN code", "reason": "locked"})
+                elif self.path == "/rotate/resets" and gateway.storage:
+                    self.answer(500, {"reset": body | {"id": "d1d2d3d4d5d6"}, "reason": "storage",
+                                      "storage_error": "writing usage_resets.json failed",
+                                      "error": "Recorded in memory, not saved: writing usage_resets.json failed; "
+                                               "lost if the gateway restarts."})
                 elif self.path == "/rotate/resets":
                     self.answer(200, {"reset": body | {"id": "c1c2c3c4c5c6", "status": "pending"},
                                       "reset_reminders_enabled": False})
@@ -1083,6 +1088,12 @@ def test_usage_reset_commands(f):
         auth = [headers.get("Authorization") for _, _, headers, _ in gateway.requests]
         assert len(set(auth)) == 1 and auth[0].startswith("Bearer "), "unlock and write share one identity"
 
+        gateway.storage = True
+        r = f.run("add-reset", "acct-1", "fable", "2026-12-10T23:00+01:00", input="246810\n")
+        assert r.returncode == 1, r
+        assert ("recorded Fable reset of acct-1 as d1d2d3d4d5d6 in memory, not saved: writing usage_resets.json "
+                "failed; lost if the gateway restarts") in r.stdout + r.stderr, r
+        gateway.storage = False
         r = f.run("add-reset", "acct-1", "weekly", "2026-12-10T23:00+01:00", input="000000\n")
         assert r.returncode == 1 and "wrong PIN code" in r.stderr
         assert gateway.posts()[-1][0] == "/rotate/unlock"
