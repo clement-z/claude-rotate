@@ -386,6 +386,12 @@ class ResetApiTests(Gateway):
             self.assertIn("could not be saved", r.json()["error"])
         await self.settle()
 
+    async def test_a_dirty_flag_set_elsewhere_does_not_fail_a_saved_write(self):
+        client = await self.unlocked()
+        with patch.object(R, "save_usage_resets", Mock(return_value=True)):
+            R.USAGE_RESETS_DIRTY = True  # as a status sweep may leave it during the request
+            self.assertEqual((await self.add(client)).status_code, 200)
+
     async def test_delete(self):
         R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a")
         client = await self.unlocked()

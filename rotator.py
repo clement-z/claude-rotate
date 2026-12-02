@@ -2660,9 +2660,9 @@ RESET_STORAGE_ERROR = ("Done in memory, but usage_resets.json could not be saved
                        "The change is retried each minute and is lost if the gateway restarts first.")
 
 
-def reset_saved(result: dict) -> dict | JSONResponse:
-    """The answer to a reset write once save_usage_resets has run: 500 when it did not save."""
-    if USAGE_RESETS_DIRTY:
+def reset_saved(result: dict, saved: bool) -> dict | JSONResponse:
+    """The answer to a reset write, from this request's save: 500 when it did not save."""
+    if not saved:
         return JSONResponse(result | {"error": RESET_STORAGE_ERROR, "reason": "storage"}, status_code=500)
     return result
 
@@ -2695,10 +2695,10 @@ async def rotate_add_reset(request: Request):
            "expires_at": expires, "note": note, "created_at": now, "status": "pending", "applied_at": None,
            "reminders_sent": []}
     USAGE_RESETS[rec["id"]] = rec
-    save_usage_resets()
+    saved = save_usage_resets()
     audit_admin({"admin": "usage_reset_added", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "expires_at": expires})
-    return reset_saved({"reset": reset_view(rec, now), "reset_reminders_enabled": reset_reminders_enabled()})
+    return reset_saved({"reset": reset_view(rec, now), "reset_reminders_enabled": reset_reminders_enabled()}, saved)
 
 
 async def confirmed_reset(request: Request) -> tuple[dict | None, JSONResponse | None]:
@@ -2724,11 +2724,11 @@ async def rotate_reset_applied(request: Request):
         return reset_refusal("this usage reset is already marked applied", 409)
     now = time.time()
     rec.update(status="applied", applied_at=now)
-    save_usage_resets()
+    saved = save_usage_resets()
     refresh = await refresh_after_reset(rec)
     audit_admin({"admin": "usage_reset_applied", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "refresh": refresh})
-    return reset_saved({"reset": reset_view(rec, now), "refresh": refresh})
+    return reset_saved({"reset": reset_view(rec, now), "refresh": refresh}, saved)
 
 
 @app.post("/rotate/resets/delete")
@@ -2737,10 +2737,10 @@ async def rotate_reset_delete(request: Request):
     if refusal:
         return refusal
     USAGE_RESETS.pop(rec["id"], None)
-    save_usage_resets()
+    saved = save_usage_resets()
     audit_admin({"admin": "usage_reset_deleted", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "status": rec["status"]})
-    return reset_saved({"deleted": rec["id"]})
+    return reset_saved({"deleted": rec["id"]}, saved)
 
 
 def clear_reset_quota(name: str, reset_type: str) -> None:
