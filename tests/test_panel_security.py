@@ -13,6 +13,7 @@ def main():
     panel = next(ast.literal_eval(n.value) for n in tree.body
                  if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PANEL_HTML" for t in n.targets))
     assert "General weekly quota runs out in" in panel
+    assert "<h2>Usage resets" in panel and 'id="unlock-pin" type="password"' in panel
     assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg ' in panel
     assert 'id="quota-rate-empty" class="muted">Computing…' in panel
     assert "Fable-only use of the Fable allowance" in panel and "to show its value" in panel
@@ -109,8 +110,11 @@ const timers=new Map();
 let historyOK=true;
 let quotaRateOK=true, quotaRate={status:'computing',computed_at:null,summary:[],fits:[]};
 const schedule=(f,ms)=>timers.set(ms,f);
+const replies={};  // url -> queued answers, before the default one
+const answer=(status,body)=>({ok:status<300,status,json:async()=>body});
 const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,fetch:async(url,opts)=>{
   urls.push({url,opts});
+  if(replies[url]?.length) return replies[url].shift();
   if(url==='/rotate/quota-history') return {ok:historyOK,json:async()=>quotaHistory};
   if(url==='/rotate/quota-rate') return {ok:quotaRateOK,json:async()=>quotaRate};
   return {ok:true,json:async()=>url==='/rotate/status'?status:stats};
@@ -386,6 +390,73 @@ elements.tip.parentNode=new Element();
     {device:value,account_pin:null},
     {device:value,use_config:true}
   ]);
+
+  status.usage_resets=[
+    {id:'a1b2c3d4e5f6',target:value,kind:'claude',type:'weekly',expires_at:receipt+3*3600,seconds_left:3*3600,status:'pending',note:value},
+    {id:'b1b2c3d4e5f6',target:value+'x',kind:'openai-siwc',type:'5h',expires_at:receipt-D,status:'applied',applied_at:receipt-600}];
+  status.reset_targets={[value]:'claude',[value+'x']:'openai-siwc'};
+  status.panel_pin_configured=true;
+  await timers.get(10000)();
+  const resets=elements.resets.innerHTML;
+  assert(!resets.includes('<mark')&&resets.includes('&lt;mark'),'reset rows escape the target and note');
+  assert.equal((resets.match(/data-reset-apply=/g)||[]).length,1,'an applied reset cannot be marked applied again');
+  assert.equal((resets.match(/data-reset-delete=/g)||[]).length,2);
+  assert(resets.includes('in 3.0 h')&&resets.includes('applied '));
+  assert(elements['reset-target'].innerHTML.includes('(Codex)')&&!elements['reset-target'].innerHTML.includes('<mark'));
+  replies['/rotate/resets/applied']=[answer(401,{reason:'locked',error:'Enter the panel PIN code'})];
+  elements.resets.onclick({target:{closest:()=>({dataset:{resetApply:'a1b2c3d4e5f6'}})}});
+  assert(elements.confirm.open&&elements['cf-yes'].textContent==='Mark applied');
+  const applyText=elements['cf-text'].innerHTML;
+  assert(applyText.startsWith('Mark the weekly reset of &lt;mark')&&applyText.includes(', expiring ')
+    &&applyText.endsWith(', as applied? Apply it in Claude or Codex settings first.'),applyText);
+  const applying=elements['cf-yes'].onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(elements['unlock-form'].open,'a locked write asks for the panel PIN code');
+  replies['/rotate/unlock']=[answer(401,{reason:'wrong_pin',error:'wrong PIN code'})];
+  elements['unlock-pin'].value='000000';
+  await elements['unlock-ok'].onclick();
+  assert(elements['unlock-form'].open&&elements['unlock-error'].textContent==='wrong PIN code');
+  elements['unlock-pin'].value='246810';
+  await elements['unlock-ok'].onclick();
+  await applying;
+  assert.deepEqual(urls.filter(u=>u.url==='/rotate/unlock').map(({opts})=>JSON.parse(opts.body)),[{pin:'000000'},{pin:'246810'}]);
+  const applied=urls.filter(u=>u.url==='/rotate/resets/applied');
+  assert.equal(applied.length,2,'the write is retried after the unlock');
+  assert.deepEqual(JSON.parse(applied[1].opts.body),{id:'a1b2c3d4e5f6',confirm:true});
+  assert(!elements.confirm.open&&!elements['unlock-form'].open&&elements['unlock-pin'].value==='');
+  elements.resets.onclick({target:{closest:()=>({dataset:{resetDelete:'b1b2c3d4e5f6'}})}});
+  assert(elements['cf-text'].innerHTML.startsWith('Delete the 5h reset of &lt;mark')&&elements['cf-yes'].textContent==='Delete');
+  await elements['cf-yes'].onclick();
+  const removal=urls.filter(u=>u.url==='/rotate/resets/delete');
+  assert(removal.length===1&&removal[0].opts.method==='POST');
+  assert.deepEqual(JSON.parse(removal[0].opts.body),{id:'b1b2c3d4e5f6',confirm:true});
+  const field=id=>document.getElementById(id);
+  field('reset-target').value=value+'x'; field('reset-type').value='weekly';
+  field('reset-expires').value='2030-01-02T03:04'; field('reset-note').value='  fake note ';
+  await elements['reset-add'].onclick();
+  const add=urls.filter(u=>u.url==='/rotate/resets').pop();
+  assert(add.opts.method==='POST'&&add.opts.headers['Content-Type']==='application/json');
+  assert.deepEqual(JSON.parse(add.opts.body),{target:value+'x',type:'weekly',
+    expires_at:new Date(2030,0,2,3,4).getTime()/1000,note:'fake note'},'local time becomes Unix seconds');
+  field('reset-expires').value='';
+  await elements['reset-add'].onclick();
+  assert.equal(elements['reset-error'].textContent,'Pick when the reset expires.');
+  replies['/rotate/device-pin']=[answer(403,{reason:'no_pin',error:'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'})];
+  edit();
+  await elements['pin-save'].onclick();
+  assert(elements['pin-error'].textContent.includes('set-panel-pin')&&!elements['unlock-form'].open,'without a PIN code the panel says how to set one');
+  replies['/rotate/switch']=[answer(401,{reason:'locked'})];
+  elements.accounts.onclick({target:{closest:()=>({dataset:{sw:value}})}});
+  assert.equal(elements['cf-yes'].textContent,'Switch');
+  const switching=elements['cf-yes'].onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(elements['unlock-form'].open,'a locked switch asks for the PIN code too');
+  elements['unlock-cancel'].onclick();
+  await switching;
+  assert(elements.confirm.open&&elements['cf-err'].textContent===''&&!elements['unlock-form'].open);
+  status.panel_pin_configured=false;
+  await timers.get(10000)();
+  assert(elements['reset-hint'].textContent.includes('set-panel-pin'));
   console.log('panel JavaScript security checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1});
 '''

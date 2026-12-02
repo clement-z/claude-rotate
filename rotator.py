@@ -3611,6 +3611,9 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #pin-form{width:360px} #pin-title{font-weight:600;overflow-wrap:anywhere}
  #pin-form label:not([hidden]){display:grid;gap:4px;margin-top:12px}
  #pin-form select{width:100%;font:inherit;padding:4px}
+ #unlock-pin,#reset-form :is(input,select){font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px}
+ #unlock-pin{width:100%;margin-top:8px} #reset-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+ #reset-note{flex:1;min-width:140px} #resets td{white-space:normal;overflow-wrap:anywhere} #resets td:last-child{white-space:nowrap}
  @media (max-width:900px){.kpis{grid-template-columns:1fr 1fr}.hero{grid-column:1/-1}.split{grid-template-columns:1fr}
   .meter-row{grid-template-columns:28px 1fr;row-gap:4px}.meter-row>span:last-child{grid-column:2}
   .cards,.cards tbody{display:block} .cards tr:first-child{display:none}
@@ -3632,6 +3635,15 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
+<section class="card"><h2>Usage resets <span class="muted" style="font-weight:400">banked resets recorded by hand &middot; reminders before they expire</span></h2>
+ <table id="resets" class="cards"></table>
+ <div id="reset-form"><select id="reset-target" aria-label="Account or provider"></select>
+  <select id="reset-type" aria-label="Type"><option value="5h">5h</option><option value="weekly">weekly</option><option value="fable">Fable</option></select>
+  <input id="reset-expires" type="datetime-local" aria-label="Expires (local time)"><input id="reset-note" maxlength="200" placeholder="Note (optional)" aria-label="Note">
+  <button class="linkbtn primary" id="reset-add">Add reset</button></div>
+ <div class="small" id="reset-error" role="alert" style="color:var(--crit)"></div>
+ <p class="muted small" id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</p>
+</section>
 <section class="card"><h2>Weekly quota, all accounts <span class="muted" style="font-weight:400">summed weekly usage &middot; 14 days + 7.5-day projection</span>
  <span class="legend"><span><span class="key" style="border-color:var(--s1)"></span>Usage</span><span><span class="key" style="border-color:var(--s2)"></span>Limit</span>
  <span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span><span><span class="key band"></span>&#9940; Every account at its limit</span></span>
@@ -3659,6 +3671,11 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </main>
 <dialog id="confirm"><div id="cf-text"></div><div class="small" id="cf-err" style="color:var(--crit)"></div>
  <div class="acts"><button class="linkbtn" id="cf-no">Cancel</button><button class="linkbtn primary" id="cf-yes">Switch</button></div></dialog>
+<dialog id="unlock-form" aria-labelledby="unlock-title"><div id="unlock-title"><b>Enter the panel PIN code</b></div>
+ <p class="small muted">It unlocks panel changes for 5 minutes.</p>
+ <input id="unlock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="64" aria-label="Panel PIN code">
+ <div class="small" id="unlock-error" role="alert" style="color:var(--crit)"></div>
+ <div class="acts"><button class="linkbtn" id="unlock-cancel">Cancel</button><button class="linkbtn primary" id="unlock-ok">Unlock</button></div></dialog>
 <dialog id="pin-form" aria-labelledby="pin-title"><div id="pin-title"></div>
  <p class="small muted">This choice lasts until restart.</p>
  <label>Routing<select id="pin-mode">
@@ -3832,6 +3849,29 @@ function panelFetch(path,body){
   if(body){headers['Content-Type']='application/json'; opts.method='POST'; opts.body=JSON.stringify(body)}
   return fetch(path,opts);
 }
+// Every panel write needs the panel PIN code: a locked answer asks for it, unlocks, and retries.
+async function panelWrite(path,body){
+  const r=await panelFetch(path,body), data=await r.json().catch(()=>({}));
+  if(r.status===401&&data.reason==='locked')
+    return new Promise(resolve=>askPin(()=>panelWrite(path,body).then(resolve),()=>resolve({ok:false,status:401,data:{error:''}})));
+  return {ok:r.ok,status:r.status,data};
+}
+let unlocked=null, unlockCancelled=null;
+function askPin(then,cancel){
+  unlocked=then; unlockCancelled=cancel;
+  $('unlock-pin').value=''; $('unlock-error').textContent=''; $('unlock-form').showModal();
+}
+$('unlock-cancel').onclick=()=>{$('unlock-form').close(); const c=unlockCancelled; unlocked=unlockCancelled=null; if(c)c()};
+$('unlock-ok').onclick=async()=>{
+  $('unlock-ok').disabled=true;
+  try{
+    const r=await panelFetch('/rotate/unlock',{pin:$('unlock-pin').value}), data=await r.json().catch(()=>({}));
+    $('unlock-pin').value='';
+    if(r.ok){$('unlock-form').close(); const then=unlocked; unlocked=unlockCancelled=null; if(then)await then()}
+    else $('unlock-error').textContent=data.error||'error '+r.status;
+  }catch(err){$('unlock-error').textContent='request failed'}finally{$('unlock-ok').disabled=false}
+};
+$('unlock-pin').onkeydown=e=>{if(e.key==='Enter')$('unlock-ok').onclick()};
 async function refreshQuotaHistory(){
   try{
     const response=await panelFetch('/rotate/quota-history');
@@ -4037,16 +4077,57 @@ function refreshWeekly(wk){
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
 const eligible=a=>Object.entries(a.eligible_by_family||{}).filter(([,ok])=>ok).map(([f])=>f);
+function confirmWrite(path,body,yes,text){
+  PENDING={path,body}; $('cf-yes').textContent=yes; $('cf-text').innerHTML=text;
+  $('cf-err').textContent=''; $('confirm').showModal()}
 $('pills').onclick=$('accounts').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-sw],button[data-auto]'); if(!b||b.disabled) return;
-  PENDING=b.dataset.auto?{auto:true}:{account:b.dataset.sw};
-  $('cf-text').innerHTML=PENDING.auto?`Resume the ${esc(ST.strategy)} strategy for both family routes?`
-    :`Prefer <b>${esc(PENDING.account)}</b> for ${eligible(ST.accounts[PENDING.account]).map(familyLabel).join(' and ')} automatic traffic? The preference lasts until a switch threshold or quota limit is reached, or the account is disabled.`;
-  $('cf-err').textContent=''; $('confirm').showModal()};
+  const body=b.dataset.auto?{auto:true}:{account:b.dataset.sw};
+  confirmWrite('/rotate/switch',body,'Switch',body.auto?`Resume the ${esc(ST.strategy)} strategy for both family routes?`
+    :`Prefer <b>${esc(body.account)}</b> for ${eligible(ST.accounts[body.account]).map(familyLabel).join(' and ')} automatic traffic? The preference lasts until a switch threshold or quota limit is reached, or the account is disabled.`)};
 $('cf-no').onclick=()=>$('confirm').close();
 $('cf-yes').onclick=async()=>{$('cf-yes').disabled=true;
-  try{const r=await panelFetch('/rotate/switch',PENDING);
-    if(r.ok){$('confirm').close(); refresh()} else $('cf-err').textContent=(await r.json().catch(()=>({}))).error||'error '+r.status}
+  try{const r=await panelWrite(PENDING.path,PENDING.body);
+    if(r.ok){$('confirm').close(); refresh()} else $('cf-err').textContent=r.data.error??'error '+r.status}
   catch(err){$('cf-err').textContent='request failed'} finally{$('cf-yes').disabled=false}};
+const RESET_TYPES={'5h':'5h','weekly':'weekly','fable':'Fable'};
+function expiry(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
+const resetName=r=>`${RESET_TYPES[r.type]||r.type} reset of ${r.target}`;
+function renderResets(st){
+  const rows=st.usage_resets||[], now=Date.now()/1000;
+  const left=r=>{const s=r.expires_at-now, c=s<600?'crit':s<7200?'warn':'ink2';
+    return `<span style="color:var(--${c})">${s>0?'in '+esc(dur(s)):'now'}</span>`};
+  const state=r=>r.status==='pending'?left(r):r.status==='applied'?'applied'+(r.applied_at?' '+esc(when(r.applied_at)):''):'expired unused';
+  $('resets').innerHTML=rows.length?'<tr><th>Target</th><th class="l">Type</th><th class="l">Expires</th><th class="l">Status</th><th class="l">Note</th><th></th></tr>'
+    +rows.map(r=>`<tr class="${r.status==='pending'?'':'removed'}"><td><b>${esc(r.target)}</b><span class="sub">${r.kind==='claude'?'Claude':'Codex'}</span></td>`
+      +`<td class="l" data-l="Type">${esc(RESET_TYPES[r.type]||r.type)}</td><td class="l" data-l="Expires">${esc(expiry(r.expires_at))}</td>`
+      +`<td class="l" data-l="Status">${state(r)}</td><td class="l" data-l="Note">${esc(r.note||'')}</td><td>`
+      +(r.status!=='applied'?`<button class="linkbtn" data-reset-apply="${esc(r.id)}">Mark applied</button> `:'')
+      +`<button class="linkbtn" data-reset-delete="${esc(r.id)}">Delete</button></td></tr>`).join('')
+    :'<tr><td class="muted">No usage resets recorded</td></tr>';
+  const targets=Object.entries(st.reset_targets||{}), select=$('reset-target'), keep=select.value;
+  const options=targets.map(([n,k])=>`<option value="${esc(n)}">${esc(n)} (${k==='claude'?'Claude':'Codex'})</option>`).join('');
+  if(select.innerHTML!==options){select.innerHTML=options; if(targets.some(([n])=>n===keep))select.value=keep}
+  $('reset-hint').textContent=st.panel_pin_configured===false
+    ?'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'
+    :'Changes need the panel PIN code; one entry unlocks them for 5 minutes.';
+}
+$('resets').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-reset-apply],button[data-reset-delete]'); if(!b) return;
+  const apply=b.dataset.resetApply!=null, id=apply?b.dataset.resetApply:b.dataset.resetDelete;
+  const r=(ST.usage_resets||[]).find(r=>r.id===id); if(!r) return;
+  const what=`the ${esc(resetName(r))}, expiring ${esc(expiry(r.expires_at))}`;
+  if(apply) confirmWrite('/rotate/resets/applied',{id,confirm:true},'Mark applied',
+    `Mark ${what}, as applied? Apply it in Claude or Codex settings first.`);
+  else confirmWrite('/rotate/resets/delete',{id,confirm:true},'Delete',`Delete ${what}?`)};
+$('reset-add').onclick=async()=>{
+  const value=$('reset-expires').value, expires=value?new Date(value).getTime()/1000:NaN, note=$('reset-note').value.trim();
+  if(!isFinite(expires)){$('reset-error').textContent='Pick when the reset expires.'; return}
+  const body={target:$('reset-target').value,type:$('reset-type').value,expires_at:expires};
+  if(note) body.note=note;
+  $('reset-add').disabled=true;
+  try{const r=await panelWrite('/rotate/resets',body);
+    if(r.ok){$('reset-error').textContent=''; $('reset-expires').value=''; $('reset-note').value=''; refresh()}
+    else $('reset-error').textContent=r.data.error??'error '+r.status}
+  catch(err){$('reset-error').textContent='request failed'} finally{$('reset-add').disabled=false}};
 let pinDevice;
 const pinMode=()=>$('pin-mode').value;
 const wantsPin=()=>['strict','fallback'].includes(pinMode());
@@ -4072,9 +4153,9 @@ $('pin-save').onclick=async()=>{
   if(mode==='use_config')payload.use_config=true;
   else payload.account_pin=wantsPin()?{mode,account:$('pin-account').value}:null;
   try{
-    const r=await panelFetch('/rotate/device-pin',payload);
+    const r=await panelWrite('/rotate/device-pin',payload);
     if(r.ok){$('pin-form').close(); refresh()}
-    else $('pin-error').textContent=(await r.json().catch(()=>({}))).error||'error '+r.status;
+    else $('pin-error').textContent=r.data.error??'error '+r.status;
   }catch(err){$('pin-error').textContent='request failed'}finally{$('pin-save').disabled=false}
 };
 async function refresh(){
@@ -4119,6 +4200,7 @@ async function refresh(){
       +claimMeters(a,Date.now()/1000)
       +(badges.length?`<div class="acct-badges">${badges.join('')}</div>`:'')+'</div>'}).join('');
   refreshQuotaCards(st);
+  renderResets(st);
   refreshWeekly(wk);
   $('billing').innerHTML=billing(stats.billing,stats.provider_billing);
   refreshApiKeyCosts(stats.api_keys||{});
@@ -4144,7 +4226,7 @@ async function refresh(){
   $('by-account').innerHTML=head.replace('{}','Account')+rows(stats.by_account)
     +rows(Object.fromEntries(Object.entries(stats.by_provider||{}).map(([n,b])=>[n+' (provider)',b])));
   $('events').innerHTML=(st.recent_events||[]).slice().reverse().map(e=>{
-    const label=e.type==='auth_failed'?`${esc(e.account)} · Token rejected`:
+    const label=e.type==='auth_failed'?`${esc(e.account)} · Token rejected`:e.type==='panel_pin_locked'?'Panel PIN code locked for 15 min':
       `${e.family?familyLabel(e.family)+' · ':''}${esc(e.from)} &rarr; ${esc(e.to)}`;
     return `<div><span class="muted">${esc(String(e.ts||'').slice(5,16).replace('T',' '))}</span><span>${label}</span><span class="badge" style="margin-left:auto">${esc(e.reason)}</span></div>`;
   }).join('')||'<span class="muted">none</span>';
