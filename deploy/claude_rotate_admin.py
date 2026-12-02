@@ -1667,7 +1667,8 @@ def runway_lines(runway) -> list:
             else:
                 text = entry_text(entry.get("note"), 120) or "no estimate"
             if reset := state_number(entry.get("next_reset")):
-                text += f", next reset {fmt_time(reset)}"
+                # Relieved: the reset comes before the quota runs out.
+                text += f", {'relieved by reset at' if entry.get('relieved') is True else 'next reset'} {fmt_time(reset)}"
             shares = [f"{entry_text(device, 64)} {round(share * 100)}%"
                       for device, share in object_fields(entry.get("devices")).items()
                       if type(share) in (int, float) and 0 <= share <= 1]

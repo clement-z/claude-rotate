@@ -359,7 +359,9 @@ def test_status_live_query_uses_header(f):
                     "storage_errors": {"state_write": {"count": 3, "last_failure": now - 60}},
                     "runway": {"anthropic": {"default": {"minutes_left": 240, "next_reset": now + 3600, "claim": "7d",
                                                          "devices": {"laptop": 0.75, "ci": 0.25}},
-                                             "fable": {"minutes_left": None, "note": "no quota readings yet"}}},
+                                             "fable": {"minutes_left": None, "note": "no quota readings yet"}},
+                               "chatgpt": {"codex": {"minutes_left": 300, "next_reset": now + 3600,
+                                                     "relieved": True}}},
                     "accounts": {"acct-1": {"claims": live_claims, "eligible_by_family": available, "last_seen": now}},
                     "device_pins": {device: {"account_pin": None, "source": "runtime"}}}
 
@@ -409,6 +411,8 @@ def test_status_live_query_uses_header(f):
         assert (f"runway anthropic/default (7d): 240 min left at the 30-minute rate, next reset {reset_text}; "
                 "devices laptop 75%, ci 25%") in human.stdout, human.stdout
         assert "runway anthropic/fable: no quota readings yet" in human.stdout
+        assert (f"runway chatgpt/codex: 300 min left at the 30-minute rate, relieved by reset at {reset_text}"
+                in human.stdout), human.stdout
         assert f"storage errors: state_write 3 failures, last {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now - 60))}" in human.stdout, \
             human.stdout
         for text in (human.stdout, offline.stdout):
