@@ -1,0 +1,166 @@
+"""The weekly chart's stacked provider bands, its range switch, the images rows and the (i) explanations."""
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def main():
+    tree = ast.parse((Path(__file__).resolve().parent.parent / "rotator.py").read_text())
+    panel = next(ast.literal_eval(n.value) for n in tree.body
+                 if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PANEL_HTML" for t in n.targets))
+    main_html = panel.split("<main>", 1)[1].split("</main>", 1)[0]
+    buttons = re.findall(r'<button class="info"[^>]*>', main_html)
+    assert len(buttons) >= 5, "an (i) button per explained section: " + str(len(buttons))
+    pairs = []
+    for b in buttons:
+        bid, target = re.search(r'id="([^"]+)"', b), re.search(r'aria-controls="([^"]+)"', b)
+        assert bid and target and 'aria-expanded="false"' in b and re.search(r'title="[^"]{20,}"', b), b
+        assert re.search(r'<div class="help[^"]*" id="' + target[1] + r'" hidden>', main_html), "hidden text for " + b
+        pairs.append([bid[1], target[1]])
+    # Explanations live only in the (i) texts.
+    outside = re.sub(r'<div class="help[^"]*" id="[^"]+" hidden>.*?</div>| title="[^"]*"', '', main_html, flags=re.S)
+    for text in ("share of each provider", "Value is API-equivalent dollars", "Cost-equivalent uses API list prices",
+                 "Banked resets recorded by hand", "Billing periods", "reset-hint"):
+        assert text in main_html, "explanation kept: " + text
+        assert text not in outside, "explanation left inline: " + text
+    assert not re.search(r'<p class="muted[^"]*"(?! id="quota-rate-empty")', outside), "an explanatory paragraph is inline"
+    script = panel.split("<script>", 1)[1].split("</script>", 1)[0]
+    assert "Weekly use: the share" not in script, "the billing explanation is not rendered under the tables"
+    node = shutil.which("node")
+    if not node:
+        if os.environ.get("CLAUDE_ROTATE_REQUIRE_NODE") == "1":
+            raise SystemExit("FAIL panel JavaScript execution: Node.js is required but not installed")
+        print("SKIP panel JavaScript execution: Node.js is not installed")
+        return
+    subprocess.run([node, "-e", HARNESS, json.dumps(script), json.dumps(pairs)], check=True)
+
+
+HARNESS = r'''
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const script = JSON.parse(process.argv[1]), pairs = JSON.parse(process.argv[2]);
+const H=3600, D=86400, now=Math.floor(Date.now()/1000/1800)*1800;
+// Two Ultra accounts (capacity 400% of a Max week) and one OpenAI provider of weight 0.9, 30 days of history.
+const series=[], codex=[];
+for(let t=now-30*D;t<=now;t+=1800){series.push([t,100+50*Math.sin(t/D),400]); codex.push([t,40,now+2*D,'usage'])}
+let img=0;
+const status={accounts:{u1:{priority:100,claims:{}},u2:{priority:100,claims:{}}},active_by_family:{},strategy:'drain',
+  weekly:{series,projection:[[now,series.at(-1)[1],400],[now+3*D,400,400],[now+4*D,400,400]],rate_per_day:50,capacity:400},
+  providers:{openai:{kind:'openai-siwc',state:'ok',weight:0.9,images:{state:'ok'},quotas:{}}}};
+const setImages=u=>{img=u; status.providers.openai.quotas={codex:{secondary:{used_percent:40,window_minutes:10080,resets_at:now+2*D},seen_at:now},
+  ...(u==null?{}:{imagegen_premium:{primary:{used_percent:u,window_minutes:1440,resets_at:now+10*H},seen_at:now}})}};
+const quotaHistory={as_of:now,providers:{openai:[{limit:'codex',minutes:10080,points:codex,projection:[[now,40],[now+D,60]]}]}};
+const quotaRate=()=>({computed_at:now,summary:[{account:'openai',limit:'images 24h',used_percent:img},
+  {account:'u1',limit:'7d',used_percent:20}],fits:[]});
+class Element {
+  constructor(){this._html='';this.children=[];this.style={};this.clientWidth=1100;this.offsetWidth=190;this.textContent='';this.nodes={};}
+  get innerHTML(){return this._html}
+  set innerHTML(html){
+    this._html=html; this.nodes={}; this.children=[];
+    const plotTag='id="wk-plot"';
+    if(html.includes(plotTag)){
+      const plot=this.nodes['#wk-plot']=new Element();
+      plot.clientWidth=this.clientWidth;
+      plot.innerHTML=html.slice(html.indexOf(plotTag)+plotTag.length);
+    }else if(html.includes('class="crosshair"')){
+      this.nodes['.crosshair']=new Element();
+      const svg=this.nodes.svg=new Element();
+      svg.getBoundingClientRect=()=>({left:0,top:0});
+    }
+  }
+  getBoundingClientRect(){return {left:0,top:0,width:this.clientWidth,right:this.clientWidth}}
+  querySelector(k){return this.nodes[k]}
+  setAttribute(k,v){this[k]=v}
+  append(...c){this.children.push(...c)}
+  prepend(...c){this.children.unshift(...c)}
+  replaceChildren(){this.children=[]}
+  showModal(){this.open=true}
+  close(){this.open=false}
+}
+const store=new Map(), localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
+function load(width){
+  const elements={}, timers=new Map();
+  const document={getElementById:id=>id==='wk-plot'?elements.weekly?.querySelector('#wk-plot'):elements[id]??=new Element(),
+                  createElement:()=>new Element()};
+  elements.weekly=new Element(); elements.weekly.clientWidth=width;
+  elements.tip=new Element(); elements.tip.parentNode=new Element();
+  const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
+    history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),
+    fetch:async url=>({ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}})});
+  vm.runInContext(script,context,{timeout:1000});
+  return {elements,timers,context,run:code=>vm.runInContext(code,context)};
+}
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+let finished=false;
+process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity checks did not finish');process.exitCode=1}});
+(async()=>{
+  setImages(0);
+  let p=load(1100);
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+  const chart=()=>p.elements.weekly.innerHTML, svg=()=>chart().slice(chart().indexOf('<svg'),chart().indexOf('</svg>'));
+  const rule=(cls,key)=>[...svg().matchAll(new RegExp('<line class="'+cls+' '+key+'" x1="[\\d.]+" x2="[\\d.]+" y1="([\\d.]+)" y2="[\\d.]+" stroke="([^"]+)"','g'))].map(m=>[+m[1],m[2]]);
+  const band=key=>{const [[top,colour]]=rule('limit',key), [[bottom]]=rule('base',key); return {top,bottom,h:bottom-top,colour}};
+  const a=band('anthropic'), o=band('openai');
+  assert(Math.abs(a.h/o.h-400/90)<0.02,'band heights follow capacity 400:90: '+a.h+' '+o.h);
+  assert(o.top>a.bottom,'the OpenAI band sits below the Anthropic band');
+  assert.equal(a.colour,'var(--anthropic)'); assert.equal(o.colour,'var(--openai)');
+  const texts=[...svg().matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m=>m[1]);
+  assert(texts.every(t=>!/anthropic|openai/i.test(t)),'no provider name in the plot: '+texts);
+  const ticks=[...svg().matchAll(/<text x="[\d.]+" y="([\d.]+)" text-anchor="end">(\d+)%<\/text>/g)].map(m=>[+m[1],m[2]]);
+  for(const b of [a,o]){const own=ticks.filter(([y])=>y>=b.top&&y<=b.bottom+4).map(([,v])=>v);
+    assert(own.includes('0')&&own.includes('100'),'each band has 0 and 100% ticks: '+own)}
+  const ys=ticks.map(([y])=>y).sort((x,y)=>x-y);
+  assert(ys.every((y,i)=>!i||y-ys[i-1]>=12),'tick labels do not overlap: '+ys);
+  // The lines and the projections stay inside their bands.
+  const pathYs=cls=>[...svg().matchAll(new RegExp('class="'+cls+'" d="([^"]+)"','g'))].flatMap(m=>[...m[1].matchAll(/,(-?[\d.]+)/g)].map(n=>+n[1]));
+  for(const [k,b] of [['anthropic',a],['openai',o]])
+    assert([...pathYs('line '+k),...pathYs('proj '+k)].every(y=>y>=b.top-0.1&&y<=b.bottom+0.1),k+' drawn inside its band');
+  // Range switch: 7 d by default on a wide chart, 3 d on a narrow one; a choice persists.
+  const range=()=>p.elements['wk-range'].innerHTML;
+  assert(['3 d','7 d','14 d','30 d'].every(r=>range().includes('data-r="'+r+'"'))&&/class="on"[^>]*>7 d</.test(range()),range());
+  assert.equal(p.run('WK.x0'),now-7*D);
+  p.run('showTable=true'); p.run('refreshWeekly()');
+  const rows=()=>[...chart().matchAll(/<tr><td>([^<]*)<\/td>/g)].map(m=>m[1]);
+  const week=rows();
+  assert.equal(week[0],p.context.dayHour(Math.ceil((now-7*D)/(6*H))*6*H),'7 d table starts at the range, 6 h rows');
+  p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}});
+  assert.equal(p.run('WK.x0'),now-30*D,'30 d shows 30 days');
+  const month=rows();
+  assert.equal(month[0],p.context.dayHour(Math.ceil((now-30*D)/D)*D),'30 d table: daily rows from the range start');
+  assert(month.length<week.length&&month.length>=30,'coarser rows for 30 d: '+month.length+' vs '+week.length);
+  assert.equal(localStorage.getItem('claude-rotate.weekly-range'),'30 d');
+  p.run('showTable=false');
+  p=load(360);
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+  assert.equal(p.run('WK.x0'),now-30*D,'the remembered range survives a reload');
+  store.clear();
+  p=load(360);
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+  assert.equal(p.run('WK.x0'),now-3*D,'a narrow chart defaults to 3 d');
+  // Images: the meter and the quota-rate row show only above 5%; the badge stays.
+  for(const [u,shown] of [[0,false],[5,false],[6,true],[null,false]]){
+    setImages(u);
+    await p.timers.get(10000)(); await p.timers.get(30000)?.(); await p.timers.get(300000)?.(); await tick();
+    const card=p.elements.oai.innerHTML, rates=p.elements['quota-rates'].innerHTML;
+    assert.equal(card.includes('images · '),shown,'images meter at '+u);
+    assert.equal(rates.includes('images 24h'),shown,'images quota-rate row at '+u);
+    assert(card.includes('images ok')&&rates.includes('>u1<'),'the images badge and other rows stay');
+  }
+  // Every (i) button toggles its text.
+  for(const [button,target] of pairs){
+    const b=p.elements[button], t=p.context.document.getElementById(target);
+    assert.equal(typeof b.onclick,'function',button+' has a handler');
+    b.onclick(); assert(t.hidden===false&&b['aria-expanded']==='true',button+' opens');
+    b.onclick(); assert(t.hidden===true&&b['aria-expanded']==='false',button+' closes');
+  }
+  finished=true;
+  console.log('panel parity checks passed');
+})().catch(error=>{console.error(error);process.exitCode=1});
+'''
+
+if __name__ == "__main__":
+    main()

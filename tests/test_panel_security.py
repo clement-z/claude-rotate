@@ -187,7 +187,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(chartHTML().includes(context.esc(value)+': 40% of the weekly quota used, resets '),'OpenAI sentence from the Codex weekly window');
   assert(chartHTML().includes(context.esc(value+'-bare')+': no weekly quota figure yet'));
   const yLabels=chartHTML().match(/<text x="[^"]*" y="[^"]*" text-anchor="end">\d+%<\/text>/g).map(t=>t.slice(t.indexOf('>')));
-  assert.deepEqual(yLabels,['>0%</text>','>50%</text>','>100%</text>'],'y grid at 0, 50 and 100 only');
+  assert.deepEqual(yLabels,Array(3).fill(['>0%</text>','>50%</text>','>100%</text>']).flat(),'y grid at 0, 50 and 100 only, in each of the three bands');
   const dates=(chartHTML().match(/class="date"/g)||[]).length;
   assert(dates>=2&&dates<=5,'a few date labels, not one per day: '+dates);
   assert(!/<text[^>]*(fill|style)="[^"]*--(anthropic|openai)/.test(chartHTML()),'text wears ink colours, not series colours');
@@ -238,8 +238,9 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert.equal(tip.style.display,'none','switching to the table hides the tooltip');
   assert(chartHTML().includes('<tr><th>Time</th><th>Anthropic %</th><th>Anthropic used</th><th>'
     +context.esc(value)+' %</th><th>'+context.esc(value+'-bare')+' %</th></tr>'),'the table has one column per series, plus Anthropic usage of its limit');
-  const firstRow=Math.ceil((reset-850)/(6*H))*6*H;
-  assert(chartHTML().includes('<td>'+context.esc(context.dayHour(firstRow))+'</td><td>–</td><td>–</td>'),'the table covers all history, not only the chart range');
+  const firstRow=Math.ceil((now-3*D)/(3*H))*3*H;  // 3 d at 360 px, in 3 h rows
+  assert(chartHTML().includes('<tr><td>'+context.esc(context.dayHour(firstRow))+'</td><td>–</td><td>–</td>')
+    &&!chartHTML().includes('<td>'+context.esc(context.dayHour(firstRow-3*H))+'</td>'),'the table follows the chart range');
   assert(!chartHTML().includes('– of –'),'no Anthropic sample shows a single –');
   assert(chartHTML().includes(' (projected)</td><td>29%</td><td>29% of 100%</td>'),'projected rows interpolate usage and limit');
   vm.runInContext('showTable=false',context);
@@ -272,7 +273,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(coords.every(x=>x<=336),'nothing is drawn past the right edge');
   elements.weekly.clientWidth=1100;
   await timers.get(10000)();
-  assert(chartHTML().includes('<svg width="1100" height="260"'),'the wide chart is taller');
+  assert(chartHTML().includes('<svg width="1100" height="320"'),'the wide chart is taller');
   elements.weekly.clientWidth=360;
   await timers.get(10000)();
   const nowBefore=nowX(), seriesBefore=status.weekly.series;

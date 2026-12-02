@@ -3753,6 +3753,9 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #quota-rates td:is(:nth-child(-n+2),:nth-child(7)){white-space:normal;overflow-wrap:anywhere}
  #quota-rate-fits{overflow-wrap:anywhere}
  #quota-rate-fits div{margin-top:6px}
+ .info{width:18px;height:18px;padding:0;border-radius:50%;border:1px solid var(--axis);background:none;color:var(--ink2);font:italic 600 11px/1 Georgia,serif;cursor:pointer}
+ .info[aria-expanded="true"]{background:var(--grid);color:var(--ink)} .info:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
+ .help{margin:-4px 0 12px;max-width:80ch}
  .seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-left:auto}
  .seg button{background:none;border:0;color:var(--ink2);padding:4px 12px;font:inherit;font-size:12px;cursor:pointer} .seg button.on{background:var(--grid);color:var(--ink);font-weight:600}
  .split{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
@@ -3790,29 +3793,30 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
-<section class="card"><h2>Weekly quota <span class="muted" style="font-weight:400">share of each provider's weekly quota used</span>
- <button class="linkbtn" id="tbl" style="margin-left:auto">Table</button></h2>
+<section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart" title="Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.">i</button>
+ <span class="seg" id="wk-range"></span><button class="linkbtn" id="tbl">Table</button></h2>
+ <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
-<section class="card"><h2>Quota rates <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
+<section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates" title="Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
+ <div class="help muted small" id="h-rates" hidden>Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.</div>
  <p id="quota-rate-empty" class="muted">Computing…</p>
  <table id="quota-rates" class="cards"></table><div id="quota-rate-fits" class="muted small"></div>
  <div id="quota-rate-errors" class="muted small"></div>
- <p class="muted small">Value is API-equivalent dollars at list prices per subscription dollar at full use of the window.
- Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits.
- Add <code>billing</code> to an account or OpenAI provider in config.json to show its value. See <code>claude-rotate-admin quota-rate</code> for details.</p>
 </section>
-<section class="card"><h2>Subscriptions <span class="muted" style="font-weight:400">billing periods &middot; USD list prices</span></h2><div id="billing"></div></section>
+<section class="card"><h2>Subscriptions <button class="info" id="i-billing" aria-expanded="false" aria-controls="h-billing" aria-label="About subscriptions" title="Billing periods at USD list prices. Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.">i</button></h2>
+ <div class="help muted small" id="h-billing" hidden>Billing periods at USD list prices. Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</div><div id="billing"></div></section>
 <section class="card"><h2>Devices</h2><table id="devices" class="cards"></table></section>
 <section class="split" id="api-key-costs" hidden>
  <div class="card"><h2>By API key, 24 h</h2><table id="api-keys" class="cards"></table></div>
  <div class="card"><h2>API key use by device, 24 h</h2><table id="api-key-devices" class="cards"></table></div>
 </section>
 <section class="split">
- <div class="card"><h2>By model <span class="seg" id="period"></span></h2><table id="models"></table></div>
+ <div class="card"><h2>By model <button class="info" id="i-costs" aria-expanded="false" aria-controls="h-costs" aria-label="About cost-equivalent figures" title="Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.">i</button> <span class="seg" id="period"></span></h2>
+ <div class="help muted small" id="h-costs" hidden>Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.</div><table id="models"></table></div>
  <div class="card"><h2>By account, 24 h</h2><table id="by-account"></table><h2 style="margin-top:20px">Recent switches</h2><div class="timeline" id="events"></div></div>
 </section>
-<p class="muted small">Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.</p>
-<section class="card"><h2>Usage resets <span class="muted" style="font-weight:400">banked resets recorded by hand &middot; reminders before they expire</span></h2>
+<section class="card"><h2>Usage resets <button class="info" id="i-resets" aria-expanded="false" aria-controls="h-resets" aria-label="About usage resets" title="Banked resets recorded by hand, with reminders before they expire. Changes need the panel PIN code; one entry unlocks them for 5 minutes.">i</button></h2>
+ <div class="help muted small" id="h-resets" hidden>Banked resets recorded by hand, with reminders before they expire. <span id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</span></div>
  <table id="resets" class="cards"></table>
  <div id="reset-form"><select id="reset-target" aria-label="Account or provider"></select>
   <select id="reset-type" aria-label="Type"><option value="5h">5h</option><option value="weekly">weekly</option><option value="fable">Fable</option></select>
@@ -3820,7 +3824,6 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   <button class="linkbtn primary" id="reset-add">Add reset</button></div>
  <div class="small" id="reset-error" role="alert" style="color:var(--crit)"></div>
  <div class="small" id="reset-warning" style="color:var(--warn)"></div>
- <p class="muted small" id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</p>
 </section>
 </main>
 <dialog id="confirm"><div id="cf-text"></div><div class="small" id="cf-err" style="color:var(--crit)"></div>
@@ -3845,6 +3848,9 @@ const cleanURL = new URL(location.href);
 cleanURL.searchParams.delete('key');
 history.replaceState(null, '', cleanURL.pathname + cleanURL.search + cleanURL.hash);
 const $=id=>document.getElementById(id), H=3600, D=86400, PERIODS={'24 h':'24h','7 d':'7d','30 d':'30d','All time':'all'};
+const RANGES={'3 d':3,'7 d':7,'14 d':14,'30 d':30};
+let range=null;  // the weekly chart's range; null picks by width
+try{range=RANGES[localStorage.getItem('claude-rotate.weekly-range')]?localStorage.getItem('claude-rotate.weekly-range'):null}catch(err){}
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
 let quotaHistory=null, quotaHistoryFailed=false;
 let quotaRateComputedAt=null;
@@ -4045,8 +4051,7 @@ function billing(b, providers){
         +`<td data-l="At its limit">${openai?'&ndash;':esc(p.limited_h)+' h<span class="sub">all accounts '+esc(p.blocked_h)+' h</span>'}</td>`
         +`<td data-l="$ equiv">${money(u.cost_usd)}<span class="sub">${p.price?((u.cost_usd||0)/p.price).toFixed(1)+'&times; the price':''}</span></td>`
         +(openai?'':`<td data-l="All accounts">${p.pool_used==null?'&ndash;':pct(p.pool_used)+(p.pool_used>100?' &#9888;':'')+' &middot; busiest week '+pct(p.pool_peak)+(p.whatif||[]).map(w=>`<span class="sub">on ${esc(w.plan)} (${w.price<0?'&minus;':'+'}$${esc(Math.abs(w.price))}/mo): ${pct(w.pool_used)} &middot; ${pct(w.pool_peak)}${w.pool_used>100?' &#9888;':''}</span>`).join('')}</td>`)+'</tr>'}
-    return h+'</table>'}).join('')
-    +(Object.keys(b||{}).length?'<p class="muted small">Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</p>':'')}
+    return h+'</table>'}).join('')}
 const GAP=2*H;  // a sample farther than this from a time does not stand for it
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
@@ -4066,16 +4071,17 @@ function atLimit(pts){
     if(out.at(-1)?.[1]===q[0]) out.at(-1)[1]=b; else out.push([q[0],b])});
   return out}
 // The chart's lines in % of each provider's own weekly quota: Anthropic summed usage over summed
-// limit, then each openai-siwc provider's Codex weekly window from the quota history.
+// limit, then each openai-siwc provider's Codex weekly window from the quota history. `cap` is the
+// provider's weekly capacity in % of a Claude Max week: the summed account weights, or the provider's weight.
 function weeklyLines(){
   const wk=ST.weekly||{}, pct=q=>[q[0],Math.min(100,q[1]/q[2]*100),q[2]-q[1]<=0.1,q[1],q[2]];  // the table also shows used and limit
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length){const projection=(wk.projection||[]).filter(q=>q[2]>0).map(pct);
-    lines.push({key:'anthropic',label:'Anthropic',points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
+    lines.push({key:'anthropic',label:'Anthropic',cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
-  for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]);
-    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
+  for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]), w=ST.providers[n].weight;
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
       limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
@@ -4092,38 +4098,50 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
+  const W=$('weekly').clientWidth||600, narrow=W<600, shown=range||(narrow?'3 d':'7 d'), days=RANGES[shown];
+  $('wk-range').innerHTML=Object.keys(RANGES).map(r=>`<button data-r="${r}" class="${r===shown?'on':''}" aria-pressed="${r===shown}">${r}</button>`).join('');
   let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
-  // Fit the container: a week back plus the projection, or three days each way on a phone.
-  const W=$('weekly').clientWidth||600, narrow=W<600, Hh=narrow?200:260, L=40, R=narrow?8:12, T=24, B=26;
+  // Fit the container: the chosen range back, and the projection up to that range or 7.5 days ahead.
+  const Hh=narrow?240:320, L=40, R=narrow?8:12, T=24, B=26, SEP=14;
   const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, projected=lines.filter(l=>l.projection.length>1),
     end=Math.max(now,...projected.map(l=>l.projection.at(-1)[0]));
-  const x0=now-(narrow?3:7)*D, x1=Math.max(now+1,Math.min(end,now+(narrow?3:7.5)*D));
-  const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=v=>T+(100-v)*(Hh-T-B)/100, f=n=>n.toFixed(1);
+  const x0=now-days*D, x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
+  // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
+  // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
+  const stack=lines.filter(l=>l.key==='openai').concat(anth||[]), room=Hh-T-B-SEP*(stack.length-1);
+  const total=stack.reduce((a,l)=>a+l.cap,0), small=stack.filter(l=>room*l.cap/total<24), rest=total-small.reduce((a,l)=>a+l.cap,0);
+  let bottom=Hh-B;  // shortcut: a band under 24 px gets 24 px and the rest share what is left; enough for the weights in use
+  for(const l of stack){l.h=small.includes(l)?24:(room-24*small.length)*l.cap/rest; l.bottom=bottom; l.top=bottom-l.h; bottom=l.top-SEP}
+  const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=(v,l)=>l.bottom-v*l.h/100, f=n=>n.toFixed(1);
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
   if(projected.length) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
   WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
-  if(showTable){  // all the history the server keeps, whatever the chart shows; Anthropic also in absolute terms
+  if(showTable){  // the chart's range, in rows coarser for longer ranges; Anthropic also in absolute terms
+    const step={3:3,7:6,14:12,30:24}[days]*H;
     const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
       +(l===anth?`<td>${u==null?'–':pctText(u)+' of '+pctText(weeklyAt(l,t,now,4))}</td>`:'');
     let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`+(l===anth?'<th>Anthropic used</th>':'')).join('')+'</tr>';
-    for(let t=Math.ceil(Math.min(...lines.map(l=>l.points[0][0]))/(6*H))*6*H;t<=Math.max(now,end);t+=6*H)
+    for(let t=Math.ceil(Math.max(x0,Math.min(...lines.map(l=>l.points[0][0])))/step)*step;t<=x1;t+=step)
       h+=`<tr><td>${esc(dayHour(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>cells(l,t)).join('')+'</tr>';
     return text+h+'</table>'}
   // Hatched while every Anthropic account is at its weekly limit (red, 45°) or an OpenAI provider at 100% (blue, 135°).
-  const band=(key,[a,b])=>{a=Math.max(a,x0); b=Math.min(b,x1);
-    return a<b?`<rect class="limit-band ${key}" x="${f(X(a))}" y="${T}" width="${f(X(b)-X(a))}" height="${Hh-T-B}" fill="url(#wk-hatch-${key})"/>`:''};
-  const bands=lines.flatMap(l=>l.limited.map(r=>band(l.key,r))).join(''), hatched=k=>bands.includes(`limit-band ${k}"`);
+  const band=(l,[a,b])=>{a=Math.max(a,x0); b=Math.min(b,x1);
+    return a<b?`<rect class="limit-band ${l.key}" x="${f(X(a))}" y="${f(l.top)}" width="${f(X(b)-X(a))}" height="${f(l.h)}" fill="url(#wk-hatch-${l.key})"/>`:''};
+  const bands=lines.flatMap(l=>l.limited.map(r=>band(l,r))).join(''), hatched=k=>bands.includes(`limit-band ${k}"`);
   const pattern=(key,angle)=>`<pattern id="wk-hatch-${key}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(${angle})"><rect width="1.5" height="6" fill="var(--${key})" opacity=".55"/></pattern>`;
-  let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota">`
+  let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota, one band per provider">`
     +`<defs><clipPath id="wk-clip"><rect x="${L}" y="0" width="${W-L-R}" height="${Hh}"/></clipPath>`
     +pattern('anthropic',45)+pattern('openai',135)+'</defs>'
     +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
-  for(const v of [0,50,100]) s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(${v?'--grid':'--axis'})"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}%</text>`;
+  // Each band: its baseline, 50% when there is room, and its limit in the provider's colour.
+  for(const l of stack) for(const v of l.h>=40?[0,50,100]:[0,100]){const y=f(Y(v,l));
+    s+=`<line class="${v===100?'limit':v?'grid':'base'} ${l.key}" x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${v===100?`var(--${l.key})`:`var(${v?'--grid':'--axis'})`}"${v===100?' opacity=".7"':''}/>`
+      +`<text x="${L-6}" y="${f(Y(v,l)+4)}" text-anchor="end">${v}%</text>`}
   // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
   const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R))), d=new Date(x0*1000); d.setHours(24,0,0,0);
   for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
@@ -4131,15 +4149,15 @@ function weekly(){
   s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
     +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`
     +(X(x1)-X(now)>90?`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`:'');
-  const path=(pts,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=GAP)?'L':'M')+f(X(q[0]))+','+f(Y(q[1]))).join('');
+  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=GAP)?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
   s+='<g clip-path="url(#wk-clip)">'+bands;
   for(const l of lines){
     const pts=l.points.filter(q=>q[0]>=x0-GAP&&q[0]<=x1), c=`var(--${l.key})`;
-    s+=`<path class="line ${l.key}" d="${path(pts)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    s+=`<path class="line ${l.key}" d="${path(pts,l)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
     // a reading with no neighbour within GAP draws no line: give it a dot
     for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=GAP)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=GAP)))
-      s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1]))}" r="3" fill="${c}"/>`;
-    if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
+      s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1],l))}" r="3" fill="${c}"/>`;
+    if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,l,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
   s+='</g>';
   // The latest value next to each line's end dot, bottom-right so it clears the line coming in from the left
@@ -4148,7 +4166,7 @@ function weekly(){
   // last reading shows no stale value.
   const ends=[];
   for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
-    const x=X(q[0]), y=Y(q[1]), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
+    const x=X(q[0]), y=Y(q[1],l), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
     if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16})}
   const byY=[...ends].sort((a,b)=>a.y-b.y), overlapX=(a,b)=>a.lx<b.lx+b.w&&b.lx<a.lx+a.w;
@@ -4232,6 +4250,11 @@ function refreshWeekly(){
 }
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
+$('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
+  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly()}};
+// (i) buttons: each shows or hides its section's explanation.
+for(const k of ['weekly','rates','billing','costs','resets']){let open=false; const b=$('i-'+k);
+  b.onclick=()=>{open=!open; $('h-'+k).hidden=!open; b.setAttribute('aria-expanded',String(open))}}
 const eligible=a=>Object.entries(a.eligible_by_family||{}).filter(([,ok])=>ok).map(([f])=>f);
 function confirmWrite(path,body,yes,text){
   PENDING={path,body}; $('cf-yes').textContent=yes; $('cf-text').innerHTML=text;
