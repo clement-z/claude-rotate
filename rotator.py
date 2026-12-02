@@ -1784,6 +1784,7 @@ RESET_NOTE_MAX = 200
 RESET_ID = re.compile(r"[0-9a-f]{12}")
 USAGE_RESETS: dict = {}
 USAGE_RESETS_DIRTY = False
+USAGE_RESETS_UNSAVED = False  # the last save failed or was blocked: changes exist only in memory
 USAGE_RESETS_BLOCKED = False  # the file could not be read or moved aside: never overwrite it
 
 
@@ -1830,8 +1831,8 @@ def load_usage_resets() -> dict:
 
 
 def save_usage_resets() -> bool:
-    global USAGE_RESETS_DIRTY
-    USAGE_RESETS_DIRTY = True
+    global USAGE_RESETS_DIRTY, USAGE_RESETS_UNSAVED
+    USAGE_RESETS_DIRTY = USAGE_RESETS_UNSAVED = True
     if USAGE_RESETS_BLOCKED:
         return False
     rows = sorted(USAGE_RESETS.values(), key=lambda rec: (rec["expires_at"], rec["id"]))
@@ -1841,7 +1842,7 @@ def save_usage_resets() -> bool:
     except OSError as exc:
         storage_error("usage_resets_write", exc)
         return False
-    USAGE_RESETS_DIRTY = False
+    USAGE_RESETS_DIRTY = USAGE_RESETS_UNSAVED = False
     return True
 
 
@@ -2419,6 +2420,7 @@ async def rotate_status(request: Request):
         "usage_resets": usage_resets_view(now),
         "panel_pin_configured": PANEL_PIN is not None,
         "reset_reminders_enabled": reset_reminders_enabled(),
+        "usage_resets_unsaved": USAGE_RESETS_UNSAVED,
         "reset_targets": reset_targets(),
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
@@ -4194,8 +4196,11 @@ function renderResets(st){
   const targets=Object.entries(st.reset_targets||{}), select=$('reset-target'), keep=select.value;
   const options=targets.map(([n,k])=>`<option value="${esc(n)}">${esc(n)} (${k==='claude'?'Claude':'Codex'})</option>`).join('');
   if(select.innerHTML!==options){select.innerHTML=options; if(targets.some(([n])=>n===keep))select.value=keep}
-  $('reset-warning').textContent=st.reset_reminders_enabled===false
-    ?'No reminders will be sent: configure alerts.webhook, and add reset_expiring to its events list if it has one.':'';
+  $('reset-warning').textContent=[st.usage_resets_unsaved
+    ?'Changes are in memory only, not saved to usage_resets.json: they are lost if the gateway restarts. Check the data disk.':'',
+    st.reset_reminders_enabled===false
+    ?'No reminders will be sent: configure alerts.webhook, and add reset_expiring to its events list if it has one.':''
+  ].filter(Boolean).join(' ');
   $('reset-hint').textContent=st.panel_pin_configured===false
     ?'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'
     :'Changes need the panel PIN code; one entry unlocks them for 5 minutes.';

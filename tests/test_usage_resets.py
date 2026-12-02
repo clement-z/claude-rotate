@@ -33,7 +33,7 @@ class Files(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "usage_resets.json"
-        self.patches = patch.multiple(R, USAGE_RESETS_PATH=self.path, USAGE_RESETS={}, USAGE_RESETS_DIRTY=False,
+        self.patches = patch.multiple(R, USAGE_RESETS_PATH=self.path, USAGE_RESETS={}, USAGE_RESETS_DIRTY=False, USAGE_RESETS_UNSAVED=False,
                                       USAGE_RESETS_BLOCKED=False, STORAGE_ERRORS={})
         self.patches.start()
 
@@ -286,7 +286,7 @@ class ResetApiTests(Gateway):
         self.codex = Mock(kind="openai-siwc", refresh_usage=AsyncMock(return_value=True), quota_history=None)
         self.codex.status.return_value = {"kind": "openai-siwc", "state": "ok", "quotas": {}}
         self.probe = AsyncMock()
-        extra = patch.multiple(R, USAGE_RESETS_PATH=self.path, USAGE_RESETS={}, USAGE_RESETS_DIRTY=False,
+        extra = patch.multiple(R, USAGE_RESETS_PATH=self.path, USAGE_RESETS={}, USAGE_RESETS_DIRTY=False, USAGE_RESETS_UNSAVED=False,
                                USAGE_RESETS_BLOCKED=False, PROVIDERS={"chatgpt": self.codex},
                                probe_account=self.probe)
         extra.start()
@@ -385,6 +385,25 @@ class ResetApiTests(Gateway):
             self.assertEqual((r.status_code, r.json()["reason"]), (500, "storage"), r.text)
             self.assertIn("could not be saved", r.json()["error"])
         await self.settle()
+
+    async def test_status_flags_changes_that_exist_only_in_memory(self):
+        client = await self.unlocked()
+        async def unsaved():
+            return (await client.get("/rotate/status")).json()["usage_resets_unsaved"]
+        self.assertIs(await unsaved(), False)
+        with patch.object(R.providers, "write_private", side_effect=OSError(28, "fake full disk")), \
+                redirect_stderr(io.StringIO()):
+            await self.add(client)
+            self.assertIs(await unsaved(), True)
+            R.maintain_usage_resets(time.time())  # the minute retry fails too
+            self.assertIs(await unsaved(), True)
+        R.maintain_usage_resets(time.time())
+        self.assertIs(await unsaved(), False, "the retry saved it")
+        with patch.object(R, "USAGE_RESETS_BLOCKED", True):
+            self.assertIs(await unsaved(), False, "a blocked file alone loses nothing")
+            await self.add(client)
+            R.maintain_usage_resets(time.time())
+            self.assertIs(await unsaved(), True, "blocked: no retry can save it")
 
     async def test_a_dirty_flag_set_elsewhere_does_not_fail_a_saved_write(self):
         client = await self.unlocked()

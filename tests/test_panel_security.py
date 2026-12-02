@@ -492,6 +492,10 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   await timers.get(10000)();
   assert(elements['reset-hint'].textContent.includes('set-panel-pin'));
   assert.equal(elements['reset-warning'].textContent,'');
+  status.usage_resets_unsaved=true;
+  await timers.get(10000)();
+  assert(elements['reset-warning'].textContent.includes('not saved'),'changes only in memory are flagged');
+  status.usage_resets_unsaved=false;
   status.reset_reminders_enabled=false;
   await timers.get(10000)();
   assert(elements['reset-warning'].textContent.includes('No reminders')&&elements['reset-warning'].textContent.includes('reset_expiring'));
