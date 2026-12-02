@@ -20,7 +20,8 @@ def main():
     assert re.search(r'<div id="weekly"[^>]*>[^<]*</div>\s*<div class="tip" id="tip">', panel), \
         "the tooltip must be outside the chart so its taps do not reach the chart"
     for old in ("quotaPlot", "renderQuotaHistory", "resizeQuotaPlots", "quota-plot", "quota-chart",
-                'class="quota-history"', ".quota-history{", "wk-scroll", "quotaCards"):
+                'class="quota-history"', ".quota-history{", "wk-scroll", "quotaCards",
+                "function observed(", "--s2", "onscroll", "scrollLeft"):
         assert old not in panel, "the per-provider quota plots are gone: " + old
     main_html = panel.split("<main>", 1)[1].split("</main>", 1)[0]
     tail = main_html.split("<h2>Usage resets", 1)[1]
@@ -75,7 +76,7 @@ const quotaHistory={as_of:now,providers:{[value]:[
   {limit:'imagegen_premium',minutes:1440,points:[[now-9*D,8,null,'images'],[now-D,0,null,'images']]}],
   [value+'-bare']:[{limit:'codex',minutes:10080,points:[[now-D,5,null,'inference'],[now-D+1800,6,null,'inference']]}]}};
 class Element {
-  constructor(){this._html='';this.children=[];this.style={};this.clientWidth=360;this.scrollLeft=0;
+  constructor(){this._html='';this.children=[];this.style={};this.clientWidth=360;
     this.offsetWidth=190;this.textContent='';this.nodes={};}
   get innerHTML(){return this._html}
   set innerHTML(html){
@@ -88,7 +89,7 @@ class Element {
     }else if(html.includes('class="crosshair"')){
       this.nodes['.crosshair']=new Element();
       const svg=this.nodes.svg=new Element();
-      svg.getBoundingClientRect=()=>({left:(this.left||0)-this.scrollLeft,top:0});
+      svg.getBoundingClientRect=()=>({left:this.left||0,top:0});
     }
   }
   getBoundingClientRect(){const left=this.left||0;return {left,top:0,width:this.clientWidth,right:left+this.clientWidth}}

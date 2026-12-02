@@ -3637,7 +3637,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231a1a19'/%3E%3Cpath d='M6.73 11.07A10.5 10.5 0 0 1 23.80 8.97' stroke='%233987e5' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M25.59 11.73L19.12 11.71L25.23 3.30Z' fill='%233987e5' stroke='%233987e5' stroke-width='.8' stroke-linejoin='round'/%3E%3Cpath d='M25.27 20.93A10.5 10.5 0 0 1 8.20 23.03' stroke='%23d95926' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M6.41 20.27L12.88 20.29L6.77 28.70Z' fill='%23d95926' stroke='%23d95926' stroke-width='.8' stroke-linejoin='round'/%3E%3Ccircle cx='5.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3Ccircle cx='26.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3C/svg%3E">
 <style>
  :root{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--axis:#383835;
-  --border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--track:#0d366b;--good:#0ca30c;--warn:#fab219;--crit:#d03b3b;
+  --border:rgba(255,255,255,.10);--s1:#3987e5;--track:#0d366b;--good:#0ca30c;--warn:#fab219;--crit:#d03b3b;
   --anthropic:#e66767;--openai:#3987e5}
  *{box-sizing:border-box} body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%;text-size-adjust:100%}
  main{max-width:1180px;margin:0 auto;padding:20px 24px 40px;display:grid;gap:16px}
@@ -3801,7 +3801,6 @@ function sum(o,f){return Object.values(o||{}).reduce((a,b)=>a+(f(b)||0),0)}
 function when(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'})}
 function dayHour(ts){return new Date(ts*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric'})}
 function day(ts){return new Date(ts*1000).toLocaleDateString([],{month:'short',day:'numeric'})}
-function observed(ts){return new Date(ts*1000).toLocaleString([],{dateStyle:'medium',timeStyle:'long'})}
 function dur(s){return s<5400?Math.round(s/60)+' min':s<2*D?(s/H).toFixed(s<10*H?1:0)+' h':(s/D).toFixed(1)+' d'}
 function ago(min){return min==null?'never':min<1?'just now':min<60?min+' min ago':(min/60).toFixed(1)+' h ago'}
 function cell(b,l){return b?`<td data-l="${l}">${money(b.cost_usd)}<span class="sub">${fmt(tok(b))} tok &middot; ${fmt(b.requests)} req</span></td>`:`<td data-l="${l}" class="muted">&ndash;</td>`}
@@ -4071,7 +4070,7 @@ function sentence(p,now){
   return `<div class="sentence">Anthropic: ${p.note?esc(p.note):rate+'no shortfall in the next 7.5 days.'}</div>`}
 function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   const svg=chart.querySelector('svg');
-  let selection=null, tap=null, scroll=chart.scrollLeft;
+  let selection=null, tap=null;
   function hide(){
     selection=null; tip.style.display='none'; crosshair.setAttribute('opacity','0');
   }
@@ -4116,7 +4115,6 @@ function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   };
   chart.onpointercancel=()=>{tap=null; hide()};
   chart.onpointerleave=e=>{if(e.pointerType!=='touch') hide()};
-  chart.onscroll=()=>{if(chart.scrollLeft!==scroll){scroll=chart.scrollLeft; tap=null; hide()}};
   tip.onclick=hide;
   if(selected) show(findPoint(null,null,selected.time),selected.pointerType); else hide();
   return ()=>selection;
