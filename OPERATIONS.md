@@ -1,316 +1,751 @@
-# Service operations — Debian 12
+# Operations reference
 
-Manage the installed service over SSH. Accounts, device keys and the active
-upstream account are administered with `claude-rotate-admin`, installed by
-`install.sh`; the web dashboard can only switch the active account, set device pins until restart and
-record usage resets, each behind the panel PIN code (`claude-rotate-admin set-panel-pin`). For installation, upgrades and
-removal, see [the deployment guide](deploy/README.md).
+Everything here runs on the server as root. Installation, file layout, service
+limits, upgrades and tailnet access are in [deploy/README.md](deploy/README.md);
+the trust model is in [SECURITY.md](SECURITY.md).
 
-## Install, upgrade, remove
+## Admin commands
 
-Run from a checkout of this repository, as root. The commands are repeatable.
+`claude-rotate-admin` works from any directory. A command that changes the
+configuration validates it, takes the lock shared with `install.sh`, writes files
+atomically with the [right modes](deploy/README.md#layout-and-permissions) and
+restarts the service. It prints `is live` only after systemd reports the service
+active; otherwise `NOT live` and exit code 2 ([exit codes](deploy/README.md#installer)).
+`--no-restart` stores a change without touching the service, so several changes
+can share one restart. Names are 1-64 ASCII letters, digits, `_` or `-`, starting
+with a letter or digit.
 
-```sh
-sudo ./install.sh                      # install or upgrade; leaves the service stopped until configured
-sudo claude-rotate-admin add-token acct-1      # paste the output of: claude setup-token
-sudo claude-rotate-admin add-user alice-laptop # prints the two export lines for that device
-sudo claude-rotate-admin status
-```
-
-`install.sh` builds a root-owned release under `/opt/claude-rotate/releases/`,
-installs the unit and `/usr/local/sbin/claude-rotate-admin`, and keeps an
-existing `/etc/claude-rotate` as it is. A fresh install has no accounts or
-devices, so the unit stays disabled and stopped and the script prints
-`installed: setup needed`. The first `add-user` after the first `add-token`
-enables and starts the service. Running `install.sh` again from a newer
-checkout builds a new release, switches `current` and restarts the service.
-
-```sh
-sudo ./uninstall.sh                  # removes service, code and admin command; keeps config, tokens, state, logs, identity
-sudo ./uninstall.sh --purge          # also deletes /etc/claude-rotate, /var/lib/claude-rotate, /var/log/claude-rotate and the service user
-sudo ./uninstall-legacy.sh           # same as uninstall.sh, plus the manual releases 89ec74a and 89ec74a-recovery.*
-```
-
-Both uninstall scripts stop the service first and refuse to run when the unit,
-the admin wrapper or the `current` link is not the one this project installs.
-Home checkouts, staging directories, Tailscale Serve routes and other services
-are never touched. See [Removal](deploy/README.md#removal) for details.
-
-## Everyday commands
-
-Run these on the VPS. Each table row is a separate action, not a script to paste
-in full.
-
-| Action | Command |
+| Command | What it does |
 | --- | --- |
-| Status | `sudo systemctl status claude-rotate --no-pager` |
-| Follow logs (Ctrl-C exits the viewer) | `sudo journalctl -u claude-rotate -f` |
-| Last 100 log lines | `sudo journalctl -u claude-rotate -n 100 --no-pager` |
-| Restart | `sudo systemctl restart claude-rotate` |
-| Stop | `sudo systemctl stop claude-rotate` |
-| Start | `sudo systemctl start claude-rotate` |
-| Stop and disable startup at boot | `sudo systemctl disable --now claude-rotate` |
-| Enable startup at boot and start | `sudo systemctl enable --now claude-rotate` |
+| `status [--json]` | Service, accounts with quota readings, devices with effective pins, providers, runway, pending usage resets, storage errors, last startup error. Live when the service answers, from saved state otherwise. |
+| `add-token NAME [--token-file F]` | Add an account or replace its token. Reads the token from a hidden prompt, stdin or the file; it never appears in arguments or output. Alias `add-account`. |
+| `remove-token NAME` | Remove an account and delete its token file. Alias `remove-account`. |
+| `add-user NAME [--providers LIST]` | Mint a device key and print the device's settings and panel link. Without `--providers` the key reaches the Claude accounts only. Refuses an existing name. Alias `add-device`. |
+| `remove-user NAME` | Revoke a device. Alias `remove-device`. |
+| `grant NAME LIST`, `revoke NAME LIST` | Change which providers an existing key reaches, keeping the key. |
+| `pin-device NAME ACCOUNT --mode strict\|fallback`, `unpin-device NAME` | Set or clear a [device pin](#device-pins). |
+| `add-api-key SET KEY [--provider P] [--upstream URL] [--token-file F]`, `remove-api-key SET KEY` | Manage [API key sets](#api-key-sets). |
+| `pin-api-key-set DEVICE SET`, `unpin-api-key-set DEVICE PROVIDER` | Pin a device to an API key set on that set's provider path, or remove the pin. |
+| `install-credential PROVIDER [--images] [--file F]` | Install a [Sign in with ChatGPT credential](#chatgpt-and-codex), or with `--images` a Codex login. |
+| `rotate [ACCOUNT]` | [Manual switch](#manual-switch) with a brief restart. |
+| `set-url URL` | Set `public_url`, the base URL `add-user` prints. No restart. |
+| `set-panel-pin` | Set the [panel PIN code](#panel-pin-code). |
+| `resets [--json]`, `add-reset TARGET TYPE EXPIRES [--note N]`, `reset-applied ID`, `remove-reset ID` | [Usage resets](#usage-resets). |
+| `ratelimits [--json] [--last N]` | Latest Claude rate-limit headers per account and model, and recent upstream 429s. See [Audit log](#audit-log-and-rate-limit-headers). |
+| `quota-rate [--days N] [--min-step POINTS] [--json]` | [Quota rate](#quota-rate) report. Works with the service stopped. |
+| `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
+| `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
+| `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
 
-The unit retries failures after 10 seconds and has a 45-second event-loop
-watchdog. An explicit stop stays stopped until started again, or until reboot
-if the service is enabled. Stops/restarts allow a bounded drain but can interrupt
-requests. Invalid configuration can cause repeated startup failures; check logs.
-`claude-rotate-admin` stops and disables the service when the configuration has
-no enabled account token or no device key, so an unconfigured install does not
-restart in a loop.
+The service runs only with at least one enabled account token and one device
+key; otherwise the admin stops and disables it, so an unconfigured install does
+not restart in a loop.
 
-## Health and limits
+## Configuration
 
-```sh
-sudo systemctl show claude-rotate \
-  -p ActiveState -p NRestarts -p MemoryCurrent -p MemoryMax
-df -h /var/lib/claude-rotate /var/log/claude-rotate
-```
+`/etc/claude-rotate/config.json` (`config.json` next to `rotator.py` on a
+standalone checkout) is read once at startup. Edit it with `sudoedit`, run
+`claude-rotate-admin check`, then `activate`.
 
-Shipped defaults: memory pressure threshold 512 MiB, memory ceiling 768 MiB,
-swap allowance 128 MiB, 48 active proxy requests, 4 MiB request bodies and
-8 MiB buffered responses. SSE responses remain streamed. Overload returns 503;
-oversized bodies return 413 and oversized buffered responses return 502.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bind`, `port` | `127.0.0.1`, `8484` | Listener. Keep loopback behind Tailscale Serve. |
+| `public_url` | none | Base URL printed by `add-user`; set with `set-url`. |
+| `accounts[]` | required | `{name, token_file}` per subscription, plus optional `priority` (lower is preferred, default 100), `disabled` (`true` benches it), `billing` (plan timeline, see [Billing](#billing)) and `weight` (weekly quota relative to Max for accounts without `billing`, default 1). |
+| `devices{}` | required | `name: "device key"` for Claude access only, or `name: {key, providers, account_pin, api_key_pins}`. `providers` lists grants, `anthropic` being the Claude accounts; it may be omitted only when `account_pin` is set. |
+| `providers{}` | `{}` | [Other providers](#other-providers) and [ChatGPT and Codex](#chatgpt-and-codex). |
+| `api_key_sets{}` | `{}` | [API key sets](#api-key-sets); written by the admin. |
+| `strategy` | `consume-first` | Or `least-used`. See [Routing](#routing). |
+| `switch_threshold` | `0.8` | 5h utilization that triggers a switch. |
+| `switch_threshold_7d` | `0.98` | Threshold for the 7d and Fable 7d claims. |
+| `switch_cooldown_s` | `300` | Minimum seconds between voluntary switches; hard limits ignore it. |
+| `switch_margin` | `0.05` | A threshold switch needs a candidate this much less used. |
+| `consume_first_margin_s` | `3600` | Proactive switch only when the candidate's weekly reset is this much sooner. |
+| `hold_max_s` | `0` | Seconds a request may wait when its model family is blocked on every account; 0 is off. |
+| `refresh_idle_s` | `1800` | An account without quota headers for this long gets a 1-token `claude-haiku-4-5` probe (about 9 tokens of quota). 0 turns ordinary probes off; rejected tokens are still checked every 5 minutes. |
+| `panel_tailnet` | `false` | Open the panel to tailnet users without a key. Needs a loopback `bind`. |
+| `panel_pin_hash` | none | Written by `set-panel-pin`. |
+| `plans{}` | built in | `name: {price, weight}`. See [Billing](#billing). |
+| `prices_per_mtok{}` | `{}` | Price overrides. See [Prices](#prices). |
+| `alerts` | see below | `device_tokens_per_hour` (5000000) and `util_warn` (0.8) for panel alerts, `missing_quota_headers_after` (5), `runway_low_minutes` (60), `reset_reminders` (`[1440, 120, 30, 10]`), `webhook`. See [Alerts](#alerts). |
+| `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
+| `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
+| `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 256 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
+| `audit_max_bytes`, `audit_backups` | 16 MiB, 4 | Audit log rotation; `audit_max_bytes` is at least 4096. |
+| `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
 
-The audit log rotates at 8 MiB with four backups. The statistics cache retains
-at most 10,000 records and 8 MiB of encoded record data; Python object overhead
-is additional. Dashboard totals can represent partial history. Journal retention
-is separate. Monitor disk space, increasing restart counts and `storage_errors`
-in the authenticated `/rotate/status` response. An active process does not prove
-upstream token validity; also test a small Claude request through the proxy.
-
-## Installed files
-
-| Purpose | Path |
-| --- | --- |
-| Accounts, device keys and rotation policy | `/etc/claude-rotate/config.json` |
-| Account tokens | `/etc/claude-rotate/tokens/` |
-| Saved rotation state | `/var/lib/claude-rotate/state.json` |
-| Sign in with ChatGPT credentials, rewritten at each refresh | `/var/lib/claude-rotate/credentials/<provider>.json` |
-| Request audit and rotated backups | `/var/log/claude-rotate/audit.jsonl*` |
-| Active release symlink | `/opt/claude-rotate/current` |
-| Versioned code and virtual environments | `/opt/claude-rotate/releases/` |
-| Installed systemd unit | `/etc/systemd/system/claude-rotate.service` |
-| Admin command | `/usr/local/sbin/claude-rotate-admin` |
-| Lock shared by install, uninstall and admin | `/run/claude-rotate.lock` |
-
-Config and token files are `0640 root:claude-rotate`; their directories are
-`0750 root:claude-rotate`. State/log directories are private to the service.
-Keep a protected backup of `/etc/claude-rotate`; it contains bearer credentials.
-Restored API-key files (`tokens/api-key.KEY.token`) must keep the service user
-as owner and mode `0600`, or the gateway skips them.
-A routine copy of `/var/lib/claude-rotate/credentials/` is no backup: the
-ChatGPT and Codex refresh tokens rotate at every refresh, so a restored copy
-holds a spent token. After a restore, sign in again and run
-`install-credential`. A copy taken with the service stopped, for a planned host
-move, stays valid until the new host first refreshes it; never start the old
-host's service again after that.
-For a consistent backup of mutable state/logs, stop the service before copying.
+Each limit from `max_request_bytes` to `audit_cache_bytes`, and `refresh_idle_s`,
+can be overridden by an environment variable of the same name in upper case
+with a `CLAUDE_ROTATE_` prefix, for example `CLAUDE_ROTATE_MAX_REQUEST_BYTES`,
+`CLAUDE_ROTATE_MAX_RESPONSE_BYTES`, `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS`,
+`CLAUDE_ROTATE_MAX_IMAGE_REQUEST_BYTES`, `CLAUDE_ROTATE_MAX_IMAGE_BYTES_IN_FLIGHT`,
+`CLAUDE_ROTATE_MAX_CONCURRENT_IMAGES`, `CLAUDE_ROTATE_AUDIT_MAX_BYTES`,
+`CLAUDE_ROTATE_AUDIT_BACKUPS`, `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
+`CLAUDE_ROTATE_AUDIT_CACHE_BYTES` and `CLAUDE_ROTATE_REFRESH_IDLE_S`. The
+Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults)).
+`CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
+config, state and audit paths. Invalid values fail startup.
 
 ## Accounts and devices
 
-`claude-rotate-admin` works from any directory and needs root. It validates the
-configuration, writes files atomically with the modes above, holds a lock so
-concurrent commands cannot lose each other's changes, and then restarts the
-service so the change is live. It prints `is live` only after systemd reports
-the service active; otherwise it says `NOT live` and exits 2.
+### Claude tokens
 
-| Action | Command |
+`claude setup-token` opens the same browser sign-in as `/login` (with a
+paste-a-code fallback on a headless host) and prints an `sk-ant-oat01-` token
+valid for about a year. It requires a Pro, Max, Team or Enterprise subscription
+and saves the token nowhere. The account that finishes the browser sign-in owns
+the token, whatever the CLI is logged in as, so keep one browser profile per
+account, or use `CLAUDE_CONFIG_DIR=~/.claude-acct2 claude setup-token` for a
+separate CLI login. After `add-token`, send one request and check that the new
+account's meter moves.
+
+There is no CLI to list or revoke setup tokens; revoke them in claude.ai
+settings. Subscription tokens serve Claude Code traffic, which is all the
+gateway forwards on its Claude routes.
+
+After three upstream 401s on inference or probes, the gateway confirms with its
+own inference probe and then marks the account **Token rejected**, excludes it
+from automatic and fallback routing, raises `auth_failed` and rechecks it every
+5 minutes. A 2xx from an inference request or a probe, or valid quota headers on
+any answer, restores it; a 2xx from a metadata path such as `/v1/models` does
+not. If every enabled token is rejected, requests take turns over them and get
+the upstream answer. Renew with `claude setup-token` and `add-token NAME` for the
+existing account.
+
+### Devices
+
+A device key is what the device sends as `CLAUDE_CODE_OAUTH_TOKEN` (or as the
+bearer token on a provider path). A key in string form reaches the Claude
+accounts only. The object form lists its grants; a request to a provider not
+granted gets 403. Use `add-user NAME --providers anthropic,openai` for a new key,
+or `grant`/`revoke` to change an existing one. Revoking is `remove-user` and a
+restart, which drops every device's open connections. Empty, duplicate and
+placeholder keys fail startup. Name devices `<user>-<machine>` and the per-device
+tables read as per-person tables.
+
+## Routing
+
+Automatic traffic has two routes. A model ID containing `fable`
+(case-insensitive) uses the Fable route; everything else uses the default route.
+The 7d claim and any reported 5h claim apply to both; Fable 7d applies to Fable
+only. Other claims are learned per account and family. A weekly reading without
+a 5h header retires that window. Routes and readings survive restarts in
+`state.json`.
+
+Automatic routing prefers accounts below each applicable threshold. When every
+account with quota is over a soft threshold, the active one keeps serving. A
+claim that is rejected or at 100% blocks the families it applies to until its
+reset or a bounded recheck.
+
+- `consume-first` (default) uses the account whose weekly window resets soonest,
+  so quota that would expire unused is spent first. It also switches below the
+  threshold when another usable account resets at least
+  `consume_first_margin_s` sooner. A passed reset counts as advanced by whole
+  weeks until a new reading arrives.
+- `least-used` compares 5h utilization if present, else the highest applicable
+  utilization.
+- `switch_cooldown_s` and `switch_margin` stop ping-pong at a threshold. A quota
+  rejection always switches at once.
+- An ambiguous 429 paces that account and family for a bounded `Retry-After`
+  rather than switching. A repeated ambiguous Fable 429 can exclude the account
+  from Fable for a while. An unexplained aggregate rejection blocks the family
+  until a recheck.
+- When every account with a usable token is blocked for a family, the earliest
+  relief is the first account whose blockers all end. With `hold_max_s` the
+  request waits for it or the deadline, then reselects. If everything is still
+  blocked, the request makes one upstream attempt, cycling per family from the
+  account due to recover first, so stale readings get refreshed.
+
+Accounts with a lower `priority` form a tier that is used first. A backup tier
+serves only when every preferred account is spent, and traffic returns after the
+cooldown when a preferred account resets (`priority_recovery`). `"disabled":
+true` takes an account out of rotation but keeps it on the panel; a disabled
+active account is replaced before the next request, and with every account
+disabled requests get 503 without reaching Anthropic.
+
+Every switch is an event in `/rotate/status` `recent_events` and in the panel's
+recent switches, with a reason: `quota_exhausted`, `utilization>=<threshold>`,
+`consume_first`, `priority_recovery`, `account_disabled`, `auth_failed` or
+`manual`. A 429 without a switch has its verdict in the request's `rate_limits`
+audit entries.
+
+### Manual switch
+
+`claude-rotate-admin rotate [ACCOUNT]` picks the next account in configuration
+order that exists, is enabled, has a non-empty token file and is under both
+thresholds by the saved state, or checks the same for ACCOUNT, and refuses
+otherwise. It stops the service, re-reads the state saved during the drain,
+writes the new active account for every eligible route with a `manual` event and
+starts the service. The cooldown then protects the choice; after it the policy
+applies again. For a durable preference, use `priority`.
+
+The panel's **Select** and **Rotate** switch without a restart, to an enabled
+account under both thresholds. A panel pick holds until the account reaches a
+threshold, runs out or is disabled, or until **Resume auto**. Device pins take
+precedence over both.
+
+## Device pins
+
+```json
+"devices": {
+  "laptop": {"key": "<device key>", "account_pin": {"account": "acct-1", "mode": "strict"}}
+}
+```
+
+- `strict` uses the account whenever it is enabled, even above a threshold or
+  with a quota block, and returns its first 429 to the client. A disabled or
+  unavailable account gives 503.
+- `fallback` uses the account while it has quota for the requested family and
+  falls back to automatic routing otherwise, returning when it is eligible again.
+
+Set pins with `pin-device`/`unpin-device`. A pin needs the `anthropic` grant;
+revoking that grant clears the pin. Clear or reassign pins before removing their
+account. An Anthropic account pin and an Anthropic API key pin are mutually
+exclusive. The panel's device **Edit** sets a pin until restart, **Auto until
+restart** overrides a config pin, and **Use config** removes the override.
+
+## The panel
+
+`/rotate/panel?key=KEY` opens for any key with the `anthropic` grant, and with
+`panel_tailnet` for any tailnet user without a key. The page drops the key from
+the address bar and polls with headers, so a reload needs the original link.
+
+- Headline: when the general weekly quota runs out and which reset brings it
+  back, weekly quota left, burn rate, requests in 24 h, 7-day API-equivalent
+  cost, the runway, and alerts (a device over `device_tokens_per_hour`, an
+  account over `util_warn`, a broken billing entry, a failing provider).
+- Account cards: one meter per quota reading (5h, 7d, Fable 7d) with time to
+  reset and any block, the active account per family, **Select**, **Rotate** and
+  **Resume auto**. A reading more than 10 minutes older than the account's last
+  answer shows its age.
+- OpenAI cards: the plan's latest figures per limit and window, warning at 90%.
+- Weekly quota chart: each provider's use as a percentage of its own weekly
+  quota over the last 7 days, Anthropic in red with its projection, each OpenAI
+  (Codex) provider in blue, and a sentence per provider above it. On a phone it
+  covers 3 days either side of now. Tap for values; **Table** shows the same data
+  as a table. The Anthropic line sums the enabled accounts' general weekly use
+  against their combined capacity (each account weighted by plan). Its projection
+  spends the last 24 h rate consume-first and drops at each projected reset.
+  Samples are taken every 30 minutes into `usage_history.json` and kept 14 days.
+- Quota rates: the [quota rate](#quota-rate) summary, recomputed every 10 minutes.
+- Subscriptions: per account or provider with `billing`, the last 13 billing
+  periods with prorated price, weekly quota use, hours at the limit and
+  API-equivalent cost. The last column shows the most of the combined weekly
+  quota used in any 7 days, and the same with this account one plan down or up:
+  over 100% means every account would have run out.
+- Devices: every device, and removed ones with history, with last seen, last
+  model, pin, usage over 24 h, 7 d, 30 d and all time, and a 30-day cost trend.
+- By model, by account (24 h), by API key and API key use by device (24 h), and
+  recent switches.
+- Usage resets, at the bottom.
+
+The 24 h figures come from the audit log, priced at read time. Longer periods
+come from `device_usage.json` (daily totals per device and model for 31 days,
+per account for 400 days, and all-time totals), updated with every request,
+saved every minute and priced when recorded. If the file is missing at startup,
+the gateway rebuilds it from the audit logs it still has and from
+`usage_history.json`, at current prices.
+
+### JSON endpoints
+
+All take the same access as the panel, preferably as `Authorization: Bearer KEY`.
+
+| Endpoint | Returns |
 | --- | --- |
-| Show service, accounts, devices, active account | `sudo claude-rotate-admin status` (`--json` for scripts) |
-| Add an account, or replace an existing account's token | `sudo claude-rotate-admin add-token NAME` |
-| Add a device and print its two `export` lines | `sudo claude-rotate-admin add-user NAME` |
-| Add a device that may reach other providers | `sudo claude-rotate-admin add-user NAME --providers anthropic,openai` |
-| Let an existing device reach more providers, or fewer, keeping its key | `sudo claude-rotate-admin grant NAME openai`, `revoke NAME openai` |
-| Install a ChatGPT credential made by `siwc_login.py` | `sudo claude-rotate-admin install-credential PROVIDER --file FILE` |
-| Install the Codex login for a provider's image generation | `sudo claude-rotate-admin install-credential PROVIDER --images --file auth.json` |
-| Revoke a device | `sudo claude-rotate-admin remove-user NAME` |
-| Remove an account and delete its token file | `sudo claude-rotate-admin remove-token NAME` |
-| Set the URL printed for new devices | `sudo claude-rotate-admin set-url https://HOST` |
-| Switch to the next eligible account, or to ACCOUNT | `sudo claude-rotate-admin rotate [ACCOUNT]` |
-| Validate config.json after a manual edit and restart | `sudo claude-rotate-admin activate` |
+| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. |
+| `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
+| `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`. |
+| `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
-`add-account`, `add-device`, `remove-account` and `remove-device` are aliases.
-Names are 1-64 ASCII letters, digits, `_` or `-`, starting with a letter or
-digit. `add-token` asks for the token with a hidden prompt; in a script, pipe it
-on stdin or pass `--token-file PATH`. Tokens never appear on the command line or
-in the output. Adding a device whose name exists is refused; use `remove-user`
-then `add-user` to issue a new key. `--no-restart` stores a change without
-touching the service.
+### Panel PIN code
 
-Manual edits remain possible with `sudoedit /etc/claude-rotate/config.json`
-followed by `sudo claude-rotate-admin activate`, which checks the JSON and the
-readiness rules before restarting. Supported manual settings include
-`"disabled": true` and `"priority"` on an account and the rotation policy keys.
-Config and token changes always require a restart; there is no hot reload.
+Every panel write needs the panel PIN code: `POST /rotate/switch` (`{"account":
+NAME}` or `{"auto": true}`), `POST /rotate/device-pin` (`{"device", "account_pin":
+{"account", "mode"}}`, `"account_pin": null` for auto until restart, or
+`"use_config": true`) and the three [usage reset](#usage-resets) writes. It is
+separate from a device's `account_pin`.
 
-## Switching the upstream account
+`set-panel-pin` asks twice for 6 to 64 digits, stores a salted PBKDF2-SHA256 hash
+as `panel_pin_hash` and restarts. Without it, writes get 403 with `"reason":
+"no_pin"`. With it, a write without an unlock gets 401 `"reason": "locked"`, and
+the panel asks for the code. `POST /rotate/unlock` with `{"pin": "..."}` sets an
+`HttpOnly`, `SameSite=Strict` cookie for `/rotate` (`Secure` over HTTPS) that
+unlocks writes for 5 minutes from entry, for the identity that entered it (the
+`Tailscale-User-Login`, or the device key's name). After 5 wrong codes from one
+identity within 15 minutes, that identity is locked out for 15 minutes; after 20
+from all identities together, everyone is. A lockout is logged, recorded as a
+`panel_pin_locked` event, and each failure is audited. Unlocks and lockouts live
+in memory: a restart clears both. The admin's reset commands unlock as the first
+device in `config.json` with the `anthropic` grant, so a lockout of that device
+blocks them too. Writes accept only same-origin JSON.
 
-`rotate` makes another account active. Without an argument it picks the next
-account in configuration order that exists, is not disabled, has a non-empty
-token file and is under both utilization thresholds according to the saved
-state; with an argument it checks the same rules for that account and refuses
-otherwise. Nothing is written when a request is refused.
+## Runway
 
-The command stops the service, re-reads the state the service saved while
-draining, re-checks the target, writes the new active account with a `manual`
-switch event, and starts the service again. In-flight requests get the normal
-drain period. If the service is not running, the file is updated and the switch
-applies at the next start.
+An orchestrator can read `runway` from `GET /rotate/status` before it starts more
+agents:
 
-The manual choice is protected by the normal switch cooldown
-(`switch_cooldown_s`, 300 s by default). After that the configured policy
-applies again: `consume-first`, `priority` and the thresholds can move traffic
-to another account, and a quota exhaustion or a disabled account moves it
-immediately. To prefer one account durably, give it a lower `priority` in the
-configuration.
+```json
+"runway": {
+  "anthropic": {
+    "default": {"minutes_left": 110, "next_reset": 1796180000, "rate_per_hour": 60.0,
+                "left_percent": 110.0, "claim": "5h", "relieved": false, "accounts": 2,
+                "claims": {"7d": {"minutes_left": 240, "...": "..."}, "5h": {"minutes_left": 110, "...": "..."}},
+                "devices": {"laptop": 0.5, "ci": 0.5}},
+    "fable": {"...": "same shape, with 7d_oi among the claims"}
+  },
+  "chatgpt": {
+    "codex": {"minutes_left": 180, "next_reset": 1796300000, "rate_per_hour": 18.0,
+              "left_percent": 54.0, "window_minutes": 10080, "devices": {"laptop": 1.0}}
+  }
+}
+```
 
-The dashboard's **Select** and **Rotate** buttons switch without a restart, to
-an enabled account under both thresholds, after a confirmation. A dashboard pick
-is held: `consume-first` and `priority` leave it alone until it reaches a
-threshold, runs out of quota or is disabled, or until **Resume auto**. `status` shows the active account from the saved state and,
-while the service runs, from the live `/rotate/status` response together with
-`storage_errors`, per-account last-seen times and upstream status. A present
-token file says nothing about whether the token is still valid; only real
-upstream traffic does.
+Both Claude families can be stopped by `7d` and `5h`, Fable also by `7d_oi`. A
+claim is `relieved` when its next reset comes before it runs out. `claim` is the
+claim that runs out first among those not relieved (or the soonest, with
+`relieved: true`), with its figures at the top and every claim under `claims`.
+A usable account with no reading for a claim yet counts as a full allowance and
+as one of `unknown_accounts`; such a claim does not open `runway_low`. Each
+`openai-siwc` provider has one entry per limit (its weekly window, else its
+longest).
+
+`minutes_left` is quota left divided by the burn over the last 30 minutes and
+ignores resets, so compare it with `next_reset` (Unix seconds). `rate_per_hour`
+and `left_percent` are percent of one window, summed over accounts by plan
+weight. `devices` splits the last 30 minutes' API-equivalent cost by device over
+the requests that spend the binding claim. `minutes_left` is `null` with a `note`
+for the first 10 minutes after a start, when nothing was spent, or before any
+reading. Readings change only when an account answers, so a light burn can read
+as zero.
+
+## Alerts
+
+```json
+"alerts": {
+  "webhook": {"url": "https://ntfy.sh/TOPIC", "format": "ntfy",
+              "events": ["auth_failed", "family_spent", "refresh_loop"]}
+}
+```
+
+`"format": "ntfy"` posts a plain-text body with `Title`, `Priority` and `Tags`
+headers. `"format": "json"` posts `event`, `state`, `time` (Unix seconds),
+`detail` and the affected account, provider, API key set, family or operation.
+The URL is HTTP or HTTPS without user info or a fragment. Omit `events` for all
+nine:
+
+| Event | When |
+| --- | --- |
+| `family_spent` | Quota blocks every account with a usable token for a family until a reset (not the 5-minute blocks after bursts). |
+| `auth_failed` | A gateway probe confirms a rejected token. |
+| `provider_down` | A provider is down or unavailable. |
+| `api_key_set_failing` | An API key set is down or degraded by unusable key files, or one of its keys answered the last request with 401 or 402. Anthropic answers a reached spend limit with a plain 400, which neither moves to the next key nor raises this. |
+| `refresh_loop` | Minute maintenance stopped or went 3 minutes without a successful cycle. |
+| `storage_error` | A storage operation failed within the last 5 minutes. |
+| `runway_low` | A runway claim runs out within `runway_low_minutes` before its next reset. Clears above 1.5 times that or when a reset comes first. |
+| `quota_headers_missing` | `missing_quota_headers_after` consecutive inference or probe answers lack a valid quota header. |
+| `reset_expiring` | A recorded usage reset is about to expire, or expired unused. One-shot, `state` `reminder` or `expired`. |
+
+The evaluator runs every 30 seconds from 2 minutes after startup. It sends one
+`active` and one `cleared` per condition, at least 60 seconds apart, and
+coalesces quick transitions. A failed delivery is retried after 60 seconds,
+doubling to 15 minutes; the journal logs only the start and the end of a failure.
+Open alerts are kept in `open_alerts.json`, so a restart does not repeat them and
+sends `cleared` for one that ended. `storage_errors.json` keeps the last 32
+failing operations for 7 days; `status` lists them.
+
+## Usage resets
+
+Claude and Codex sometimes offer a banked usage reset that expires if unused.
+The gateway cannot see them, so record each one in the panel's Usage resets card
+or with `add-reset TARGET TYPE EXPIRES [--note NOTE]`. TARGET is a Claude account
+or an `openai-siwc` provider; TYPE is `5h`, `weekly` or `fable` (Claude only);
+EXPIRES is ISO 8601 with an offset or `YYYY-MM-DD HH:MM` in the server's zone.
+
+```sh
+sudo claude-rotate-admin add-reset acct-1 weekly "2026-12-10 23:00" --note "from claude.ai"
+sudo claude-rotate-admin resets
+sudo claude-rotate-admin reset-applied a1b2c3d4e5f6    # after applying it in Claude or Codex
+sudo claude-rotate-admin remove-reset a1b2c3d4e5f6
+```
+
+Marking a reset applied makes the gateway forget what it refilled and re-read the
+account. `5h` clears the 5h reading; `weekly` the 7d reading and both families'
+quota blocks, but not a block from the Fable 7d claim (record a separate `fable`
+reset for that); `fable` the Fable 7d reading and the Fable block. Then it probes
+the account. If the reset was not really applied, the next 429 brings the block
+back. For a Codex provider it re-reads the plan usage, which needs the images
+login; without it the figures update with the next answer.
+
+Reminders go out as `reset_expiring`, at the minutes before expiry in
+`alerts.reset_reminders` and once at expiry. ntfy priority is 5 within 10 minutes
+of expiry, 4 otherwise. Sent reminders are recorded, so a restart does not repeat
+them; after downtime only the latest due one is sent. If `alerts.webhook.events`
+lists events, include `reset_expiring`; the panel and `add-reset` warn when
+reminders have nowhere to go.
+
+Records live in `usage_resets.json`; applied and expired ones are dropped after
+30 days. The writes are `POST /rotate/resets` (`{"target", "type", "expires_at"}`
+in Unix seconds, optional `"note"`), `POST /rotate/resets/applied` and
+`POST /rotate/resets/delete` (`{"id", "confirm": true}`). Each is audited as a
+record with an `admin` field, which usage figures skip.
+
+## OpenAI-compatible endpoint
+
+`POST /v1/chat/completions` takes OpenAI-format chat requests, streaming
+included, and serves them from the rotated Claude accounts:
+
+```sh
+curl https://HOST/v1/chat/completions -H "Authorization: Bearer DEVICE-KEY" \
+  -H "content-type: application/json" \
+  -d '{"model":"claude-sonnet-5","max_tokens":256,"messages":[{"role":"user","content":"hello"}]}'
+```
+
+Text only: tool use gets 400. `max_tokens`/`max_completion_tokens` must be
+positive JSON integers. When the family is exhausted it returns 503 with
+`Retry-After`; a strict pin passes through its first 429. Responses carry
+`x-rotate-account` and the upstream quota headers.
 
 ## Other providers
 
-Providers are set in `config.json` under `providers` (see the README's "Other
-providers"); edit it with `sudoedit` and run `activate`. A static bearer token goes
-in `/etc/claude-rotate/tokens/` like an account token; `activate` restores its
-mode. A device reaches a provider only if its entry lists it: `add-user NAME
---providers openai` mints such a key and prints it with the base URL to use. To
-give an existing device OpenAI without handing out a new key, run `grant NAME
-openai`; `revoke NAME openai` takes it away. For several devices, pass
-`--no-restart` to each and restart once. An object entry written by hand needs
-both `key` and a nonempty `providers` list; run `check` before `activate`, since
-`activate` stops and disables the service when the configuration is not ready.
+Each entry under `providers` gets its own path prefix; the bare root stays the
+Claude accounts.
 
-For an `openai-siwc` provider, sign in on a machine with a browser with
-`python3 siwc_login.py login`, copy the file to the server, then:
-
-```text
-sudo claude-rotate-admin install-credential openai --file openai.credential.json
-rm openai.credential.json
+```json
+"providers": {
+  "openrouter": {"kind": "static-bearer", "upstream": "https://openrouter.ai/api",
+                 "token_file": "tokens/openrouter.token"}
+}
 ```
 
-The command checks the file, brings the service to a stopped state, writes
-`/var/lib/claude-rotate/credentials/openai.json` as the service user with mode 0600
-(keeping the previous one as `.prev`), and starts the service again, also when the
-installation failed. It reports the installation and the restart separately. If
-the new file is in place but the directory could not be synced, it says so: the
-service runs on the new credential, and a power loss before the disk catches up
-could bring back the previous file, so check the disk and install the same file
-again. Delete every other copy of the file: a second holder that refreshes it
-kills it for both.
+- `static-bearer`: requests under the prefix go to `upstream` (a base URL without
+  user info, query or fragment) with `Authorization: Bearer <token_file content>`
+  in place of the device key. The token file sits with the account tokens.
+- `prefix` defaults to `/<name>`. It is one path segment; `/v1`, `/api`,
+  `/rotate`, `/docs`, `/redoc` and `/anthropic` are refused.
 
-`status` (and `status --json`) lists each provider with its state (`ok`,
-`unavailable` or `down`), whether its credential is on disk, the access token's
-remaining minutes and the client and host ids. A provider that is down or
-unavailable answers 503 with the reason. "NOT ON DISK" (`unsaved` in JSON) means
-the credential in memory could not be written: the access token in hand keeps
-serving, no further refresh is made until the save, retried every minute, works,
-and a restart before then needs a new sign-in. Fix the disk first and do not
-restart the service until the flag is gone.
-A refused refresh needs a new sign-in: run `siwc_login.py login --client-id ID
---host-id ID` with the ids from `status` to reuse the registration, then
-`install-credential` again. A failing refresh that was not refused (OpenAI
-unreachable, a 5xx) is retried every minute and shown as a panel alert; requests
-keep working while the access token in hand lasts.
+Under a prefix, every method is forwarded with the same limits, admission and
+header hygiene as the Claude passthrough (what is dropped: [SECURITY.md](SECURITY.md#other-providers)).
+Nothing is paced or rotated; a 429 goes back to the client. Answers are relayed
+as they arrive unless the upstream gives a length, in which case they are
+buffered up to `max_response_bytes`. Usage from Responses, Chat Completions and
+Anthropic-format answers is audited with a `provider` field and counted per
+device.
 
-### Image generation
+## ChatGPT and Codex
 
-With `"images": true` in the provider entry (see the README's "Image generation"),
-Codex's image requests go to the ChatGPT backend with a separate Codex login:
+An `openai-siwc` provider holds one Sign in with ChatGPT credential and uses the
+ChatGPT plan ([OpenAI's flow](https://developers.openai.com/siwc/token-sharing-open-source)).
+Setup is in the [README](README.md#codex). The credential lives at
+`credentials/<name>.json` in the state directory and talks only to
+`https://api.openai.com` and `https://auth.openai.com`, fixed in the code.
+`status` shows the client and host ids; `siwc_login.py login --client-id ID
+--host-id ID` signs in again to the same registration.
+
+The access token lasts an hour. The gateway refreshes it 10 minutes before expiry
+and not before `earliest_refresh_at`, one refresh at a time, writes the new
+tokens to disk first (the previous file stays as `.prev`), and refreshes once on
+a 401, replaying only with a new token. Such refreshes are made at most once
+every 10 minutes. Failed refreshes back off from 30 s to 5 minutes. A refused
+refresh (`invalid_grant`, `invalid_client`, `refresh_token_reused`, `_expired`,
+`_invalidated`) or a 200 without usable tokens takes the provider down until a
+new credential is installed; the refusal is noted in the file, so a restart stays
+down. When a refresh answer is lost, the gateway notes it, backs off and sends the
+same refresh token once more; if OpenAI had rotated it, that try is refused as
+reused and the provider goes down.
+
+Provider states in `status` and `/rotate/status`: `ok`; `unavailable` when the
+access token expired and no refresh can be made yet; `down` after a refusal or
+without a credential (503 with the reason). `unsaved` (`NOT ON DISK` in `status`)
+means the credential in memory could not be written: the access token keeps
+serving, no refresh is made until the save works (retried every minute), and a
+restart before then needs a new sign-in. Fix the disk and do not restart until
+the flag is gone. A crash between a refresh answer and the file rename also needs
+a new sign-in.
+
+### Codex settings
+
+Codex sends `POST /openai/v1/responses` with `store: false` and `stream: true`,
+which the plan route requires. `model_catalog_url` makes Codex fetch
+`/openai/v1/models` through the gateway; without it, Codex (0.169.0) has no
+catalog for its own providers and runs unknown models with a generic prompt,
+no `apply_patch` and a default context window. `model_catalog_json = "<file>"`
+uses a saved copy instead. Codex shows no plan usage in `/status` in this mode.
+The route refuses some request fields and tools (`max_output_tokens`,
+`temperature`, image generation, file search, hosted MCP, `tool_search`); those
+errors pass through. An operation the route does not allow at all gets OpenAI's
+401 `rejected_by_hardened_oauth_boundary`, relayed without a refresh.
+
+### Context window variants
+
+The catalog keeps `gpt-6.2-astra` and `gpt-6.2-sol` and adds two variants of each
+when the base is in the upstream catalog:
+
+| Slug | Catalog window | Usable at 95% |
+| --- | ---: | ---: |
+| `gpt-6.2-astra-600k`, `gpt-6.2-sol-600k` | 632,000, capped at the base maximum | 600,400 |
+| `gpt-6.2-astra-828k`, `gpt-6.2-sol-828k` | the base maximum (872,000 today) | 828,400 |
+
+`model_variants` on the provider replaces these; `[]` disables them:
+
+```json
+"model_variants": [
+  {"slug": "gpt-6.2-astra-512k", "base": "gpt-6.2-astra",
+   "context_window": 540000, "display_suffix": " (512k)"}
+]
+```
+
+`context_window` is a positive integer capped at the base's
+`max_context_window`, or `"max"`. `display_suffix` is appended to the base's
+display name. When two variants give the same window, the first is advertised. In
+JSON request bodies the gateway replaces the variant slug with the base and keeps
+every other byte; gzip and deflate bodies are decoded for this, other encodings
+are forwarded as is. A body nested too deep to parse gets 413. Bodies over
+64 KiB are parsed one at a time; a parse costs two to three times the body in
+memory, up to about 20 times for a body of empty arrays. The audit records
+`model` and `model_variant`, totals group by base, and `/rotate/stats` gives the
+device's `last_model_variant`. If upstream starts listing a configured slug, the
+slug is left to upstream until upstream catalogs have omitted it for 7 days.
+
+To check a variant, run `codex exec --json --skip-git-repo-check -m
+gpt-6.2-astra-600k "Reply with ok."` and look for `"model_context_window":600400`
+in that thread's rollout file under `~/.codex/sessions/`. A client
+`model_context_window` setting overrides every catalog window.
+
+On the Debian unit's 4 MiB request limit, a request near the `-828k` window can
+be too large: 828,400 tokens at 6 bytes each is about 4.74 MiB. Raise
+`CLAUDE_ROTATE_MAX_REQUEST_BYTES` ([overrides](deploy/README.md#resource-overrides))
+to the largest body your workload sends.
+
+### Image generation and web search
+
+The plan route refuses images. Codex's `image_gen` tool is one request to
+`<base_url>/images/generations` or `/images/edits`. With `"images": true` on the
+provider, the gateway sends those, and Codex's web search (`POST /alpha/search`),
+to `https://chatgpt.com/backend-api/codex` with a Codex ChatGPT login it holds,
+billed to the same plan. These are private endpoints; read
+[SECURITY.md](SECURITY.md#other-providers) first.
 
 ```sh
 # laptop: a login used for nothing else
-d=$(mktemp -d); CODEX_HOME=$d codex login
-scp $d/auth.json vpn1:; rm -r $d
+d=$(mktemp -d); CODEX_HOME=$d codex login; scp $d/auth.json server:; rm -r $d
 # server
 sudo claude-rotate-admin install-credential openai --images --file auth.json; rm auth.json
 ```
 
-The login's access token lasts 10 days; the proxy refreshes it 10 minutes before
-expiry, writing the new tokens first, as for the provider's own credential. `status`
-prints an `images:` line under the provider (state, minutes left, the backend's
-last answer, a failing usage query) and one `quota` line per limit and window: image
-quota (`imagegen_premium`) from the image answers, model quota (`codex`, 5 hours and
-weekly) read every 5 minutes from the ChatGPT backend with the same login. A refused refresh takes
-image generation down with a reason naming `codex login`; the provider's other
-requests go on. Make a new login and install it the same way. Image requests get
-503 while the login is missing or down, 429 when 2 run and 8 wait.
+Do not run `codex logout` in that directory: it revokes the login. Add
+`"images": true` to the provider and `activate`. In each Codex that should use
+them, add to the provider block in `config.toml`:
 
-To turn image generation off, remove `"images": true` and run `activate`; image
-requests then get OpenAI's 401 again until the teams remove the header. To end the
-login itself, delete `credentials/<provider>.codex.json` and its `.prev`, then revoke
-the session in ChatGPT's settings.
+```toml
+http_headers = { "x-openai-actor-authorization" = "claude-rotate" }
+```
 
-### Moving a credential from an earlier build
+Codex offers its image and web search tools to its own providers only with that
+header (any value; the gateway strips it). `web_search = "disabled"` at the top
+level of `config.toml` keeps a Codex off the web.
 
-Builds of the `multi-provider` branch before this one kept the credential at
-`<state dir>/<provider>-credential.json` (or at a `credential_file` set in the
-provider entry) and wrote `openai-credential.json` from `siwc_login.py`. The
-proxy now reads only `<state dir>/credentials/<provider>.json` and refuses to
-start while a provider entry still has `credential_file`. To move: remove
-`credential_file` from the entry, stop the service, and install the file the
-server last wrote, not the one from the sign-in machine (the server's refreshes
-have spent that one):
+The login's access token lasts 10 days and is refreshed like the provider's
+credential; a refused refresh takes only images and search down. Image requests
+get 503 while the login is missing or down, and 429 when 2 run and 8 wait
+(`max_concurrent_images`). Codex resends each generated image with every later
+request in its thread, so under such a provider a body may reach
+`max_image_request_bytes`, and bodies above `max_request_bytes` share
+`max_image_bytes_in_flight` (503 beyond it). Search uses `max_request_bytes`;
+its replies are buffered up to 4 MiB or `max_response_bytes`, whichever is lower,
+and audited as `route: "codex-search"` without the query or results. Image
+answers are audited as `route: "codex-images"` with duration and bytes. To turn it
+off, remove `"images": true` and `activate`; to end the login, delete
+`credentials/<provider>.codex.json` and its `.prev` and revoke the session in
+ChatGPT's settings.
+
+### OpenAI quota
+
+The gateway keeps the plan's latest figures per limit, shown in `/rotate/status`
+(`quotas`), the panel's OpenAI cards and `status`, cached in
+`provider_quotas.json`. Image answers carry the `imagegen_premium` limit (24-hour
+window). Model use (`codex`, 5-hour and weekly windows) is not in the plan route's
+answers, so with an images login the gateway reads it every 5 minutes from
+`https://chatgpt.com/backend-api/wham/usage`, without a model call. Whether plan
+route requests count against that `codex` limit is not documented; watch the
+weekly figure move with Codex traffic before relying on it. Up to 16 series per
+provider are kept in `provider_quota_history.json`, the latest reading per UTC
+five-minute bucket, saved during maintenance and on shutdown.
+
+## API key sets
+
+A device can be pinned to a set of paid API keys per provider path. It still
+authenticates to the gateway with its device key.
 
 ```sh
-sudo systemctl stop claude-rotate
-sudo cp /var/lib/claude-rotate/openai-credential.json /tmp/openai.json
-sudo claude-rotate-admin install-credential openai --file /tmp/openai.json
-sudo rm /tmp/openai.json /var/lib/claude-rotate/openai-credential.json*
+sudo claude-rotate-admin add-api-key claude-paid claude-1 --provider anthropic
+sudo claude-rotate-admin add-api-key claude-paid claude-2
+sudo claude-rotate-admin pin-api-key-set laptop claude-paid
+
+sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter --upstream https://openrouter.ai/api
+sudo claude-rotate-admin grant laptop openrouter
+sudo claude-rotate-admin pin-api-key-set laptop router-paid
 ```
 
-## Tailscale and dashboard
+| Grant | Client base URL | Upstream |
+| --- | --- | --- |
+| `anthropic` | `https://HOST` | `https://api.anthropic.com` with `x-api-key` and `anthropic-version` |
+| `openai` | `https://HOST/openai/v1` | `https://api.openai.com` with Bearer auth |
+| `openrouter` or another name | `https://HOST/NAME/v1` | the set's `--upstream` with Bearer auth |
 
-```sh
-sudo tailscale serve status
+`add-api-key` reads the key from a hidden prompt, stdin or `--token-file`; the
+same set and key name replaces it, a new name is appended. The config holds only
+the ordered names in `api_key_sets.SET.keys` and each device's `api_key_pins`.
+Key names are unique across sets, and sets for one provider path share an
+upstream. Each key is `/etc/claude-rotate/tokens/api-key.KEY.token`, owned by the
+service with mode `0600`; a key file that is empty, has another owner or mode, or
+is linked to another key or credential is skipped and its set reported degraded,
+or down with no key left.
+
+A pinned request starts with the first key. A 401, 402 or 429 replays it with the
+next key, POST included, and the last answer goes to the client. Echoes of a key
+in error headers or bodies are masked, including partly hidden forms like
+`sk-AbCd...wxyz`. Pinned requests bypass subscription routing, pacing and model
+variants. The `openai` API path can share the prefix of an `openai-siwc`
+provider; unpinned devices keep using the plan. A prefix with only API key sets
+needs a pin. For Claude Code through OpenRouter, use `https://HOST/openrouter`
+with `ANTHROPIC_AUTH_TOKEN` set to the device key (covered by mocked tests only).
+
+Remove in this order: `unpin-api-key-set`, `revoke`, `remove-api-key`. The last
+key of a set can go once its pins are gone. The service still needs a Claude
+account to start.
+
+The panel and `/rotate/stats` show paid use by key and device (24 h, and 7 and
+30 days from a daily ledger), outside the subscription totals. The list price
+uses the requested model and `prices_per_mtok`. For OpenRouter the billed column
+is the reported `usage.cost`; for Anthropic and OpenAI it is the list price.
+
+## Quota rate and billing
+
+### Billing
+
+`billing` on an account or an `openai-siwc` provider is its plan over time:
+
+```json
+"plans": {"chatgpt-prolite": {"price": 50}},
+"accounts": [{"name": "acct-1", "token_file": "tokens/acct-1.token",
+              "billing": [{"from": "2026-09-14", "plan": "max"},
+                          {"from": "2026-10-20", "plan": "ultra", "renews": true}]}],
+"providers": {"openai": {"kind": "openai-siwc",
+                         "billing": [{"from": "2026-11-01", "plan": "chatgpt-prolite"}]}}
 ```
 
-Use its reported HTTPS URL as clients' `ANTHROPIC_BASE_URL`. Their
-`CLAUDE_CODE_OAUTH_TOKEN` is a **device key**. Keep the application bound to
-`127.0.0.1:8484`; Tailscale Serve handles tailnet access. Serve is configured
-separately from this service. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+The first `from` sets the monthly renewal day. Upgrades on claude.ai or
+chatgpt.com usually start a new cycle and credit unused time: set `"renews":
+true` then, so the shortened period is prorated, and leave it off when the
+renewal date stays. Record a downgrade on the renewal date it takes effect. A
+broken entry is ignored and shown as a panel alert. Built-in plans are `pro`
+($20, weight 0.2), `max` ($100, 1) and `ultra` ($200, 2); `weight` is weekly quota
+relative to Max and Claude plans need it. OpenAI plans need only a `price`, under
+a name of their own. The Subscriptions card flags a configured OpenAI plan that
+differs from the one ChatGPT reports.
 
-Open the dashboard on a tailnet-connected client:
+### Prices
 
-```text
-https://YOUR-TAILSCALE-HOST/rotate/panel?key=YOUR-DEVICE-KEY
-```
+API-equivalent cost uses the built-in list prices in `pricing.py` (Claude from
+the 2026-11-27 list; GPT Standard short-context rates from the 2026-11-19 and
+2026-11-27 lists). `prices_per_mtok` changes or adds entries as `[input, output]`
+or `[input, output, cached input]` USD per million tokens; the longest pattern in
+the model ID wins. Without a cached price, cache reads cost 0.1x input. Claude
+cache writes cost 1.25x input for 5 minutes and 2x for an hour; OpenAI 1.25x for
+30 minutes and 2.5x for 12 hours; an unsplit count uses the short rate. Fast mode
+doubles the covered models' rates; Haiku 5.5 uses its higher tier above 100,000
+prompt tokens. A provider model with no price counts as $0. OpenAI requests above 272K
+input tokens are understated (long-context rates). Image tokens and other media
+charges are not covered.
 
-Treat that URL as a password because it includes the key. Every device key can
-view the dashboard; there is no separate administrator role. JSON endpoints
-`/rotate/status` and `/rotate/stats` also accept `Authorization: Bearer KEY`,
-which avoids putting the key in a URL.
+### Quota rate
 
-To open the dashboard without a key from any tailnet user's device, set
-`"panel_tailnet": true` in the config and restart the service; then
-`https://YOUR-TAILSCALE-HOST/rotate/panel` works on its own. It relies on the
-`Tailscale-User-Login` header that Serve adds, so tagged devices and Funnel
-traffic still need a key, and the service refuses to start with it unless
-`bind` is loopback. The API itself always requires a device key.
+`claude-rotate-admin quota-rate [--days N] [--min-step POINTS] [--json]`
+estimates the API-equivalent dollars and tokens behind one quota percentage
+point, per limit. It scans the newest 32 MiB of audit logs and up to 14 days of
+weekly and OpenAI history; defaults are 14 days and a 5-point step. Readings form
+intervals that end once usage rose by the step; a drop or reported reset starts
+a new segment.
 
-## Updates and rollback
+The summary shows each limit's latest use, Value ($/$) (API-equivalent dollars
+at full use of the window per subscription dollar, which needs `billing`),
+output tokens per point, dollars and time left, and the number of priced
+intervals. Time left projects the last 24 h of readings to an exhaustion time
+and compares it with the reset; readings older than 4 hours give a stale
+projection. The general weekly fit estimates how much quota Fable uses per API
+dollar relative to other models. The panel's Quota rates card shows the same
+with default settings, computed in a worker thread after startup and every
+10 minutes.
 
-Run `sudo ./install.sh` from the reviewed newer checkout. It builds a new
-release and virtual environment at a new final directory from
-`requirements.lock`, switches `current` atomically and restarts the service.
-Previous releases are kept for rollback; nothing is installed into the active
-release. Check real client traffic after switching. Dependency upgrades,
-especially uvicorn, require the runner tests and service acceptance checks.
+Caveats: usage outside the gateway raises readings too; unobserved resets skew
+estimates; whole-point readings, common on OpenAI, can leave too few intervals.
+OpenAI series use Responses and Chat Completions requests; that Sign in with
+ChatGPT traffic counts against the Codex limit is unconfirmed, and image requests
+carry no token counts.
 
-To roll back, follow the [manual rollback procedure](deploy/README.md#immutable-upgrades-and-rollback)
-with a previous release directory. A release from before provider support does not
-start on a config with object-form device entries (`{"key", "providers"}`): keep a
-copy of `config.json` from before the first such entry and restore it when rolling
-back to one. Its `credentials/` directory in the state directory can stay. A release
-from before image generation refuses `"images"` in a provider entry: remove the key
-first, and have the teams remove the `x-openai-actor-authorization` header, which an
-older release would forward to OpenAI.
-The [Debian systemctl reference](https://manpages.debian.org/bookworm/systemd/systemctl.1.en.html)
-documents service-control commands.
+## Audit log and rate-limit headers
+
+The audit log (`audit.jsonl`) has one JSON record per request, including
+non-message answers. It rotates by size ([limits](#configuration)), analytics read
+it incrementally, and the panel warns when totals are partial. Fields of note:
+
+- `rate_limits`: upstream 429s, retried ones included, with arrival time,
+  account, verdict, `Retry-After`, rate-limit headers and error type; the first
+  nine and the latest are kept, the rest counted in `rate_limits_omitted`.
+- `util` and `util_at`: the last answer's utilization per claim and when it
+  arrived.
+- `ratelimit`: raw `anthropic-ratelimit-*` headers for Fable answers and for
+  answers whose claim set changed; stripped with `ratelimit_truncated` if the
+  record would be too large.
+- `provider`, `model_variant`, `route`, `upstream_error`, `refresh_after_401` on
+  provider requests; `api_key` and costs on pinned requests.
+
+`claude-rotate-admin ratelimits` shows the latest headers per account and model
+(16 models per account, idle probes included) and the last 5 upstream 429s
+(`--last N`, up to 100). The table is saved in `ratelimit_headers.json` every
+minute and on shutdown, so it works offline. Run it after a Fable-only 429 to
+see which claim Anthropic reported.
+
+## Backups
+
+Back up `/etc/claude-rotate` (config and tokens) as a secret. Restored API-key
+files must again be owned by the service user with mode `0600`.
+
+Do not count on a copy of `credentials/`: the ChatGPT and Codex refresh tokens
+rotate at every refresh, so a restored copy holds a spent token. After a restore,
+sign in again and `install-credential`. A copy taken with the service stopped,
+for a host move, works until the new host first refreshes it; never start the
+old host again.
+
+The rest of the state directory is rebuildable. `state.json` comes back from
+upstream answers, minus the events history. `device_usage.json` is rebuilt from
+the audit logs, losing all-time totals, billing-period use and the paid API
+ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` and
+`provider_quota_history.json` only feed charts and meters.
+
+## Troubleshooting
+
+- 401 with `claude-rotate: unknown device key`: the device key is not in
+  `devices`. Check it or issue a new one.
+- 401 from Anthropic: the client must send `anthropic-beta: oauth-2025-04-20`
+  (Claude Code does). Otherwise the token may be expired or revoked; the panel
+  and `status` show Token rejected. Renew it with `add-token`.
+- A request hangs: the family is blocked on every account and `hold_max_s` is
+  set. Look for a `hold` in `recent_events`; set `hold_max_s` to 0 to fail fast.
+- Config edits do nothing: run `claude-rotate-admin activate`.
+- The VS Code extension uses the same `ANTHROPIC_BASE_URL` and
+  `CLAUDE_CODE_OAUTH_TOKEN`; start VS Code from a shell that has them.
+- Zlib or Brotli errors on the client: the gateway forces `accept-encoding:
+  identity` upstream and drops `content-encoding`; a change to that broke it.
+
+## Development
+
+`python3 tests/run_all.py` runs the offline suite against a mocked upstream.
+`rotator.py` is the Claude side, the panel and the alerts; `providers.py` the other
+providers; `siwc_login.py` the sign-in helper; `phase0_proxy.py` a loopback-only
+logging passthrough for checking header behavior, not part of the service.
+Keep these working: forward client headers untouched except `Authorization`;
+force `accept-encoding: identity` and drop `content-encoding`; read quota from
+`anthropic-ratelimit-unified-<claim>-*`; parse SSE `usage` while streaming chunks
+through untouched.
