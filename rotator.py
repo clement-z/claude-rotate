@@ -36,6 +36,7 @@ A device key given as a string reaches the Claude accounts only; an object
 import asyncio
 import base64
 import binascii
+import copy
 import gzip
 import hashlib
 import hmac
@@ -44,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
 import tempfile
@@ -60,6 +62,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 
 import api_key_config
@@ -75,6 +78,7 @@ ROOT = Path(__file__).parent
 CONFIG_PATH = Path(os.environ.get("CLAUDE_ROTATE_CONFIG", ROOT / "config.json"))
 STATE_PATH = Path(os.environ.get("CLAUDE_ROTATE_STATE", ROOT / "state.json"))
 AUDIT_PATH = Path(os.environ.get("CLAUDE_ROTATE_AUDIT", ROOT / "logs" / "audit.jsonl"))
+ACCESS_PATH = STATE_PATH.with_name(api_key_config.ACCESS_NAME)
 
 UPSTREAM = "https://api.anthropic.com"
 HOP = {
@@ -159,53 +163,30 @@ def load_config() -> dict:
         if not isinstance(acct, dict) or not isinstance(acct.get("name"), str):
             raise SystemExit(f"accounts[{index}].name must be a string")
     configured = {acct["name"] for acct in cfg["accounts"]}
+    cfg["account_entries"] = list(cfg["accounts"])  # every configured account, for admin changes
+    # Once migrated, devices and API key sets live in the state directory and config.json's
+    # copies, if any are left, are ignored; before that, config.json holds them.
+    try:
+        doc = api_key_config.parse_access(ACCESS_PATH.read_text()) if ACCESS_PATH.exists() else None
+    except OSError:
+        raise SystemExit(f"{ACCESS_PATH} could not be read") from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if doc is not None:
+        if leftovers := [field for field in api_key_config.ACCESS_FIELDS if cfg.get(field)]:
+            print(f"warning: config.json {' and '.join(leftovers)} ignored: {ACCESS_PATH} holds them "
+                  "(claude-rotate-admin migrate-access removes them)", file=sys.stderr)
+        cfg.update({field: doc[field] for field in api_key_config.ACCESS_FIELDS})
+    cfg["access_migrated"] = doc is not None
+    cfg["api_keys_dir"] = STATE_PATH.parent / api_key_config.KEYS_DIR_NAME if doc else CONFIG_PATH.parent / "tokens"
     # The example config ships a placeholder device key that is PUBLIC (it's in
     # the repo). It must never be accepted as a live credential: refuse to start
     # while one remains, so add-account-without-add-device can't open the proxy
     # to anyone who read the example (GitHub issue #2).
-    devices = cfg.get("devices")
-    if not isinstance(devices, dict):
-        raise SystemExit("devices must map names to nonempty device keys")
     try:
-        key_sets = api_key_config.key_sets(cfg)
-        shared = api_key_config.shared_key_files(cfg, key_sets, CONFIG_PATH.parent, STATE_PATH.parent)
+        check_access(cfg, configured, warn=True)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    for key in shared:
-        print(f"warning: skipping {api_key_config.shared_key_message(key)}", file=sys.stderr)
-    cfg["shared_api_keys"] = set(shared)
-    grants, pins, key_pins = {}, {}, {}
-    for index, (name, entry) in enumerate(devices.items(), 1):
-        field = f"devices entry {index}"
-        if isinstance(entry, dict):
-            if "account_pin" in entry:
-                pin = entry["account_pin"]
-                if not valid_account_pin(pin, configured):
-                    raise SystemExit(f"{field}: account_pin needs a configured account and mode strict or fallback")
-                pins[name] = pin
-            names = entry.get("providers", [ANTHROPIC] if name in pins else None)
-            if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names) \
-                    or set(entry) - {"key", "providers", "account_pin", "api_key_pins"}:
-                raise SystemExit(f"{field}: an object needs \"key\" and a nonempty \"providers\" "
-                                 "list unless it has an account_pin")
-            if name in pins and ANTHROPIC not in names:
-                raise SystemExit(f"{field}: account_pin requires the anthropic grant")
-            try:
-                key_pins[name] = api_key_config.device_pins(entry, names, key_sets)
-            except ValueError as exc:
-                raise SystemExit(f"{field}: {exc}") from None
-            grants[name], entry = names, entry.get("key")
-        if not isinstance(entry, str) or not entry.strip():
-            raise SystemExit("devices must map names to nonempty device keys")
-        devices[name] = entry
-    cfg["device_grants"], cfg["api_key_pins"] = grants, key_pins
-    if len(set(devices.values())) != len(devices):
-        raise SystemExit("device keys must be unique")
-    if any("REPLACE-WITH" in key for key in devices.values()):
-        raise SystemExit(
-            "placeholder device key(s) in config.json — the example "
-            "value is public and must never be a valid credential. "
-            "Run: ./setup.sh add-device <name> (it replaces the placeholder).")
     loaded = []
     for index, acct in enumerate(cfg["accounts"]):
         w = acct.get("weight", 1)
@@ -229,14 +210,28 @@ def load_config() -> dict:
             print(f"warning: skipping account with empty {field}", file=sys.stderr)
     if not loaded and not CHECK_INCOMPLETE:
         raise SystemExit("no accounts with tokens configured — check accounts[].token_file or run ./setup.sh add-account <name>")
-    cfg["accounts"], cfg["configured_accounts"], cfg["account_pins"] = loaded, configured, pins
+    cfg["accounts"], cfg["configured_accounts"] = loaded, configured
     return cfg
 
 
-def valid_account_pin(pin, accounts) -> bool:
-    return (isinstance(pin, dict) and set(pin) == {"account", "mode"}
-            and isinstance(pin["account"], str) and pin["account"] in accounts
-            and pin["mode"] in ("strict", "fallback"))
+def check_access(cfg: dict, configured, *, warn=False) -> None:
+    """Validate cfg's devices and api_key_sets (config form) and add the tables built from
+    them; raises ConfigError. A copy of the stored form is kept for the next admin change."""
+    if not isinstance(cfg.get("devices"), dict):
+        raise api_key_config.ConfigError("devices must map names to nonempty device keys")
+    cfg["access_doc"] = api_key_config.access_doc(cfg)
+    key_sets = api_key_config.key_sets(cfg)
+    shared = api_key_config.shared_key_files(cfg, key_sets, CONFIG_PATH.parent, STATE_PATH.parent,
+                                             cfg["api_keys_dir"])
+    for key in shared:
+        if warn:
+            print(f"warning: skipping {api_key_config.shared_key_message(key)}", file=sys.stderr)
+    cfg["shared_api_keys"] = set(shared)
+    keys, grants, pins, key_pins = api_key_config.check_devices(cfg["devices"], configured, key_sets)
+    cfg["devices"], cfg["device_grants"], cfg["account_pins"], cfg["api_key_pins"] = keys, grants, pins, key_pins
+
+
+valid_account_pin = api_key_config.valid_account_pin
 
 
 PANEL_PIN_ITERATIONS_MIN = 100_000
@@ -327,11 +322,12 @@ app.add_middleware(PrivateResponseHeaders)
 DEVICE_BY_KEY = {v: k for k, v in CFG["devices"].items()}
 
 
-def check_device_grants(provider_names) -> None:
+def check_device_grants(provider_names, cfg=None) -> None:
+    cfg = cfg or CFG
     known = {ANTHROPIC, *provider_names}
-    for index, device in enumerate(CFG["devices"], 1):
-        if set(CFG["device_grants"].get(device, ())) - known:
-            raise SystemExit(f"devices entry {index}: providers contains an unknown provider")
+    for index, device in enumerate(cfg["devices"], 1):
+        if set(cfg["device_grants"].get(device, ())) - known:
+            raise api_key_config.ConfigError(f"devices entry {index}: providers contains an unknown provider")
 
 
 WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "api_key_set_failing", "refresh_loop",
@@ -417,24 +413,31 @@ except ValueError:
     raise SystemExit("panel_pin_hash must be a hash from claude-rotate-admin set-panel-pin") from None
 
 
-def load_api_key_sets() -> dict:
-    return {name: providers.APIKeySet(name, spec, CONFIG_PATH.parent / "tokens", CFG["shared_api_keys"],
+def load_api_key_sets(cfg=None) -> dict:
+    cfg = cfg or CFG
+    return {name: providers.APIKeySet(name, spec, cfg["api_keys_dir"], cfg["shared_api_keys"],
                                       f"api_key_sets entry {index}")
-            for index, (name, spec) in enumerate(CFG.get("api_key_sets", {}).items(), 1)}
+            for index, (name, spec) in enumerate(cfg.get("api_key_sets", {}).items(), 1)}
 
 
 if CHECK_ARGS in (["--check-config"], ["--check-config", "--incomplete"]):
     # Build the provider objects too, so checks in their constructors run. Construction
     # only reads token and credential files; it opens no connection and writes nothing.
-    check_device_grants([*providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent),
-                         *(route.name for route in load_api_key_sets().values())])
+    try:
+        check_device_grants([*providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent),
+                             *(route.name for route in load_api_key_sets().values())])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     sys.exit(0)
 
 PROVIDERS = providers.load_providers(CFG, CONFIG_PATH.parent, STATE_PATH.parent)
 PREFIXES = {p.prefix[1:]: p for p in PROVIDERS.values()}
 API_KEY_SETS = load_api_key_sets()
 API_KEY_PREFIXES = {p.name for p in API_KEY_SETS.values()} - {ANTHROPIC}
-check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])
+try:
+    check_device_grants([*PROVIDERS, *API_KEY_PREFIXES])
+except ValueError as exc:
+    raise SystemExit(str(exc)) from None
 STORAGE_ERRORS: dict = {}
 STORAGE_ERRORS_PATH = STATE_PATH.with_name("storage_errors.json")
 STORAGE_ERRORS_DIRTY = False
@@ -2939,6 +2942,142 @@ async def rotate_device_pin(request: Request):
             DEVICE_PIN_OVERRIDES[name] = body["account_pin"]
         pin, source = device_pin(name)
     return {"device": name, "account_pin": pin, "source": source}
+
+
+# Live device and API key administration: one read-modify-write of access.json at a time.
+ACCESS_LOCK = asyncio.Lock()
+ACCESS_AUDIT_FIELDS = ("device", "providers", "account_pin", "api_key_pins", "set", "api_key", "replacing",
+                       "set_removed", "removed_placeholders")
+
+
+def stored_access() -> dict:
+    """access.json, or before the first change the configuration's entries the gateway runs on."""
+    if ACCESS_PATH.exists():
+        return api_key_config.parse_access(ACCESS_PATH.read_text())
+    return copy.deepcopy(CFG["access_doc"])
+
+
+def checked_access(doc: dict, keys_dir: Path) -> dict:
+    """The tables of an access document, as load_config builds them; raises ConfigError."""
+    cfg = {"providers": CFG.get("providers", {}), "accounts": CFG["account_entries"], "api_keys_dir": keys_dir,
+           **copy.deepcopy({field: doc[field] for field in api_key_config.ACCESS_FIELDS})}
+    check_access(cfg, CFG["configured_accounts"])
+    check_device_grants([*PROVIDERS, *(spec["provider"] for spec in cfg["api_key_sets"].values())], cfg)
+    return cfg
+
+
+def access_tables(doc: dict, keys_dir: Path) -> tuple[dict, dict]:
+    """Validated tables of an access document, built without touching the running ones."""
+    cfg = checked_access(doc, keys_dir)
+    try:
+        sets = load_api_key_sets(cfg)
+    except SystemExit as exc:
+        raise api_key_config.ConfigError(str(exc)) from None
+    check_device_grants([*PROVIDERS, *(route.name for route in sets.values())], cfg)
+    for name, route in sets.items():
+        old = API_KEY_SETS.get(name)
+        if old is not None and (old.name, old.upstream, old.keys) == (route.name, route.upstream, route.keys):
+            sets[name] = old  # keeps its rejected keys and its connections
+    # shortcut: a replaced set's client is left to the garbage collector, not closed; close it if sets churn.
+    return cfg, sets
+
+
+def use_access(cfg: dict, sets: dict) -> None:
+    global DEVICE_BY_KEY, DEVICE_GRANTS, API_KEY_SETS, API_KEY_PREFIXES
+    for field in ("devices", "device_grants", "account_pins", "api_key_pins", "shared_api_keys", "access_doc",
+                  "api_key_sets", "api_keys_dir"):
+        CFG[field] = cfg[field]
+    CFG["access_migrated"] = True
+    DEVICE_BY_KEY = {v: k for k, v in CFG["devices"].items()}
+    DEVICE_GRANTS = {d: frozenset(n) for d, n in CFG["device_grants"].items()}
+    API_KEY_SETS = sets
+    API_KEY_PREFIXES = {p.name for p in sets.values()} - {ANTHROPIC}
+    for device in [d for d in DEVICE_PIN_OVERRIDES if not granted(d, ANTHROPIC) or api_key_pin(d, ANTHROPIC)]:
+        del DEVICE_PIN_OVERRIDES[device]
+
+
+def access_refusal(error: str, status: int = 400, reason: str | None = None) -> JSONResponse:
+    return JSONResponse({"error": error} | ({"reason": reason} if reason else {}), status_code=status)
+
+
+@app.post("/rotate/access")
+async def rotate_access(request: Request):
+    """Add or revoke devices, change their grants and pins, add or remove API keys:
+    {"action": ..., fields}, see api_key_config.ACTIONS. Applies at once and is stored in
+    access.json; destructive actions need "confirm": true. Only a new device's key is ever
+    sent back, once."""
+    if refusal := panel_write_refusal(request):
+        return refusal
+    body = await json_object(request)
+    if body is None:
+        return access_refusal("body must be a JSON object")
+    confirm, secret = body.pop("confirm", None), body.pop("secret", None)
+    action = body.get("action")
+    if (secret is None) != (action != "add_api_key") or (secret is not None and not api_key_config.valid_secret(secret)):
+        return access_refusal("add_api_key needs a secret of printable ASCII without spaces, at most 8192 bytes; "
+                              "no other action takes one")
+    if action in api_key_config.DESTRUCTIVE and confirm is not True:
+        return access_refusal("confirm the action with \"confirm\": true", reason="confirm")
+    keys_dir = STATE_PATH.parent / api_key_config.KEYS_DIR_NAME
+    async with ACCESS_LOCK:
+        try:
+            cfg = stored_access()
+            cfg = {"providers": CFG.get("providers", {}), "accounts": CFG["account_entries"],
+                   "public_url": CFG.get("public_url"), **cfg}
+            result = api_key_config.apply(cfg, body)
+            if result.get("replacing") and confirm is not True:
+                return access_refusal(f"API key '{result['api_key']}' exists; confirm replacing its secret "
+                                      "with \"confirm\": true", reason="confirm")
+            if not result["changed"]:
+                return {"message": result["message"], "changed": False}
+            doc = api_key_config.access_doc(cfg)
+            checked_access(doc, keys_dir)
+            if not keys_dir.is_dir():
+                keys_dir.mkdir(mode=0o700)
+            if not ACCESS_PATH.exists():
+                # First change: the secrets the gateway loaded from the config directory move here.
+                for route in API_KEY_SETS.values():
+                    for name, key in route.keys.items():
+                        if key is not None:
+                            providers.write_private(keys_dir / api_key_config.token_name(name), key, backup=False)
+            if secret is not None:
+                providers.write_private(keys_dir / api_key_config.token_name(result["api_key"]), secret, backup=False)
+            tables = access_tables(doc, keys_dir)
+            providers.write_private(ACCESS_PATH, api_key_config.access_text(doc), backup=False)
+        except ValueError as exc:
+            return access_refusal(str(exc))
+        except OSError as exc:
+            storage_error("access_write", exc)
+            return access_refusal(f"writing {ACCESS_PATH.name} failed ({type(exc).__name__}); nothing changed",
+                                  500, "storage")
+        use_access(*tables)
+        if action == "remove_api_key":
+            (keys_dir / api_key_config.token_name(result["api_key"])).unlink(missing_ok=True)
+    audit_admin({"admin": "access_" + action, "identity": panel_identity(request)}
+                | {field: result[field] for field in ACCESS_AUDIT_FIELDS if field in result})
+    answer = {field: result[field] for field in ("message", "changed", *ACCESS_AUDIT_FIELDS, "keys") if field in result}
+    if action == "add_device":
+        answer |= {"key": result["key"], "lines": api_key_config.device_lines(cfg, result["device"], result["key"],
+                                                                              result["providers"])}
+    return answer
+
+
+def request_shutdown() -> None:
+    """uvicorn's own SIGTERM handling: lifespan shutdown flushes state, then the process exits."""
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+@app.post("/rotate/restart")
+async def rotate_restart(request: Request):
+    """{"confirm": true}: answer, then shut down cleanly; systemd (Restart=always) starts it again."""
+    if refusal := panel_write_refusal(request):
+        return refusal
+    body = await json_object(request)
+    if body != {"confirm": True}:
+        return access_refusal("confirm the restart with {\"confirm\": true}", reason="confirm")
+    audit_admin({"admin": "restart", "identity": panel_identity(request)})
+    print(f"restart requested from the panel by {panel_identity(request)}", file=sys.stderr)
+    return JSONResponse({"restarting": True}, background=BackgroundTask(request_shutdown))
 
 
 def panel_allowed(request: Request) -> bool:
