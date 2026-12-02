@@ -445,18 +445,22 @@ class ResetApiTests(Gateway):
                 self.assertEqual("util_5h" in info, "5h" in claims, "the legacy fields follow")
         await self.settle()
 
-    async def test_a_weekly_reset_lifts_the_fable_block_only_without_a_full_7d_oi_reading(self):
+    async def test_a_weekly_reset_leaves_a_fable_block_held_by_the_7d_oi_claim(self):
         later = time.time() + 86400
-        self.state["accounts"]["a"] = {
-            "claims": {"7d": {"utilization": 1, "reset": later}, "7d_oi": {"utilization": 0.4, "reset": later}},
-            "blocks_by_family": {f: {"until": later, "reason": "rejected", "quota": True} for f in ("default", "fable")}}
-        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="weekly")
-        client = await self.unlocked()
-        r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
-        self.assertEqual(r.status_code, 200)
+        recheck = {"until": later, "reason": "rejected"}
+        claim_block = recheck | {"quota": True}  # set only from a 7d_oi claim's reset
+        for oi, fable_block, kept in ((0.4, recheck, False), (0.4, claim_block, True), (1, recheck, True)):
+            with self.subTest(oi=oi, fable_block=fable_block):
+                self.state["accounts"]["a"] = {
+                    "claims": {"7d": {"utilization": 1, "reset": later}, "7d_oi": {"utilization": oi, "reset": later}},
+                    "blocks_by_family": {"default": dict(claim_block), "fable": dict(fable_block)}}
+                R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="weekly")
+                client = await self.unlocked()
+                r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(set(self.state["accounts"]["a"]["blocks_by_family"]), {"fable"} if kept else set())
+                self.assertIs(R.usable("a", "fable"), not kept)
         await self.settle()
-        self.assertEqual(self.state["accounts"]["a"]["blocks_by_family"], {})
-        self.assertTrue(R.usable("a", "fable"))
 
     async def test_applying_a_codex_reset_refreshes_its_usage(self):
         R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="chatgpt", kind="openai-siwc", type_="weekly")

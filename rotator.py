@@ -2754,9 +2754,12 @@ def clear_reset_quota(name: str, reset_type: str) -> None:
     for claim in claims:
         info["claims"].pop(claim, None)
     for family in families:
-        # A weekly reset need not refill Fable: a 7d_oi reading at or over its limit keeps
-        # the Fable block until a fable reset is marked applied.
-        if family == "fable" and reset_type != "fable" and claim_block_until(info["claims"].get("7d_oi", {})):
+        # A weekly reset need not refill Fable. A Fable block from the 7d_oi claim (a full
+        # reading, or a block held until the claim's reset: only those carry "quota") stays
+        # until a fable reset is marked applied.
+        block = info.get("blocks_by_family", {}).get(family, {})
+        if family == "fable" and reset_type != "fable" and (
+                claim_block_until(info["claims"].get("7d_oi", {})) or block.get("quota") is True):
             continue
         info.get("blocks_by_family", {}).pop(family, None)
     sync_legacy_claims(info)
