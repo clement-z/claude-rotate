@@ -309,17 +309,23 @@ def check_device_grants(provider_names) -> None:
 
 
 WEBHOOK_EVENTS = frozenset({"family_spent", "auth_failed", "provider_down", "api_key_set_failing", "refresh_loop",
-                           "storage_error", "quota_headers_missing", "runway_low"})
+                           "storage_error", "quota_headers_missing", "runway_low", "reset_expiring"})
+DEFAULT_RESET_REMINDERS = [1440, 120, 30, 10]  # minutes before a usage reset expires
 
 
 def load_alert_config(configured: dict) -> dict:
     if not isinstance(configured, dict):
         raise SystemExit("alerts must be an object")
     alerts = {"device_tokens_per_hour": 5_000_000, "util_warn": 0.8, "missing_quota_headers_after": 5,
-              "runway_low_minutes": 60} | configured
+              "runway_low_minutes": 60, "reset_reminders": DEFAULT_RESET_REMINDERS} | configured
     for field in ("missing_quota_headers_after", "runway_low_minutes"):
         if type(alerts[field]) is not int or alerts[field] < 1:
             raise SystemExit(f"alerts.{field} must be a positive integer")
+    reminders = alerts["reset_reminders"]
+    if (not isinstance(reminders, list) or not 1 <= len(reminders) <= 16 or len(set(reminders)) != len(reminders)
+            or any(type(m) is not int or not 1 <= m <= 30 * 1440 for m in reminders)):
+        raise SystemExit("alerts.reset_reminders must be a list of distinct minutes before expiry, 1 to 43200")
+    alerts["reset_reminders"] = sorted(reminders, reverse=True)
     if "webhook" not in alerts:
         return alerts
     webhook = alerts["webhook"]
@@ -1539,7 +1545,18 @@ def webhook_alerts(now: float, opened: dict | None = None) -> dict:
 
 
 async def post_webhook(client, webhook: dict, payload: dict) -> None:
-    if webhook["format"] == "ntfy":
+    if webhook["format"] == "ntfy" and payload["event"] == "reset_expiring":
+        expired = payload["state"] == "expired"
+        urgent = expired or payload["offset_minutes"] <= URGENT_REMINDER_MIN
+        title = f"claude-rotate: {payload['type']} reset of {payload['target']} " + (
+            "expired" if expired else f"expires in {minutes_text(payload['minutes_left'])}")
+        message = payload["detail"] + (f"\nNote: {payload['note']}" if payload.get("note") else "")
+        kwargs = {"content": message.encode(), "headers": {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Title": title.encode("ascii", "replace").decode(),  # a header value; the message keeps the name
+            "Priority": "5" if urgent else "4", "Tags": "alarm_clock",
+        }}
+    elif webhook["format"] == "ntfy":
         active = payload["state"] == "active"
         context = ", ".join(f"{key} {payload[key]}" for key in ("account", "provider", "api_key_set", "family",
                                                                  "operation")
@@ -1582,26 +1599,88 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
                 # The claim it opened on, when the family still reports it.
                 entry = (entry.get("claims") or {}).get(details.get("claim"), entry)
                 payload.update(minutes_left=entry.get("minutes_left"), next_reset=entry.get("next_reset"))
-        try:
-            await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
-        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-            if not delivery["failures"]:
-                print(f"warning: webhook delivery failing ({type(exc).__name__}); retrying with backoff",
-                      file=sys.stderr)
-            delivery.update(failures=min(delivery["failures"] + 1, 32), failed_at=now)
+        if not await send_webhook(client, webhook, payload, now):
             break
+        if active:
+            opened[key] = details
         else:
-            if delivery["failures"]:
-                print(f"webhook delivery recovered after {delivery['failures']} failed attempts", file=sys.stderr)
-                delivery.update(failures=0, failed_at=0.0)
-            if active:
-                opened[key] = details
-            else:
-                del opened[key]
+            del opened[key]
+    else:
+        if "reset_expiring" in webhook.get("events", WEBHOOK_EVENTS):
+            await deliver_reset_reminders(client, webhook, now)
     clock = time.monotonic()
     for key in list(attempts.keys() - current.keys() - opened.keys()):
         if clock - attempts[key] >= WEBHOOK_MIN_INTERVAL_S:
             del attempts[key]
+
+
+async def send_webhook(client, webhook: dict, payload: dict, now: float) -> bool:
+    """Post one message; a failure starts or extends the shared backoff."""
+    delivery = WEBHOOK_DELIVERY
+    try:
+        await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        if not delivery["failures"]:
+            print(f"warning: webhook delivery failing ({type(exc).__name__}); retrying with backoff",
+                  file=sys.stderr)
+        delivery.update(failures=min(delivery["failures"] + 1, 32), failed_at=now)
+        return False
+    if delivery["failures"]:
+        print(f"webhook delivery recovered after {delivery['failures']} failed attempts", file=sys.stderr)
+        delivery.update(failures=0, failed_at=0.0)
+    return True
+
+
+URGENT_REMINDER_MIN = 10  # this close to expiry, and at expiry, ntfy gets its highest priority
+RESET_EXPIRY_NOTICE_S = 86400  # an expiry first seen later than this (downtime, no webhook) stays silent
+RESET_LABELS = {"5h": "5-hour", "weekly": "weekly", "fable": "Fable"}
+
+
+def minutes_text(minutes: int) -> str:
+    return f"{minutes} min" if minutes < 90 else f"{minutes / 60:.1f}".removesuffix(".0") + " h"
+
+
+def due_reset_message(rec: dict, now: float, offsets: list) -> int | None:
+    """The message a reset is owed now: the latest reminder offset reached (minutes before
+    expiry) or 0 for its expiry; None when that one was sent. A restart or downtime thus
+    sends only the latest, and an offset passed while delivery failed is dropped."""
+    if rec["status"] == "applied":
+        return None
+    left = rec["expires_at"] - now
+    if left <= 0:
+        return 0 if 0 not in rec["reminders_sent"] and -left < RESET_EXPIRY_NOTICE_S else None
+    due = [offset for offset in offsets if left <= offset * 60]
+    return min(due) if due and min(due) not in rec["reminders_sent"] else None
+
+
+def reset_message(rec: dict, offset: int, now: float) -> dict:
+    label = f"{RESET_LABELS[rec['type']]} reset of {rec['target']}"
+    at = time.strftime("%a %d %b %H:%M %Z", time.localtime(rec["expires_at"]))
+    minutes = max(0, round((rec["expires_at"] - now) / 60))
+    where = "Claude" if rec["kind"] == "claude" else "Codex"
+    detail = (f"The {label} expired unused at {at}." if offset == 0 else
+              f"The {label} expires in {minutes_text(minutes)}, at {at}. "
+              f"Apply it in {where} settings, then mark it applied.")
+    return {"event": "reset_expiring", "state": "expired" if offset == 0 else "reminder", "reset_id": rec["id"],
+            "target": rec["target"], "kind": rec["kind"], "type": rec["type"], "expires_at": rec["expires_at"],
+            "minutes_left": minutes, "offset_minutes": offset, "note": rec.get("note"), "detail": detail,
+            "time": now}
+
+
+async def deliver_reset_reminders(client, webhook: dict, now: float) -> None:
+    """One-shot messages, recorded in each reset so a restart does not send them again."""
+    sweep_usage_resets(now)
+    offsets = ALERT_CFG.get("reset_reminders", DEFAULT_RESET_REMINDERS)
+    for rec in sorted(USAGE_RESETS.values(), key=lambda rec: (rec["expires_at"], rec["id"])):
+        offset = due_reset_message(rec, now, offsets)
+        if offset is None:
+            continue
+        if not await send_webhook(client, webhook, reset_message(rec, offset, now), now):
+            return
+        # An earlier offset not yet sent is superseded by this one.
+        rec["reminders_sent"] = sorted({*rec["reminders_sent"], offset, *(o for o in offsets if o > offset)},
+                                       reverse=True)
+        save_usage_resets()
 
 
 # Alerts sent as active and not yet cleared, so a restart can still send "cleared".
