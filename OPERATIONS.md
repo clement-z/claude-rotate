@@ -63,7 +63,7 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `consume_first_margin_s` | `3600` | Proactive switch only when the candidate's weekly reset is this much sooner. |
 | `hold_max_s` | `0` | Seconds a request may wait when its model family is blocked on every account; 0 is off. |
 | `refresh_idle_s` | `1800` | An account without quota headers for this long gets a 1-token `claude-haiku-4-5` probe (about 9 tokens of quota). 0 turns ordinary probes off; rejected tokens are still checked every 5 minutes. |
-| `panel_tailnet` | `false` | Open the panel to tailnet users without a key. Needs a loopback `bind`. |
+| `panel_tailnet` | `false` | Open the panel to tailnet users without a key. Needs a loopback `bind`, and is safe only with Tailscale Serve alone in front ([SECURITY.md](SECURITY.md#network)). |
 | `panel_pin_hash` | none | Written by `set-panel-pin`. |
 | `plans{}` | built in | `name: {price, weight}`. See [Billing](#billing). |
 | `prices_per_mtok{}` | `{}` | Price overrides. See [Prices](#prices). |

@@ -16,9 +16,11 @@ The gateway speaks plain HTTP, so the transport must be private.
 
 `panel_tailnet: true` opens the panel and its JSON endpoints to any request that
 carries `Tailscale-User-Login`. Serve sets that header for tailnet users (not
-tagged devices, not Funnel) and strips client copies, and the setting requires a
-loopback bind, so only Serve or a process on the server itself can add it. The
-panel shows account and device names, the last 4 characters of device keys and
+tagged devices, not Funnel) and strips client copies. The setting requires a
+loopback bind, but the gateway trusts the header from anything that connects on
+loopback: a process on the server, an SSH tunnel, or a Cloudflare Tunnel, which
+passes a client-sent header through. Never enable it while anything other than
+Tailscale Serve forwards to the port. The panel shows account and device names, the last 4 characters of device keys and
 usage, never tokens or message content. Proxy routes always need a device key.
 
 Panel writes (`/rotate/switch`, `/rotate/device-pin`, the usage reset writes)

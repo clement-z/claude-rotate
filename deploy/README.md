@@ -169,7 +169,10 @@ secrets, so never expose the port publicly.
 - SSH tunnel: keep the loopback `bind` and forward port 8484.
 - Cloudflare Tunnel: makes the gateway internet-reachable; put Cloudflare Access in front.
 
-`panel_tailnet` needs a loopback `bind`, so it works only with Tailscale Serve.
+`panel_tailnet` trusts a `Tailscale-User-Login` header from anything that connects
+on loopback. Never enable it while an SSH tunnel, Cloudflare Tunnel or anything
+else forwards to the port; it is safe only when Tailscale Serve is the only thing
+in front.
 
 ## Upgrade and rollback
 
