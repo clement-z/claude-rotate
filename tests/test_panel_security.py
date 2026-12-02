@@ -293,6 +293,13 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(chartHTML().includes('>OpenAI 40%</text>'),'a single OpenAI provider is labeled OpenAI');
   status.providers[value+'-bare']=bare;
   await timers.get(10000)();
+  const codexWeek=status.providers[value].quotas.codex.secondary, resetsAt=codexWeek.resets_at;
+  codexWeek.resets_at=receipt-60;
+  await timers.get(10000)();
+  assert(chartHTML().includes('>'+context.esc(value)+'</text>')&&!chartHTML().includes(context.esc(value)+' 40%</text>'),
+    'a weekly window that passed with no new reading drops the stale percentage from the end label');
+  codexWeek.resets_at=resetsAt;
+  await timers.get(10000)();
   assert(!html(elements.oai).includes('<svg'),'the OpenAI cards keep only their meters');
 
   assert(elements.devices.innerHTML.includes('removed'),'removed device not listed');

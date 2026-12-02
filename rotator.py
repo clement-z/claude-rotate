@@ -3974,8 +3974,9 @@ function billing(b, providers){
     +(Object.keys(b||{}).length?'<p class="muted small">Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</p>':'')}
 const GAP=2*H;  // a sample farther than this from a time does not stand for it
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
+const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
 function oaiSentence(name,p){
-  const w=codexWeek(p.quotas), past=w?.resets_at&&w.resets_at<=Date.now()/1000;
+  const w=codexWeek(p.quotas), past=weekPassed(w);
   if(!w) return `${esc(name)}: no weekly quota figure yet.`;
   return `${esc(name)}: ${past?0:Math.round(w.used_percent||0)}% of the weekly quota used, `
     +(past?'the window has reset since the last reading.':w.resets_at?'resets '+esc(when(w.resets_at))+'.':'reset time unknown.')}
@@ -3987,7 +3988,7 @@ function weeklyLines(){
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length) lines.push({key:'anthropic',label:'Anthropic',points,projection:(wk.projection||[]).filter(q=>q[2]>0).map(pct)});
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
-  for(const [n,s] of oai) lines.push({key:'openai',label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
+  for(const [n,s] of oai) lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
   return {wk,names,lines};
 }
 function weeklyAt(l,t,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
@@ -4054,7 +4055,7 @@ function weekly(){
   // Direct labels at each line's latest value; one that would overlap a kept label is left to the legend and tooltip.
   const kept=[];
   for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
-    const x=X(q[0]), y=Y(q[1]), ly=y-10<T+8?y+18:y-10, label=`${l.label} ${Math.round(q[1])}%`, left=x-8-label.length*7>L;
+    const x=X(q[0]), y=Y(q[1]), ly=y-10<T+8?y+18:y-10, label=l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas))?l.label:`${l.label} ${Math.round(q[1])}%`, left=x-8-label.length*7>L;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
     if(kept.some(k=>Math.abs(k.y-ly)<14&&Math.abs(k.x-x)<150)) continue;
     kept.push({x,y:ly});
