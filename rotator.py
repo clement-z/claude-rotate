@@ -3637,7 +3637,8 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231a1a19'/%3E%3Cpath d='M6.73 11.07A10.5 10.5 0 0 1 23.80 8.97' stroke='%233987e5' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M25.59 11.73L19.12 11.71L25.23 3.30Z' fill='%233987e5' stroke='%233987e5' stroke-width='.8' stroke-linejoin='round'/%3E%3Cpath d='M25.27 20.93A10.5 10.5 0 0 1 8.20 23.03' stroke='%23d95926' stroke-width='4.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M6.41 20.27L12.88 20.29L6.77 28.70Z' fill='%23d95926' stroke='%23d95926' stroke-width='.8' stroke-linejoin='round'/%3E%3Ccircle cx='5.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3Ccircle cx='26.50' cy='16.00' r='3.2' fill='%23f0efec'/%3E%3C/svg%3E">
 <style>
  :root{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--axis:#383835;
-  --border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--track:#0d366b;--good:#0ca30c;--warn:#fab219;--crit:#d03b3b}
+  --border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--track:#0d366b;--good:#0ca30c;--warn:#fab219;--crit:#d03b3b;
+  --anthropic:#e66767;--openai:#3987e5}
  *{box-sizing:border-box} body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%;text-size-adjust:100%}
  main{max-width:1180px;margin:0 auto;padding:20px 24px 40px;display:grid;gap:16px}
  header{display:flex;align-items:center;gap:12px;flex-wrap:wrap} h1{font-size:18px;margin:0;font-weight:600}
@@ -3662,18 +3663,14 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .meter .tick{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink2);opacity:.6}
  .claim-meter .meter-row{grid-template-columns:66px minmax(48px,1fr) minmax(130px,1.4fr);row-gap:4px}
  .claim-meter .meter-row>span{overflow-wrap:anywhere}
- .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--ink2);font-weight:400;margin-left:auto}
+ .legend{display:flex;gap:4px 16px;flex-wrap:wrap;font-size:12px;color:var(--ink2);margin:8px 0}
  .key{display:inline-block;width:16px;border-top:2px solid;vertical-align:4px;margin-right:6px}
- .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px;background:rgba(208,59,59,.3)}
- .wk{display:flex} .wk svg{display:block} .wk-scroll{flex:1;min-width:0;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--axis) transparent} svg text{fill:var(--muted);font-size:11px;font-family:inherit}
+ .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px)}
+ .wk svg{display:block;touch-action:pan-y} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
+ .wk text.lbl{fill:var(--ink);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
  .tip{position:absolute;z-index:1;pointer-events:none;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0008;border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;min-width:170px;max-width:calc(100% - 16px);display:none}
  .tip .row{display:flex;justify-content:space-between;gap:12px} .tip .v{color:var(--ink);font-weight:600}
- .quota-history{margin-top:12px}
- .quota-plot{position:relative;border-top:1px solid var(--grid);padding-top:8px;margin-top:8px}
- .quota-plot header{justify-content:space-between;gap:2px 12px}
- .quota-plot header b{overflow-wrap:anywhere}
- .quota-chart svg{display:block;width:100%;height:148px}
- .sentence{margin-top:8px;color:var(--ink2)}
+ .sentence{margin:0 0 4px;color:var(--ink2);overflow-wrap:anywhere}
  table{border-collapse:collapse;width:100%} th,td{padding:8px 10px;border-bottom:1px solid var(--grid);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
  th{color:var(--muted);font-weight:500;font-size:12px} td:first-child,th:first-child,.l{text-align:left} tr:last-child td{border-bottom:0}
  td .sub{display:block;color:var(--muted);font-size:11px} tr.removed td{color:var(--muted)}
@@ -3719,11 +3716,9 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
-<section class="card"><h2>Weekly quota, all accounts <span class="muted" style="font-weight:400">summed weekly usage &middot; 14 days + 7.5-day projection</span>
- <span class="legend"><span><span class="key" style="border-color:var(--s1)"></span>Usage</span><span><span class="key" style="border-color:var(--s2)"></span>Limit</span>
- <span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span><span><span class="key band"></span>&#9940; Every account at its limit</span></span>
- <button class="linkbtn" id="tbl">Table</button></h2>
- <div id="weekly" class="muted">collecting data</div><div class="tip" id="tip"></div></section>
+<section class="card"><h2>Weekly quota <span class="muted" style="font-weight:400">share of each provider's weekly quota used</span>
+ <button class="linkbtn" id="tbl" style="margin-left:auto">Table</button></h2>
+ <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
 <section class="card"><h2>Quota rates <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
  <p id="quota-rate-empty" class="muted">Computing…</p>
  <table id="quota-rates" class="cards"></table><div id="quota-rate-fits" class="muted small"></div>
@@ -3779,7 +3774,6 @@ const $=id=>document.getElementById(id), H=3600, D=86400, PERIODS={'24 h':'24h',
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
 let quotaHistory=null, quotaHistoryFailed=false;
 let quotaRateComputedAt=null;
-const quotaCards=new Map();
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmt(n){n=n||0;return n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+'M':n>=1e3?(n/1e3).toFixed(n>=1e4?0:1)+'k':''+Math.round(n)}
 function money(v){v=v||0;return '$'+(v>=100?Math.round(v).toLocaleString():v.toFixed(2))}
@@ -3847,87 +3841,6 @@ function quotas(name,p){const now=Date.now()/1000, q=p.quotas||{}, im=p.images;
     +(p.billing?`<span class="badge">Configured ${esc(p.billing.plan)}</span>`:'')
     +(im?`<span class="badge" title="${esc(im.reason||im.unsaved||im.last_error||im.usage_error||'')}"><span class="dot" style="background:var(--${dot})"></span>images ${esc(im.state)}</span>`:'')
     +`<span class="acct-side"><span class="muted small">upstream: ${esc(p.state)}</span></span></div>`+rows}
-function quotaPlot(host, points, minutes, now, selected){
-  const chart=host.querySelector('.quota-chart'), tip=host.querySelector('.tip');
-  const width=chart.clientWidth||360, height=148, left=40, right=width-12, top=12, bottom=height-22;
-  const span=14*D, start=now-span, X=t=>left+(right-left)*(t-start)/span, Y=u=>top+(100-u)*(bottom-top)/100;
-  let grid='', ticks='', lines='', dots='', cycle=null, marked=false;
-  const resetFor=p=>p[2]!=null&&Math.abs(p[2]-p[0])<=minutes*60+60?p[2]:null;
-  for(const [v,color] of [[0,'--axis'],[25,'--grid'],[50,'--grid'],[75,'--grid'],[100,'--s2']]){
-    grid+=`<text x="${left-5}" y="${Y(v)+4}" text-anchor="end">${v}%</text><line x1="${left}" x2="${right}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(${color})"/>`}
-  for(const f of (width<280?[0,.5,1]:[0,.25,.5,.75,1])){
-    const t=start+f*span;
-    grid+=`<text x="${X(t)}" y="${height-5}" text-anchor="${f===0?'start':f===1?'end':'middle'}">${esc(day(t))}</text>`}
-  const xy=p=>X(p[0]).toFixed(2)+','+Y(p[1]).toFixed(2);
-  let previousJoined=false;
-  for(let i=0;i<points.length;i++){
-    const p=points[i], prev=points[i-1], reset=resetFor(p), prevReset=prev?resetFor(prev):null;
-    const sameCycle=reset!=null&&cycle!=null&&Math.abs(reset-cycle)<=60;
-    const joined=prev&&sameCycle&&prevReset!=null&&Math.abs(prevReset-reset)<=60
-      &&p[3]==='usage'&&prev[3]==='usage'&&p[0]-prev[0]<=420&&p[1]>=prev[1]
-      &&![cycle,prevReset,reset].some(r=>prev[0]<r&&p[0]>=r);
-    if(joined) lines+=(previousJoined?'':'M'+xy(prev))+'L'+xy(p);
-    else if(prev&&!previousJoined) dots+=quotaDot(prev);
-    if(reset!=null){
-      if(!sameCycle){cycle=reset; marked=false}
-      if(!marked&&start<=reset&&reset<=now){
-        marked=true;
-        ticks+=`<line class="quota-reset" x1="${X(reset)}" x2="${X(reset)}" y1="${top}" y2="${bottom}" stroke="var(--ink)" opacity=".45" stroke-dasharray="3 4"/>`}}
-    previousJoined=joined;
-  }
-  if(!previousJoined) dots+=quotaDot(points[points.length-1]);
-  function quotaDot(p){return `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.5" fill="var(--s1)"/>`}
-  chart.innerHTML=`<svg width="${width}" height="${height}">${grid}${ticks}<path class="quota-line" d="${lines}" fill="none" stroke="var(--s1)" stroke-width="2"/>${dots}
-    <line class="crosshair" x1="0" x2="0" y1="${top}" y2="${bottom}" stroke="var(--ink)" opacity="0"/></svg>`;
-  const pct=n=>n.toLocaleString([],{maximumFractionDigits:2})+'%';
-  return bindTooltip(chart,chart.querySelector('.crosshair'),tip,(x,y,t)=>{
-    if(t!=null){const p=points.find(p=>p[0]===t); return p&&[p,X(t)]}
-    let nearest=null, distance=13;
-    for(const p of points){const d=Math.hypot(X(p[0])-x,Y(p[1])-y); if(d<distance){nearest=p; distance=d}}
-    return nearest&&[nearest,X(nearest[0])];
-  },p=>[observed(p[0]),[['Usage',pct(p[1]),'var(--s1)'],['Headroom',pct(100-p[1])],
-                        ['Reported reset',p[2]==null?'Unknown':observed(p[2])]]],selected);
-}
-function renderQuotaHistory(name,card){
-  const {plots}=card, series=quotaHistory&&Object.hasOwn(quotaHistory.providers,name)?quotaHistory.providers[name]:[];
-  card.width=plots.clientWidth;
-  const selected=new Map([...card.selections].map(([key,selection])=>[key,selection()]));
-  card.selections.clear();
-  plots.replaceChildren();
-  const summary=document.createElement('div'); summary.className='muted small';
-  summary.textContent=quotaHistory?(series.length?'History as of '+observed(quotaHistory.as_of):'No observations yet')
-    :quotaHistoryFailed?'Quota history unavailable':'Loading quota history…';
-  plots.append(summary);
-  for(const {limit,minutes,points} of series){
-    if(!points.length) continue;
-    const plot=document.createElement('div'); plot.className='quota-plot';
-    plot.innerHTML=`<header><b>${esc(limit)} · ${esc(wlabel(minutes))}</b><span class="muted small">Last observed ${esc(observed(points[points.length-1][0]))}</span></header>
-      <div class="quota-chart"></div><div class="tip"></div>`;
-    plots.append(plot);
-    const key=limit+' '+minutes;
-    card.selections.set(key,quotaPlot(plot,points,minutes,quotaHistory.as_of,selected.get(key)));
-  }
-}
-function resizeQuotaPlots(){
-  for(const [name,card] of quotaCards) if(card.width!==card.plots.clientWidth) renderQuotaHistory(name,card);
-}
-function refreshQuotaCards(status){
-  const current=new Set();
-  for(const [name,p] of Object.entries(status.providers||{})){
-    if(p.kind!=='openai-siwc') continue;
-    current.add(name);
-    if(!quotaCards.has(name)){
-      const root=document.createElement('div'), bars=document.createElement('div'), plots=document.createElement('div');
-      root.className='card'; plots.className='quota-history'; root.append(bars,plots); $('oai').append(root);
-      quotaCards.set(name,{root,bars,plots,selections:new Map()});
-    }
-    quotaCards.get(name).bars.innerHTML=quotas(name,p);
-  }
-  for(const [name,card] of quotaCards) if(!current.has(name)){
-    card.root.remove(); quotaCards.delete(name);
-  }
-  resizeQuotaPlots();
-}
 function panelFetch(path,body){
   const headers=KEY?{Authorization:'Bearer '+KEY}:{};
   const opts={headers,cache:'no-store'};
@@ -3975,7 +3888,7 @@ async function refreshQuotaHistory(){
     if(quotaHistory) return;
     quotaHistoryFailed=true;
   }
-  quotaCards.forEach((card,name)=>renderQuotaHistory(name,card));
+  refreshWeekly();
 }
 function updateQuotaRateAge(){
   if(quotaRateComputedAt!==null) $('quota-rate-age').textContent=
@@ -4057,39 +3970,99 @@ function billing(b, providers){
         +(openai?'':`<td data-l="All accounts">${p.pool_used==null?'&ndash;':pct(p.pool_used)+(p.pool_used>100?' &#9888;':'')+' &middot; busiest week '+pct(p.pool_peak)+(p.whatif||[]).map(w=>`<span class="sub">on ${esc(w.plan)} (${w.price<0?'&minus;':'+'}$${esc(Math.abs(w.price))}/mo): ${pct(w.pool_used)} &middot; ${pct(w.pool_peak)}${w.pool_used>100?' &#9888;':''}</span>`).join('')}</td>`)+'</tr>'}
     return h+'</table>'}).join('')
     +(Object.keys(b||{}).length?'<p class="muted small">Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</p>':'')}
-function weekly(p){
-  if(!p||!p.series?.length) return 'collecting data';
-  const cw=Math.max(300,$('weekly').clientWidth||1100),Hh=cw<600?220:270,L=48,R=12,T=14,B=26, now=p.series[p.series.length-1][0];
-  const all=p.series.concat(p.projection.slice(1)), last=p.series[p.series.length-1];
-  // The plot scrolls from the first sample to the projection's end and opens centred on now.
-  const half=(cw<600?3.5:7.5)*D, x0=Math.min(p.series[0][0],now-half), x1=Math.max(now+half,all[all.length-1][0]);
-  const pps=(cw-L-R)/(2*half), st=pps*D<60?2:1;
-  const ymax=Math.ceil(Math.max(100,...all.map(q=>q[2]))*1.1/50)*50, gs=ymax>300?100:50;
-  const X=t=>(t-x0)*pps, Y=v=>T+(1-v/ymax)*(Hh-T-B), PW=Math.ceil(X(x1)+R);
-  const path=(a,i)=>a.map((q,k)=>(k?'L':'M')+X(q[0]).toFixed(1)+','+Y(q[i]).toFixed(1)).join('');
-  WK={all,now,x0,pps,start:X(now-half)};
-  if(showTable){let h='<table><tr><th>Time</th><th>Usage</th><th>Limit</th><th>Headroom</th></tr>';
-    for(const q of all.filter((q,i)=>i%48===0||i===all.length-1)) h+=`<tr><td>${esc(when(q[0]))}${q[0]>now?' (projected)':''}</td><td>${Math.round(q[1])}%</td><td>${Math.round(q[2])}%</td><td>${Math.round(q[2]-q[1])}%</td></tr>`;
-    return h+'</table>'+sentence(p,now)}
-  let y=`<svg width="${L}" height="${Hh}">`, s=`<svg width="${PW}" height="${Hh}"><rect x="${X(now)}" y="${T}" width="${X(x1)-X(now)}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`, from=null;
-  const band=(a,b)=>`<rect class="hit" x="${X(a)}" y="${T}" width="${(X(b)-X(a)).toFixed(1)}" height="${Hh-T-B}" fill="var(--crit)" opacity=".2"/>`;
-  for(const q of all){const hit=q[2]-q[1]<=0.1;  // every account at its weekly limit: usage has met the limit line
-    if(hit&&from==null) from=q[0]; else if(!hit&&from!=null){s+=band(from,q[0]);from=null}}
-  if(from!=null) s+=band(from,all[all.length-1][0]);
-  for(let v=0;v<=ymax;v+=gs){y+=`<text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}%</text>`; s+=`<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="${v?'var(--grid)':'var(--axis)'}"/>`}
-  for(let t=Math.ceil(x0/D/st)*st*D;t<x1;t+=st*D) if(X(t)>18) s+=`<text x="${X(t)}" y="${Hh-8}" text-anchor="middle">${esc(day(t))}</text>`;
-  s+=`<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/><text x="${X(now)+4}" y="${T+10}">now</text>${cw<600?'':`<text x="${X(x1)-4}" y="${T+10}" text-anchor="end">projected</text>`}`
-    +`<path d="${path(p.series,1)}L${X(now)},${Y(0)}L${X(p.series[0][0])},${Y(0)}Z" fill="var(--s1)" opacity=".1"/>`
-    +`<path d="${path(p.series,2)}" fill="none" stroke="var(--s2)" stroke-width="2" stroke-linejoin="round"/><path d="${path(p.series,1)}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round"/>`
-    +`<path d="${path(p.projection,2)}" fill="none" stroke="var(--s2)" stroke-width="2" stroke-dasharray="6 5" opacity=".8"/><path d="${path(p.projection,1)}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-dasharray="6 5" opacity=".8"/>`;
-  for(let i=1;i<all.length;i++){const dn=all[i-1][1]-all[i][1]; if(dn>=1) s+=`<text x="${X(all[i-1][0])}" y="${Y(all[i-1][1])-8}" text-anchor="middle">reset &minus;${Math.round(dn)}</text>`}  // a weekly reset gave quota back
-  for(const [i,c,dy] of [[1,'var(--s1)',18],[2,'var(--s2)',-9]])  // usage label below its dot, limit above
-    s+=`<circle cx="${X(now)}" cy="${Y(last[i])}" r="4.5" fill="${c}" stroke="var(--surface)" stroke-width="2"/><text x="${X(now)-8}" y="${Y(last[i])+dy}" text-anchor="end" style="fill:var(--ink)">${Math.round(last[i])}%</text>`;
-  return `<div class="wk">${y}</svg><div class="wk-scroll" id="wk-scroll">${s}<line class="crosshair" x1="0" x2="0" y1="${T}" y2="${Hh-B}" stroke="var(--ink)" opacity="0"/></svg></div></div>`+sentence(p,now)}
+const GAP=2*H;  // a sample farther than this from a time does not stand for it
+function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
+function oaiSentence(name,p){
+  const w=codexWeek(p.quotas), past=w?.resets_at&&w.resets_at<=Date.now()/1000;
+  if(!w) return `${esc(name)}: no weekly quota figure yet.`;
+  return `${esc(name)}: ${past?0:Math.round(w.used_percent||0)}% of the weekly quota used, `
+    +(past?'the window has reset since the last reading.':w.resets_at?'resets '+esc(when(w.resets_at))+'.':'reset time unknown.')}
+// The chart's lines in % of each provider's own weekly quota: Anthropic summed usage over summed
+// limit, then each openai-siwc provider's Codex weekly window from the quota history.
+function weeklyLines(){
+  const wk=ST.weekly||{}, pct=q=>[q[0],Math.min(100,q[1]/q[2]*100),q[2]-q[1]<=0.1];
+  const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
+  const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
+  if(points.length) lines.push({key:'anthropic',label:'Anthropic',points,projection:(wk.projection||[]).filter(q=>q[2]>0).map(pct)});
+  const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
+  for(const [n,s] of oai) lines.push({key:'openai',label:oai.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
+  return {wk,names,lines};
+}
+function weeklyAt(l,t){  // the projection interpolates; history takes the nearest sample within GAP
+  const p=l.projection;
+  if(p.length>1&&t>p[0][0]){
+    for(let i=1;i<p.length;i++) if(t<=p[i][0]){const a=p[i-1],b=p[i]; return b[0]===a[0]?b[1]:a[1]+(b[1]-a[1])*(t-a[0])/(b[0]-a[0])}
+    return null}
+  let best=null;
+  for(const q of l.points) if(Math.abs(q[0]-t)<=GAP&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
+  return best&&best[1];
+}
+const pctText=v=>v==null?'–':Math.round(v)+'%';
+function weekly(){
+  const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
+  let text=(anth?sentence(wk,anth.points.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n])}</div>`).join('');
+  if(names.length&&!lines.some(l=>l.key==='openai'))
+    text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
+  if(!lines.length) return text+'<div class="muted">collecting data</div>';
+  // Fit the container: a week back plus the projection, or three days each way on a phone.
+  const W=$('weekly').clientWidth||600, narrow=W<600, Hh=narrow?200:260, L=40, R=narrow?8:12, T=24, B=26;
+  const now=anth?anth.points.at(-1)[0]:quotaHistory.as_of, end=anth?.projection.length?anth.projection.at(-1)[0]:now;
+  const x0=now-(narrow?3:7)*D, x1=Math.max(now+1,Math.min(end,now+(narrow?3:7.5)*D));
+  const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=v=>T+(100-v)*(Hh-T-B)/100, f=n=>n.toFixed(1);
+  const times=new Set();
+  for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
+  if(anth?.projection.length>1) for(let t=now+3*H;t<=x1;t+=3*H) times.add(t);  // hover stops along the projection
+  WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
+  if(showTable){
+    let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`).join('')+'</tr>';
+    for(let t=Math.ceil(x0/(6*H))*6*H;t<=x1;t+=6*H)
+      h+=`<tr><td>${esc(expiry(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>`<td>${pctText(weeklyAt(l,t))}</td>`).join('')+'</tr>';
+    return text+h+'</table>'}
+  let bands='', from=null;
+  const band=(a,b)=>{a=Math.max(a,x0); b=Math.min(b,x1);
+    return a<b?`<rect class="limit-band" x="${f(X(a))}" y="${T}" width="${f(X(b)-X(a))}" height="${Hh-T-B}" fill="url(#wk-hatch)"/>`:''};
+  if(anth){const all=anth.points.concat(anth.projection.slice(1));  // every Anthropic account at its weekly limit
+    for(const q of all){if(q[2]&&from==null) from=q[0]; else if(!q[2]&&from!=null){bands+=band(from,q[0]); from=null}}
+    if(from!=null) bands+=band(from,all.at(-1)[0])}
+  let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota">`
+    +`<defs><clipPath id="wk-clip"><rect x="${L}" y="0" width="${W-L-R}" height="${Hh}"/></clipPath>`
+    +`<pattern id="wk-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="var(--muted)" opacity=".6"/></pattern></defs>`
+    +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
+  for(const v of [0,50,100]) s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(${v?'--grid':'--axis'})"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}%</text>`;
+  const step=Math.max(1,Math.ceil((x1-x0)/D/4)), d=new Date(x0*1000); d.setHours(24,0,0,0);
+  for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
+    if(x>L+20&&x<W-R-20) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(day(d/1000))}</text>`}
+  s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
+    +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`
+    +(X(x1)-X(now)>90?`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`:'');
+  const path=(pts,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=GAP)?'L':'M')+f(X(q[0]))+','+f(Y(q[1]))).join('');
+  s+='<g clip-path="url(#wk-clip)">'+bands;
+  for(const l of lines){
+    const pts=l.points.filter(q=>q[0]>=x0-GAP&&q[0]<=x1), c=`var(--${l.key})`;
+    s+=`<path class="line ${l.key}" d="${path(pts)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    // a reading with no neighbour within GAP draws no line: give it a dot
+    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=GAP)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=GAP)))
+      s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1]))}" r="3" fill="${c}"/>`;
+    if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
+  }
+  s+='</g>';
+  // Direct labels at each line's latest value; one that would overlap a kept label is left to the legend and tooltip.
+  const kept=[];
+  for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
+    const x=X(q[0]), y=Y(q[1]), ly=y-10<T+8?y+18:y-10, label=`${l.label} ${Math.round(q[1])}%`, left=x-8-label.length*7>L;
+    s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
+    if(kept.some(k=>Math.abs(k.y-ly)<14&&Math.abs(k.x-x)<150)) continue;
+    kept.push({x,y:ly});
+    s+=`<text class="lbl" x="${f(left?x-8:x+8)}" y="${f(ly)}" text-anchor="${left?'end':'start'}">${esc(label)}</text>`}
+  s+=`<line class="crosshair" x1="0" x2="0" y1="${T}" y2="${Hh-B}" stroke="var(--ink)" opacity="0"/></svg>`;
+  const keys=lines.length>1?lines.map(l=>`<span><span class="key" style="border-color:var(--${l.key})"></span>${esc(l.label)}</span>`):[];
+  if(anth?.projection.length>1) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');
+  if(bands) keys.push('<span><span class="key band"></span>Every Anthropic account at its limit</span>');
+  return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')+`<div class="wk" id="wk-plot">${s}</div>`}
 function sentence(p,now){
-  const rate=p.rate_per_day==null?'':`At the current rate (${p.rate_per_day}% of a weekly quota per day), `;
-  if(p.eta) return `<div class="sentence">${rate}every account ${p.eta<=now+60?'is at 100% now':'is spent at <b>'+esc(when(p.eta))+'</b>'}; quota returns at ${esc(when(p.back))} when ${esc(p.back_account)} resets.</div>`;
-  return `<div class="sentence">${p.note?esc(p.note):rate+'no shortfall in the next 7.5 days.'}</div>`}
+  const rate=p.rate_per_day==null?'':`at the current rate (${p.rate_per_day}% of a weekly quota per day), `;
+  if(p.eta) return `<div class="sentence">Anthropic: ${rate}every account ${p.eta<=now+60?'is at 100% now':'is spent at <b>'+esc(when(p.eta))+'</b>'}; quota returns at ${esc(when(p.back))} when ${esc(p.back_account)} resets.</div>`;
+  return `<div class="sentence">Anthropic: ${p.note?esc(p.note):rate+'no shortfall in the next 7.5 days.'}</div>`}
 function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   const svg=chart.querySelector('svg');
   let selection=null, tap=null, scroll=chart.scrollLeft;
@@ -4142,28 +4115,18 @@ function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   if(selected) show(findPoint(null,null,selected.time),selected.pointerType); else hide();
   return ()=>selection;
 }
-function refreshWeekly(wk){
-  const selected=weeklySelection&&weeklySelection(), sc=$('wk-scroll'), tip=$('tip');
-  const keep=sc&&sc.scrollWidth?sc.scrollWidth-sc.clientWidth-sc.scrollLeft:null;
+function refreshWeekly(){
+  const selected=weeklySelection&&weeklySelection(), tip=$('tip');
   WK=null;
-  $('weekly').innerHTML=weekly(wk);
-  const plot=$('wk-scroll');
+  $('weekly').innerHTML=weekly();
+  const plot=$('wk-plot');
   if(!plot||!WK){tip.style.display='none'; weeklySelection=null; return}
-  const {all,now,x0,pps,start}=WK;
-  plot.scrollLeft=keep==null?start:plot.scrollWidth-plot.clientWidth-keep;
-  const pct=v=>Math.round(v)+'%';
+  const {W,L,R,X,x0,x1,now,lines,times}=WK;
   weeklySelection=bindTooltip(plot,plot.querySelector('.crosshair'),tip,(x,y,t)=>{
-    let point;
-    if(t!=null) point=all.find(p=>p[0]===t);
-    else{
-      const time=x0+x/pps;
-      point=all[0];
-      for(const p of all) if(Math.abs(p[0]-time)<Math.abs(point[0]-time)) point=p;
-    }
-    return point&&[point,(point[0]-x0)*pps];
-  },q=>[when(q[0])+(q[0]>now?' · projected':''),[
-    ['Usage',pct(q[1]),'var(--s1)'],['Limit',pct(q[2]),'var(--s2)'],
-    [q[2]-q[1]<=0.1?'Blocked':'Headroom',pct(q[2]-q[1])]]],selected);
+    if(t==null){const time=x0+(x-L)*(x1-x0)/(W-L-R); t=times.reduce((a,b)=>Math.abs(b-time)<Math.abs(a-time)?b:a,times[0])}
+    else if(!times.includes(t)) return null;
+    return t==null?null:[[t],X(t)];
+  },([t])=>[expiry(t)+(t>now?' · projected':''),lines.map(l=>[l.label,pctText(weeklyAt(l,t)),`var(--${l.key})`])],selected);
 }
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
@@ -4296,9 +4259,10 @@ async function refresh(){
       +(Object.values(manual).includes(name)?'<button class="linkbtn" data-auto="1">Resume auto</button>':'')+'</span></div>'
       +claimMeters(a,Date.now()/1000)
       +(badges.length?`<div class="acct-badges">${badges.join('')}</div>`:'')+'</div>'}).join('');
-  refreshQuotaCards(st);
+  $('oai').innerHTML=Object.entries(st.providers||{}).filter(([,p])=>p.kind==='openai-siwc')
+    .map(([name,p])=>`<div class="card">${quotas(name,p)}</div>`).join('');
   renderResets(st);
-  refreshWeekly(wk);
+  refreshWeekly();
   $('billing').innerHTML=billing(stats.billing,stats.provider_billing);
   refreshApiKeyCosts(stats.api_keys||{});
   // devices: configured ones, then removed ones that still have history
@@ -4332,7 +4296,7 @@ async function refresh(){
 refresh(); setInterval(refresh, 10000);
 refreshQuotaHistory(); setInterval(refreshQuotaHistory, 60000);
 pollQuotaRate();
-window.addEventListener('resize',resizeQuotaPlots);
+window.addEventListener('resize',()=>{if(WK&&WK.W!==$('weekly').clientWidth) refreshWeekly()});
 </script></body></html>"""
 
 
