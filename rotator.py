@@ -2039,8 +2039,12 @@ def runway_report(now: float) -> dict:
     usable = sum(1 for name in ACCOUNTS if routable(name))
     report = {ANTHROPIC: {}}
     for family, claims in CLAUDE_FAMILY_CLAIMS.items():
-        entries = {claim: runway_entry((ANTHROPIC, claim), members[ANTHROPIC, claim], spent, base, now)
-                   for claim in claims if (ANTHROPIC, claim) in members}
+        # An account without a reading counts only if it can serve this family now: one
+        # blocked for it would otherwise hold the family's alert closed.
+        groups = {claim: {name: m for name, m in members[ANTHROPIC, claim].items()
+                          if not m.get("unknown") or blocker_deadline(name, family, now) <= now}
+                  for claim in claims if (ANTHROPIC, claim) in members}
+        entries = {claim: runway_entry((ANTHROPIC, claim), group, spent, base, now) for claim, group in groups.items()}
         if not entries:
             report[ANTHROPIC][family] = {"minutes_left": None, "next_reset": None, "rate_per_hour": None,
                                          "left_percent": None, "claim": None, "claims": {}, "accounts": usable,
@@ -2050,7 +2054,7 @@ def runway_report(now: float) -> dict:
         # Every family that spends the claim: 7d and 5h count every Claude request, 7d_oi Fable ones.
         families = [f for f, fc in CLAUDE_FAMILY_CLAIMS.items() if claim in fc]
         report[ANTHROPIC][family] = entries[claim] | {
-            "claim": claim, "claims": entries, "accounts": len(members[ANTHROPIC, claim]),
+            "claim": claim, "claims": entries, "accounts": len(groups[claim]),
             "devices": device_shares(now, {(ANTHROPIC, f) for f in families})}
     for (provider, limit), group in members.items():
         if provider == ANTHROPIC:

@@ -238,6 +238,19 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([low(120, True), low(149, True), low(None, True), low(160, True)], [True, True, True, False])
         self.assertFalse(low(50, True, reset=self.now + 600))
 
+    def test_an_account_that_cannot_serve_the_family_is_not_unknown(self):
+        self.set_util("a", "7d_oi", 0.5, self.now + 86400)
+        # b has no Fable reading and is blocked for Fable for a day.
+        self.state["accounts"]["b"]["blocks_by_family"] = {"fable": {"until": self.now + 86400, "reason": "rejected"}}
+        R.record_runway(self.now)
+        self.set_util("a", "7d_oi", 0.9)
+        R.record_runway(self.now + 1200)
+        oi = R.runway_report(self.now + 1200)["anthropic"]["fable"]["claims"]["7d_oi"]
+        self.assertEqual((oi["unknown_accounts"], oi["left_percent"], oi["minutes_left"]), (0, 10.0, 5))
+        with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                            STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
+            self.assertIn(("runway_low", "anthropic/fable"), R.webhook_alerts(self.now + 1200))
+
     async def test_status_reports_runway(self):
         R.record_runway(self.now)
         with patch.multiple(R, DEVICE_BY_KEY={"fake-key": "fixture"}, DEVICE_GRANTS={}, DEVICE_PIN_OVERRIDES={},

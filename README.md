@@ -1284,8 +1284,9 @@ among those that are not relieved (if every one is relieved, the soonest, with
 `claims`; a claim no usable account reports is left out.
 A usable account that has no reading for a claim yet (idle probes use Haiku,
 so an account Fable has not run on has no Fable reading) counts as a full
-allowance and as one of the claim's `unknown_accounts`; `runway_low` waits
-until the binding claim has none.
+allowance and as one of the claim's `unknown_accounts` if it can serve the family
+now (it is not blocked for it); a claim with unknown accounts does not open
+`runway_low`.
 Each `openai-siwc` provider has one entry per quota limit it reports (its weekly
 window, else its longest). `minutes_left` is the quota left divided by the burn
 rate over the last 30 minutes; it ignores resets, so compare it with
