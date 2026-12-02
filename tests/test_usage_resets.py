@@ -415,7 +415,7 @@ class ResetApiTests(Gateway):
         later = now + 86400
         full = {"utilization": 1, "reset": later}
         for type_, claims, blocks in (("5h", {"7d", "7d_oi"}, {"default", "fable"}),
-                                      ("weekly", {"5h", "7d_oi"}, set()),
+                                      ("weekly", {"5h", "7d_oi"}, {"fable"}),
                                       ("fable", {"5h", "7d"}, {"default"})):
             with self.subTest(type=type_):
                 self.state["accounts"]["a"] = {
@@ -433,6 +433,19 @@ class ResetApiTests(Gateway):
                 self.assertEqual(set(info["blocks_by_family"]), blocks)
                 self.assertEqual("util_5h" in info, "5h" in claims, "the legacy fields follow")
         await self.settle()
+
+    async def test_a_weekly_reset_lifts_the_fable_block_only_without_a_full_7d_oi_reading(self):
+        later = time.time() + 86400
+        self.state["accounts"]["a"] = {
+            "claims": {"7d": {"utilization": 1, "reset": later}, "7d_oi": {"utilization": 0.4, "reset": later}},
+            "blocks_by_family": {f: {"until": later, "reason": "rejected", "quota": True} for f in ("default", "fable")}}
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="weekly")
+        client = await self.unlocked()
+        r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+        self.assertEqual(r.status_code, 200)
+        await self.settle()
+        self.assertEqual(self.state["accounts"]["a"]["blocks_by_family"], {})
+        self.assertTrue(R.usable("a", "fable"))
 
     async def test_applying_a_codex_reset_refreshes_its_usage(self):
         R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="chatgpt", kind="openai-siwc", type_="weekly")

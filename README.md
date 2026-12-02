@@ -1332,7 +1332,9 @@ After you apply a reset in Claude or Codex settings, mark it applied. The
 gateway then re-reads the account instead of waiting for the next idle probe.
 For a Claude account it first forgets what the reset refilled: `5h` clears the
 5h reading, `weekly` the 7d reading and both families' quota blocks, `fable`
-the Fable 7d reading and the Fable block. Then it probes the account. Without
+the Fable 7d reading and the Fable block. A `weekly` reset keeps the Fable block
+while a Fable 7d reading is at or over its limit: if the weekly reset also
+refilled Fable, record a separate `fable` reset and mark it applied too. Then it probes the account. Without
 this a Fable block would last until the old reset, because idle probes use Haiku
 and routing sends no Fable request to a blocked account. If the reset was not
 really applied, the next request gets a 429 and the block comes back. For a
