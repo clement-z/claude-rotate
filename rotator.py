@@ -3908,7 +3908,9 @@ function quotas(name,p){const now=Date.now()/1000, q=p.quotas||{}, im=p.images;
   const empty=(label,text)=>`<div class="meter-row"><span class="muted">${esc(label)}</span><div class="meter"></div><span class="muted small">${esc(text)}</span></div>`;
   const ids=Object.keys(q), images=ids.filter(id=>/^image/.test(id));
   let rows=q.codex?wins(q.codex).map(w=>row('model',q.codex,w)).join(''):empty('–',im?'model · no figure yet: read every 5 min':'model · read only with an images login');
-  if(im)rows+=images.length?images.map(id=>wins(q[id]).map(w=>row('images',q[id],w)).join('')).join(''):empty('24h','images · no figure yet: comes with the next image');
+  // An images window shows only above 5% used; the badge says whether images work.
+  const busy=w=>!(w.resets_at&&w.resets_at<=now)&&w.used_percent>5;
+  if(im)rows+=images.map(id=>wins(q[id]).filter(busy).map(w=>row('images',q[id],w)).join('')).join('');
   rows+=ids.filter(id=>id!=='codex'&&!images.includes(id)).map(id=>wins(q[id]).map(w=>row(id,q[id],w)).join('')).join('');
   const dot=im?(['down','unavailable'].includes(im.state)?'crit':im.unsaved||im.usage_error||im.last_error?'warn':'good'):'';
   return `<div class="acct-head"><b>${esc(name)}</b><span class="badge">ChatGPT plan${plan?' '+esc(plan):''}</span>`
@@ -3986,7 +3988,8 @@ async function refreshQuotaRate(){
     const multiple=n=>n.toFixed(1)+'x';
     const value=(n,format)=>Number.isFinite(n)?esc(format(n)):'&ndash;';
     const none='<span class="muted small">Not enough data</span>';
-    const rows=data.summary.map(row=>{
+    // The images row only above 5% used, as on the OpenAI card.
+    const rows=data.summary.filter(row=>!/^images( |$)/.test(row.limit)||row.used_percent>5).map(row=>{
       const c=row.value_multiple;
       const iqr=Number.isFinite(c?.q1)&&Number.isFinite(c?.q3)?
         '<span class="sub">IQR '+esc(c.q1.toFixed(1)+'–'+multiple(c.q3))+'</span>':'';

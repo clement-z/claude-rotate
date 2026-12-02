@@ -139,7 +139,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
     {account:value,limit:value,used_percent:82,usd_per_percent:{median:29.41},
      subscription_window_usd:48,value_multiple:{median:11.34,q1:10.24,q3:14.59},
      output_tokens_per_percent:25000,usd_left:1571.1,time_left:{hours:12.5},samples:21},
-    {account:'OpenAI',limit:'images 24h',used_percent:0,usd_per_percent:null,output_tokens_per_percent:null,
+    {account:'OpenAI',limit:'codex 5h',used_percent:0,usd_per_percent:null,output_tokens_per_percent:null,
      usd_left:value,time_left:{stale:true},samples:0},
     {account:'other',limit:'7d',subscription_window_usd:20,value_multiple:null}
   ],fits:[{account:value,relative_quota_per_dollar:2.33,fable_value_multiple:19.63,other_value_multiple:45.77},
