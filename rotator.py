@@ -3670,6 +3670,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .wk text.lbl{fill:var(--ink);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
  .tip{position:absolute;z-index:1;pointer-events:none;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0008;border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;min-width:170px;max-width:calc(100% - 16px);display:none}
  .tip .row{display:flex;justify-content:space-between;gap:12px} .tip .v{color:var(--ink);font-weight:600}
+ #weekly :is(th,td:first-child){white-space:normal}
  .sentence{margin:0 0 4px;color:var(--ink2);overflow-wrap:anywhere}
  table{border-collapse:collapse;width:100%} th,td{padding:8px 10px;border-bottom:1px solid var(--grid);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
  th{color:var(--muted);font-weight:500;font-size:12px} td:first-child,th:first-child,.l{text-align:left} tr:last-child td{border-bottom:0}
@@ -3798,6 +3799,7 @@ function refreshApiKeyCosts(data){
 function tok(b){return (b.input_tokens||0)+(b.output_tokens||0)+(b.cache_write||0)}
 function sum(o,f){return Object.values(o||{}).reduce((a,b)=>a+(f(b)||0),0)}
 function when(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'})}
+function dayHour(ts){return new Date(ts*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric'})}
 function day(ts){return new Date(ts*1000).toLocaleDateString([],{month:'short',day:'numeric'})}
 function observed(ts){return new Date(ts*1000).toLocaleString([],{dateStyle:'medium',timeStyle:'long'})}
 function dur(s){return s<5400?Math.round(s/60)+' min':s<2*D?(s/H).toFixed(s<10*H?1:0)+' h':(s/D).toFixed(1)+' d'}
@@ -3980,7 +3982,7 @@ function oaiSentence(name,p){
 // The chart's lines in % of each provider's own weekly quota: Anthropic summed usage over summed
 // limit, then each openai-siwc provider's Codex weekly window from the quota history.
 function weeklyLines(){
-  const wk=ST.weekly||{}, pct=q=>[q[0],Math.min(100,q[1]/q[2]*100),q[2]-q[1]<=0.1];
+  const wk=ST.weekly||{}, pct=q=>[q[0],Math.min(100,q[1]/q[2]*100),q[2]-q[1]<=0.1,q[1],q[2]];  // the table also shows used and limit
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length) lines.push({key:'anthropic',label:'Anthropic',points,projection:(wk.projection||[]).filter(q=>q[2]>0).map(pct)});
@@ -3988,14 +3990,14 @@ function weeklyLines(){
   for(const [n,s] of oai) lines.push({key:'openai',label:oai.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
   return {wk,names,lines};
 }
-function weeklyAt(l,t){  // the projection interpolates; history takes the nearest sample within GAP
+function weeklyAt(l,t,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
   const p=l.projection;
   if(p.length>1&&t>p[0][0]){
-    for(let i=1;i<p.length;i++) if(t<=p[i][0]){const a=p[i-1],b=p[i]; return b[0]===a[0]?b[1]:a[1]+(b[1]-a[1])*(t-a[0])/(b[0]-a[0])}
+    for(let k=1;k<p.length;k++) if(t<=p[k][0]){const a=p[k-1],b=p[k]; return b[0]===a[0]?b[i]:a[i]+(b[i]-a[i])*(t-a[0])/(b[0]-a[0])}
     return null}
   let best=null;
   for(const q of l.points) if(Math.abs(q[0]-t)<=GAP&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
-  return best&&best[1];
+  return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 function weekly(){
@@ -4013,10 +4015,11 @@ function weekly(){
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   if(anth?.projection.length>1) for(let t=now+3*H;t<=x1;t+=3*H) times.add(t);  // hover stops along the projection
   WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
-  if(showTable){
-    let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`).join('')+'</tr>';
-    for(let t=Math.ceil(x0/(6*H))*6*H;t<=x1;t+=6*H)
-      h+=`<tr><td>${esc(expiry(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>`<td>${pctText(weeklyAt(l,t))}</td>`).join('')+'</tr>';
+  if(showTable){  // all the history the server keeps, whatever the chart shows; Anthropic also in absolute terms
+    const cells=(l,t)=>`<td>${pctText(weeklyAt(l,t))}</td>`+(l===anth?`<td>${pctText(weeklyAt(l,t,3))} of ${pctText(weeklyAt(l,t,4))}</td>`:'');
+    let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`+(l===anth?'<th>Anthropic used</th>':'')).join('')+'</tr>';
+    for(let t=Math.ceil(Math.min(...lines.map(l=>l.points[0][0]))/(6*H))*6*H;t<=Math.max(now,end);t+=6*H)
+      h+=`<tr><td>${esc(dayHour(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>cells(l,t)).join('')+'</tr>';
     return text+h+'</table>'}
   let bands='', from=null;
   const band=(a,b)=>{a=Math.max(a,x0); b=Math.min(b,x1);
