@@ -60,9 +60,12 @@ class RecordTests(Files):
 
     def test_invalid_records_are_skipped(self):
         good, bad = record(), record(rid="000000000000", type_="monthly")
-        self.path.write_text(json.dumps({"version": 1, "resets": [good, bad]}))
+        unapplied = record(rid="000000000001", status="applied", applied_at=None)
+        self.path.write_text(json.dumps({"version": 1, "resets": [good, bad, unapplied]}))
         with redirect_stderr(io.StringIO()):
             self.assertEqual(R.load_usage_resets(), {good["id"]: good})
+        R.USAGE_RESETS.update(R.load_usage_resets())
+        R.usage_resets_view(time.time())  # a hand-edited file cannot break /rotate/status
 
     def test_a_failed_write_goes_through_storage_error(self):
         R.USAGE_RESETS["a1b2c3d4e5f6"] = record()

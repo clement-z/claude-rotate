@@ -1779,7 +1779,8 @@ def valid_reset(rec) -> bool:
                 and isinstance(rec.get("target"), str) and rec.get("kind") in RESET_KINDS
                 and rec.get("type") in RESET_TYPES and rec.get("status") in RESET_STATUSES
                 and providers.number(rec.get("expires_at")) and providers.number(rec.get("created_at"))
-                and (rec.get("applied_at") is None or providers.number(rec["applied_at"]))
+                and (providers.number(rec.get("applied_at")) if rec.get("status") == "applied"
+                     else rec.get("applied_at") is None or providers.number(rec["applied_at"]))
                 and (rec.get("note") is None or (isinstance(rec["note"], str) and len(rec["note"]) <= RESET_NOTE_MAX))
                 and isinstance(rec.get("reminders_sent"), list)
                 and all(type(m) is int and m >= 0 for m in rec["reminders_sent"]))
