@@ -3719,16 +3719,6 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
-<section class="card"><h2>Usage resets <span class="muted" style="font-weight:400">banked resets recorded by hand &middot; reminders before they expire</span></h2>
- <table id="resets" class="cards"></table>
- <div id="reset-form"><select id="reset-target" aria-label="Account or provider"></select>
-  <select id="reset-type" aria-label="Type"><option value="5h">5h</option><option value="weekly">weekly</option><option value="fable">Fable</option></select>
-  <input id="reset-expires" type="datetime-local" aria-label="Expires (local time)"><input id="reset-note" maxlength="200" placeholder="Note (optional)" aria-label="Note">
-  <button class="linkbtn primary" id="reset-add">Add reset</button></div>
- <div class="small" id="reset-error" role="alert" style="color:var(--crit)"></div>
- <div class="small" id="reset-warning" style="color:var(--warn)"></div>
- <p class="muted small" id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</p>
-</section>
 <section class="card"><h2>Weekly quota, all accounts <span class="muted" style="font-weight:400">summed weekly usage &middot; 14 days + 7.5-day projection</span>
  <span class="legend"><span><span class="key" style="border-color:var(--s1)"></span>Usage</span><span><span class="key" style="border-color:var(--s2)"></span>Limit</span>
  <span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span><span><span class="key band"></span>&#9940; Every account at its limit</span></span>
@@ -3753,6 +3743,16 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  <div class="card"><h2>By account, 24 h</h2><table id="by-account"></table><h2 style="margin-top:20px">Recent switches</h2><div class="timeline" id="events"></div></div>
 </section>
 <p class="muted small">Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.</p>
+<section class="card"><h2>Usage resets <span class="muted" style="font-weight:400">banked resets recorded by hand &middot; reminders before they expire</span></h2>
+ <table id="resets" class="cards"></table>
+ <div id="reset-form"><select id="reset-target" aria-label="Account or provider"></select>
+  <select id="reset-type" aria-label="Type"><option value="5h">5h</option><option value="weekly">weekly</option><option value="fable">Fable</option></select>
+  <input id="reset-expires" type="datetime-local" aria-label="Expires (local time)"><input id="reset-note" maxlength="200" placeholder="Note (optional)" aria-label="Note">
+  <button class="linkbtn primary" id="reset-add">Add reset</button></div>
+ <div class="small" id="reset-error" role="alert" style="color:var(--crit)"></div>
+ <div class="small" id="reset-warning" style="color:var(--warn)"></div>
+ <p class="muted small" id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</p>
+</section>
 </main>
 <dialog id="confirm"><div id="cf-text"></div><div class="small" id="cf-err" style="color:var(--crit)"></div>
  <div class="acts"><button class="linkbtn" id="cf-no">Cancel</button><button class="linkbtn primary" id="cf-yes">Switch</button></div></dialog>

@@ -19,6 +19,9 @@ def main():
     assert "Fable-only use of the Fable allowance" in panel and "to show its value" in panel
     assert re.search(r'<div id="weekly"[^>]*>[^<]*</div>\s*<div class="tip" id="tip">', panel), \
         "the tooltip must be outside the chart so its taps do not reach the chart"
+    main_html = panel.split("<main>", 1)[1].split("</main>", 1)[0]
+    tail = main_html.split("<h2>Usage resets", 1)[1]
+    assert "<section" not in tail and not re.search(r'class="card[" ]', tail), "Usage resets is the last card in main"
     node = shutil.which("node")
     if not node:
         # CI sets this so the JavaScript checks cannot pass as a skip.
