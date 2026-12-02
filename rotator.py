@@ -2840,7 +2840,8 @@ async def rotate_device_pin(request: Request):
 
 def panel_allowed(request: Request) -> bool:
     # Tailscale Serve sets Tailscale-User-Login for tailnet users and strips client
-    # copies; startup enforces a loopback bind, so only Serve (or a local process) can add it.
+    # copies, but the header is trusted from any loopback client (an SSH tunnel or cloudflared
+    # passes a client-sent one through): panel_tailnet is safe only with Serve alone in front (CR-028).
     # The panel runs the Claude accounts, so a key needs that grant to open it.
     device = device_from_request(request)
     return ((PANEL_TAILNET and bool(request.headers.get("tailscale-user-login")))
