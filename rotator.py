@@ -2158,6 +2158,9 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
         last, last_reset = used, max(reset or 0, last_reset)
         if seen >= now - 86400:
             day.append((seen, used, spent))
+    if points:  # idle time since the last reading counts, at 0 after a reset that passed since
+        tail = [(last_reset, 0.0), (now, 0.0)] if points[-1][0] < last_reset <= now else [(now, last)]
+        day += [(t, u, spent) for t, u in tail if t >= now - 86400]
     span = sum(b[0] - a[0] for a, b in zip(day, day[1:]) if a[1] < 100)
     if span < 3600:
         out["note"] = "not enough history with quota left yet to measure a rate"

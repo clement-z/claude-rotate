@@ -214,6 +214,14 @@ check("time spent at 100% is left out of the rate: 5 points/h, not 50 over 24 h"
       out["projection"] == [[t0, 100], [t0, 100], [t0 + 5 * H, 100], [t0 + 5 * H, 0], [t0 + 25 * H, 100],
                             [t0 + 173 * H, 100], [t0 + 173 * H, 0], [t0 + 180 * H, 35]]
       and out["eta"] == t0)
+session = [[t0 - 24 * H + k * 300, 10 + k, t0 + 50 * H, "inference"] for k in range(13)]  # 12 points in 1 h, idle 23 h since
+out = R.codex_projection(session, t0, 10080)
+check("idle time since the last reading counts as time with quota left: 12 points over 24 h, no run-out before the reset",
+      out["projection"][:2] == [[t0, 22], [t0 + 50 * H, 47]] and out["eta"] is None)
+spent_out = [[t0 - 24 * H + k * H, 50 + 5 * k, t0 - 10 * H, "usage"] for k in range(11)]  # at 100% 14 h ago, reset 10 h ago
+out = R.codex_projection(spent_out, t0, 10080)
+check("after a reset that passed with no reading since, idle time counts at 0: 50 points over 20 h with quota left",
+      out["projection"][:2] == [[t0, 0], [t0 + 40 * H, 100]] and out["eta"] == t0 + 40 * H)
 
 R.HISTORY_PATH = tmp / "usage_history.json"
 R.HISTORY = [{"ts": now - 15 * 86400, "accounts": {"a": [0.1, old_a]}}]
