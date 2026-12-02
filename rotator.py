@@ -306,7 +306,8 @@ class RequestAdmission:
         admin = (scope.get("method"), scope.get("path")) in {
             ("GET", "/rotate/status"), ("GET", "/rotate/stats"), ("GET", "/rotate/panel"),
             ("GET", "/rotate/quota-history"), ("GET", "/rotate/quota-rate"), ("GET", "/rotate/ratelimits"),
-            ("POST", "/rotate/switch"), ("POST", "/rotate/device-pin")}
+            ("POST", "/rotate/switch"), ("POST", "/rotate/device-pin"), ("POST", "/rotate/unlock"),
+            ("POST", "/rotate/resets"), ("POST", "/rotate/resets/applied"), ("POST", "/rotate/resets/delete")}
         if scope["type"] != "http" or not self.limit or admin:
             return await self.app(scope, receive, send)
         # One event loop, with no await between the check and increment.

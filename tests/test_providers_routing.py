@@ -7,6 +7,7 @@ process. The file builds its own config before importing rotator.
   python3 tests/test_providers_routing.py
 """
 import asyncio
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -639,12 +640,22 @@ async def device_pins(c):
               and (closed.status_code, closed.json()["reason"]) == (403, "no_pin") and not R.DEVICE_PIN_OVERRIDES)
         gate = R.RequestAdmission(R.app, limit=1)
         gate.active = 1
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gate), base_url="http://proxy") as gated:
-            r = await gated.post("/rotate/device-pin", json=auto,
-                                 headers={"authorization": f"Bearer {KEY['claude']}"} | unlock("device:claude"))
+        salt = b"fake-salt-16-byt"
+        real_pin = (1000, salt, hashlib.pbkdf2_hmac("sha256", b"246810", salt, 1000))
+        claude_auth = {"authorization": f"Bearer {KEY['claude']}"}
+        with patch.object(R, "PANEL_PIN", real_pin):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gate), base_url="http://proxy",
+                                         headers=claude_auth) as gated:
+                unlocked = await gated.post("/rotate/unlock", json={"pin": "246810"})
+                r = await gated.post("/rotate/device-pin", json=auto)
+                resets = [await gated.post("/rotate/resets", json={"target": "unknown"}),
+                          await gated.post("/rotate/resets/applied", json={"id": "000000000000", "confirm": True}),
+                          await gated.post("/rotate/resets/delete", json={"id": "000000000000", "confirm": True})]
         check("Auto until restart has a runtime source and works at full proxy admission",
-              r.status_code == 200 and r.json() == {"device": "claude", "account_pin": None, "source": "runtime"}
-              and gate.active == 1)
+              unlocked.status_code == 200 and r.status_code == 200
+              and r.json() == {"device": "claude", "account_pin": None, "source": "runtime"} and gate.active == 1)
+        check("the usage reset writes pass full proxy admission",
+              [response.status_code for response in resets] == [400, 404, 404])
         status = (await ask(c, "/rotate/status", "claude")).json()
         check("status shows runtime Auto in place of a configured pin",
               status["device_pins"]["claude"] == {"account_pin": None, "source": "runtime"})
