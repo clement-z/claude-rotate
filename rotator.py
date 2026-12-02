@@ -2520,10 +2520,13 @@ class PinThrottle:
 
     def failed(self, identity: str, now: float) -> str | None:
         """Count a wrong code; returns the scope of a lockout it starts: the identity or "all"."""
-        for times in (self.recent, self.failures.setdefault(identity, deque())):
-            times.append(now)
+        self.recent.append(now)
+        self.failures.setdefault(identity, deque()).append(now)
+        for times in (self.recent, *self.failures.values()):
             while times and times[0] <= now - PIN_WINDOW_S:
                 times.popleft()
+        for name in [name for name, times in self.failures.items() if not times]:
+            del self.failures[name]
         for name, until in list(self.locked.items()):
             if until <= now:
                 del self.locked[name]

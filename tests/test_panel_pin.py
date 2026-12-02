@@ -191,6 +191,11 @@ class UnlockTests(Gateway):
             self.assertIsNone(throttle.failed("device:laptop", now - 901))
         self.assertIsNone(throttle.failed("device:laptop", now))
         self.assertEqual(throttle.locked_until("device:laptop", now), 0)
+        throttle = R.PinThrottle()
+        throttle.failed("device:desk", now - 901)
+        throttle.failed("tailnet:bob@example.com", now)
+        self.assertEqual(set(throttle.failures), {"tailnet:bob@example.com"}, "stale identities are pruned")
+        self.assertEqual(len(throttle.recent), 1)
 
     async def test_unlock_refusals(self):
         laptop = self.client()
