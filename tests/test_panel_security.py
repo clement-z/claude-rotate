@@ -170,20 +170,23 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(!elements['quota-rate-empty'].hidden&&!elements['quota-rate-fits'].innerHTML);
   assert.equal(elements['quota-rate-empty'].textContent,'Not enough data');
   const chartHTML=()=>elements.weekly.innerHTML;
-  assert(chartHTML().includes('class="limit-band"')&&chartHTML().includes('fill="url(#wk-hatch)"'),'every-account-at-limit band is a grey hatch');
-  assert(chartHTML().includes('<pattern id="wk-hatch"')&&!/limit-band[^>]*var\(--crit\)/.test(chartHTML()));
+  assert(chartHTML().includes('class="limit-band anthropic"')&&chartHTML().includes('fill="url(#wk-hatch-anthropic)"'),'every-account-at-limit band is a red hatch');
+  assert(/<pattern id="wk-hatch-anthropic"[^>]*rotate\(45\)"><rect[^>]*fill="var\(--anthropic\)"/.test(chartHTML())&&!/limit-band[^>]*var\(--crit\)/.test(chartHTML()));
   const lines=key=>(chartHTML().match(new RegExp('class="line '+key+'"[^>]*stroke="var\\(--'+key+'\\)"','g'))||[]).length;
   assert.equal(lines('anthropic'),1,'one red Anthropic line');
   assert.equal(lines('openai'),2,'one blue line per openai-siwc provider with Codex weekly history');
   assert(chartHTML().includes('class="proj anthropic"')&&chartHTML().includes('stroke-dasharray'),'dashed Anthropic projection');
   assert(!chartHTML().includes('class="proj openai"'),'OpenAI has history only');
   assert(chartHTML().includes('class="now-line"')&&chartHTML().includes('>now</text>'));
-  assert(chartHTML().includes('>Anthropic 10%</text>'),'Anthropic direct label at now');
-  assert(chartHTML().includes(context.esc(value)+' 40%</text>'),'several OpenAI providers are labeled by name');
+  const label=v=>new RegExp('<text class="lbl"[^>]*>'+v+'%</text>').test(chartHTML());
+  const legend=()=>chartHTML().split('<div class="legend">')[1]?.split('</div>')[0]||'';
+  assert(label(10),'Anthropic direct label at now');
+  assert(label(40)&&legend().includes('></span>'+context.esc(value)+'</span>')&&legend().includes('></span>'+context.esc(value+'-bare')+'</span>'),
+    'several OpenAI providers are named in the legend');
   assert(chartHTML().includes('Anthropic: at the current rate (5% of a weekly quota per day)'),'Anthropic sentence');
   assert(chartHTML().includes(context.esc(value)+': 40% of the weekly quota used, resets '),'OpenAI sentence from the Codex weekly window');
   assert(chartHTML().includes(context.esc(value+'-bare')+': no weekly quota figure yet'));
-  const yLabels=chartHTML().match(/>\d+%<\/text>/g);
+  const yLabels=chartHTML().match(/<text x="[^"]*" y="[^"]*" text-anchor="end">\d+%<\/text>/g).map(t=>t.slice(t.indexOf('>')));
   assert.deepEqual(yLabels,['>0%</text>','>50%</text>','>100%</text>'],'y grid at 0, 50 and 100 only');
   const dates=(chartHTML().match(/class="date"/g)||[]).length;
   assert(dates>=2&&dates<=5,'a few date labels, not one per day: '+dates);
@@ -299,20 +302,71 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   quotaHistory.as_of+=60;
   await timers.get(60000)();
   assert.equal(lines('openai'),1);
-  assert(chartHTML().includes(context.esc(value)+' 40%</text>'),'with several providers configured the line keeps its name');
+  assert(legend().includes('></span>'+context.esc(value)+'</span>'),'with several providers configured the line keeps its name');
   const bare=status.providers[value+'-bare'];
   delete status.providers[value+'-bare'];
   await timers.get(10000)();
-  assert(chartHTML().includes('>OpenAI 40%</text>'),'a single OpenAI provider is labeled OpenAI');
+  assert(legend().includes('></span>OpenAI</span>')&&label(40),'a single OpenAI provider is labeled OpenAI');
   status.providers[value+'-bare']=bare;
   await timers.get(10000)();
   const codexWeek=status.providers[value].quotas.codex.secondary, resetsAt=codexWeek.resets_at;
   codexWeek.resets_at=receipt-60;
   await timers.get(10000)();
-  assert(chartHTML().includes('>'+context.esc(value)+'</text>')&&!chartHTML().includes(context.esc(value)+' 40%</text>'),
+  assert(legend().includes('></span>'+context.esc(value)+'</span>')&&!label(40),
     'a weekly window that passed with no new reading drops the stale percentage from the end label');
   codexWeek.resets_at=resetsAt;
   await timers.get(10000)();
+  // An OpenAI projection: dashed blue, hatched blue while at 100%, in the sentence when it runs out before the reset.
+  const codexSeries=quotaHistory.providers[value].find(s=>s.limit==='codex'&&s.minutes===10080);
+  Object.assign(codexSeries,{projection:[[now,40],[now+D,100],[now+2*D,100],[now+2*D,0],[now+3*D,30]],eta:now+D,note:null});
+  codexWeek.resets_at=now+2*D;
+  elements.weekly.clientWidth=336;
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
+  const svg=()=>chartHTML().slice(chartHTML().indexOf('<svg'),chartHTML().indexOf('</svg>'));
+  assert.equal((svg().match(/class="proj openai" [^>]*stroke="var\(--openai\)"[^>]*stroke-dasharray/g)||[]).length,1,'a dashed blue projection for the provider that has one');
+  assert(/<pattern id="wk-hatch-openai"[^>]*rotate\(135\)"><rect[^>]*fill="var\(--openai\)"/.test(svg()),'the OpenAI hatch is blue at 135 degrees');
+  const bands=key=>[...svg().matchAll(new RegExp('class="limit-band '+key+'" x="([\\d.]+)" y="[\\d.]+" width="([\\d.]+)"[^>]*fill="url\\(#wk-hatch-'+key+'\\)"','g'))].map(m=>[+m[1],+m[1]+ +m[2]]);
+  assert(bands('anthropic').some(([a])=>a>nowX()),'red hatch in projected time while every Claude account is at its limit');
+  assert(bands('openai').some(([a,b])=>a>nowX()&&b>a),'blue hatch in projected time while OpenAI is at 100%');
+  const texts=[...svg().matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m=>m[1]);
+  assert(texts.every(t=>!t.includes('Anthropic')&&!t.includes('OpenAI')&&!t.includes(context.esc(value))),'no provider name inside the plot: '+texts);
+  for(const k of ['></span>Anthropic</span>','></span>'+context.esc(value)+'</span>','key dash','>Projected</span>',
+                  'class="key band anthropic"','class="key band openai"'])
+    assert(legend().includes(k),'legend entry '+k);
+  assert(chartHTML().includes(context.esc(value)+': 40% of the weekly quota used, at the current rate runs out at <b>'+context.esc(context.when(now+D))+'</b>, resets '),
+    'the OpenAI sentence gives the run-out time before the reset');
+  const geometry=()=>{
+    const W=+svg().match(/<svg width="(\d+)"/)[1], Hh=+svg().match(/height="(\d+)"/)[1];
+    const dots=[...svg().matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="4"/g)].map(m=>[+m[1],+m[2]]);
+    const lbls=[...svg().matchAll(/<text class="lbl" x="([\d.]+)" y="([\d.]+)" text-anchor="(\w+)">([^<]*)</g)].map(m=>{
+      const w=m[4].length*7, x=m[3]==='end'?+m[1]-w:+m[1]; return {x0:x,x1:x+w,y0:+m[2]-11,y1:+m[2]+2,anchor:m[3]}});
+    return {W,Hh,dots,lbls}};
+  let {W,Hh,dots,lbls}=geometry();
+  assert.equal(lbls.length,dots.length,'every end dot has its percentage');
+  lbls.forEach((b,i)=>{const [cx,cy]=dots[i];
+    assert(b.anchor==='start'&&b.x0>cx&&(b.y0>cy||cy>Hh-26-18&&b.y1<cy),'label right of its dot, below it unless that leaves the plot');
+    assert(b.x0>=40&&b.x1<=W-8&&b.y0>=24&&b.y1<=Hh-26+2,'label inside the plot at 390 px')});
+  tap(scroll(),touch(nowX()+40));
+  assert(tip.children[0].textContent.endsWith(' · projected')&&/^\d+%$/.test(row(value)),'the tooltip shows the OpenAI projection after now');
+  tip.onclick();
+  vm.runInContext('showTable=true',context);
+  await timers.get(10000)();
+  assert(/ \(projected\)<\/td><td>–<\/td><td>–<\/td><td>\d+%<\/td><\/tr>/.test(chartHTML()),'the table shows OpenAI projected values after now');
+  vm.runInContext('showTable=false',context);
+  await timers.get(10000)();
+  codexSeries.points.at(-1)[1]=12;  // OpenAI ends next to Anthropic's 10%
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
+  ({lbls}=geometry());
+  assert(lbls.length===2&&lbls.every((a,i)=>lbls.every((b,j)=>i===j||a.x1<=b.x0||b.x1<=a.x0||a.y1<=b.y0||b.y1<=a.y0)),
+    'two close labels do not overlap');
+  codexSeries.points.at(-1)[1]=40;
+  for(const k of ['projection','eta','note']) delete codexSeries[k];
+  codexWeek.resets_at=resetsAt;
+  elements.weekly.clientWidth=360;
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
   assert(!html(elements.oai).includes('<svg'),'the OpenAI cards keep only their meters');
 
   assert(elements.devices.innerHTML.includes('removed'),'removed device not listed');

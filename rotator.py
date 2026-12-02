@@ -3723,7 +3723,9 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .claim-meter .meter-row>span{overflow-wrap:anywhere}
  .legend{display:flex;gap:4px 16px;flex-wrap:wrap;font-size:12px;color:var(--ink2);margin:8px 0}
  .key{display:inline-block;width:16px;border-top:2px solid;vertical-align:4px;margin-right:6px}
- .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px;background:repeating-linear-gradient(45deg,var(--muted) 0 2px,transparent 2px 5px)}
+ .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px}
+ .key.band.anthropic{background:repeating-linear-gradient(135deg,var(--anthropic) 0 1.5px,transparent 1.5px 5px)}
+ .key.band.openai{background:repeating-linear-gradient(45deg,var(--openai) 0 1.5px,transparent 1.5px 5px)}
  .wk svg{display:block;touch-action:pan-y} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
  .wk text.lbl{fill:var(--ink);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
  .tip{position:absolute;z-index:1;pointer-events:none;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0008;border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;min-width:170px;max-width:calc(100% - 16px);display:none}
@@ -4032,20 +4034,31 @@ function billing(b, providers){
 const GAP=2*H;  // a sample farther than this from a time does not stand for it
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
-function oaiSentence(name,p){
+function oaiSentence(name,p,eta){
   const w=codexWeek(p.quotas), past=weekPassed(w);
   if(!w) return `${esc(name)}: no weekly quota figure yet.`;
   return `${esc(name)}: ${past?0:Math.round(w.used_percent||0)}% of the weekly quota used, `
+    +(!past&&eta>Date.now()/1000+60&&eta<w.resets_at?`at the current rate runs out at <b>${esc(when(eta))}</b>, `:'')
     +(past?'the window has reset since the last reading.':w.resets_at?'resets '+esc(when(w.resets_at))+'.':'reset time unknown.')}
+// [from,to] stretches at the limit, from [t, at the limit, reset]: each reading at it holds until the next reading or its reset
+function atLimit(pts){
+  const out=[];
+  pts.forEach((q,i)=>{const b=Math.min(pts[i+1]?.[0]??q[0],q[2]??Infinity);
+    if(!q[1]||b<=q[0]) return;
+    if(out.at(-1)?.[1]===q[0]) out.at(-1)[1]=b; else out.push([q[0],b])});
+  return out}
 // The chart's lines in % of each provider's own weekly quota: Anthropic summed usage over summed
 // limit, then each openai-siwc provider's Codex weekly window from the quota history.
 function weeklyLines(){
   const wk=ST.weekly||{}, pct=q=>[q[0],Math.min(100,q[1]/q[2]*100),q[2]-q[1]<=0.1,q[1],q[2]];  // the table also shows used and limit
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
-  if(points.length) lines.push({key:'anthropic',label:'Anthropic',points,projection:(wk.projection||[]).filter(q=>q[2]>0).map(pct)});
+  if(points.length){const projection=(wk.projection||[]).filter(q=>q[2]>0).map(pct);
+    lines.push({key:'anthropic',label:'Anthropic',points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
-  for(const [n,s] of oai) lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
+  for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]);
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,
+      limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
 function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
@@ -4061,19 +4074,20 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
-  let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n])}</div>`).join('');
+  let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n)?.eta)}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
   // Fit the container: a week back plus the projection, or three days each way on a phone.
   const W=$('weekly').clientWidth||600, narrow=W<600, Hh=narrow?200:260, L=40, R=narrow?8:12, T=24, B=26;
-  const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, end=anth?.projection.length?anth.projection.at(-1)[0]:now;
+  const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, projected=lines.filter(l=>l.projection.length>1),
+    end=Math.max(now,...projected.map(l=>l.projection.at(-1)[0]));
   const x0=now-(narrow?3:7)*D, x1=Math.max(now+1,Math.min(end,now+(narrow?3:7.5)*D));
   const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=v=>T+(100-v)*(Hh-T-B)/100, f=n=>n.toFixed(1);
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
-  if(anth?.projection.length>1) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
+  if(projected.length) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
   WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
   if(showTable){  // all the history the server keeps, whatever the chart shows; Anthropic also in absolute terms
     const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
@@ -4082,15 +4096,14 @@ function weekly(){
     for(let t=Math.ceil(Math.min(...lines.map(l=>l.points[0][0]))/(6*H))*6*H;t<=Math.max(now,end);t+=6*H)
       h+=`<tr><td>${esc(dayHour(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>cells(l,t)).join('')+'</tr>';
     return text+h+'</table>'}
-  let bands='', from=null;
-  const band=(a,b)=>{a=Math.max(a,x0); b=Math.min(b,x1);
-    return a<b?`<rect class="limit-band" x="${f(X(a))}" y="${T}" width="${f(X(b)-X(a))}" height="${Hh-T-B}" fill="url(#wk-hatch)"/>`:''};
-  if(anth){const all=anth.points.concat(anth.projection.slice(1));  // every Anthropic account at its weekly limit
-    for(const q of all){if(q[2]&&from==null) from=q[0]; else if(!q[2]&&from!=null){bands+=band(from,q[0]); from=null}}
-    if(from!=null) bands+=band(from,all.at(-1)[0])}
+  // Hatched while every Anthropic account is at its weekly limit (red, 45°) or an OpenAI provider at 100% (blue, 135°).
+  const band=(key,[a,b])=>{a=Math.max(a,x0); b=Math.min(b,x1);
+    return a<b?`<rect class="limit-band ${key}" x="${f(X(a))}" y="${T}" width="${f(X(b)-X(a))}" height="${Hh-T-B}" fill="url(#wk-hatch-${key})"/>`:''};
+  const bands=lines.flatMap(l=>l.limited.map(r=>band(l.key,r))).join(''), hatched=k=>bands.includes(`limit-band ${k}"`);
+  const pattern=(key,angle)=>`<pattern id="wk-hatch-${key}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(${angle})"><rect width="1.5" height="6" fill="var(--${key})" opacity=".55"/></pattern>`;
   let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota">`
     +`<defs><clipPath id="wk-clip"><rect x="${L}" y="0" width="${W-L-R}" height="${Hh}"/></clipPath>`
-    +`<pattern id="wk-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="var(--muted)" opacity=".6"/></pattern></defs>`
+    +pattern('anthropic',45)+pattern('openai',135)+'</defs>'
     +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
   for(const v of [0,50,100]) s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(${v?'--grid':'--axis'})"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}%</text>`;
   // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
@@ -4111,18 +4124,24 @@ function weekly(){
     if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
   s+='</g>';
-  // Direct labels at each line's latest value; one that would overlap a kept label is left to the legend and tooltip.
+  // The latest value next to each line's end dot, bottom-right so it clears the line coming in from the left;
+  // top-right at the bottom of the plot, left at its right edge, moved a line away from a label it would overlap.
+  // The legend names the lines. A weekly window that passed since its last reading shows no stale value.
   const kept=[];
   for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
-    const x=X(q[0]), y=Y(q[1]), ly=y-10<T+8?y+18:y-10, label=l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas))?l.label:`${l.label} ${Math.round(q[1])}%`, left=x-8-label.length*7>L;
+    const x=X(q[0]), y=Y(q[1]), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
-    if(kept.some(k=>Math.abs(k.y-ly)<14&&Math.abs(k.x-x)<150)) continue;
-    kept.push({x,y:ly});
-    s+=`<text class="lbl" x="${f(left?x-8:x+8)}" y="${f(ly)}" text-anchor="${left?'end':'start'}">${esc(label)}</text>`}
+    if(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas))) continue;
+    const lx=right?x+6:x-6-w;
+    let ly=y+16>Hh-B?y-8:y+16;
+    for(const k of kept) if(lx<k.x+k.w&&k.x<lx+w&&Math.abs(k.y-ly)<14) ly=k.y+14>Hh-B?k.y-14:k.y+14;
+    kept.push({x:lx,y:ly,w});
+    s+=`<text class="lbl" x="${f(right?lx:x-6)}" y="${f(ly)}" text-anchor="${right?'start':'end'}">${label}</text>`}
   s+=`<line class="crosshair" x1="0" x2="0" y1="${T}" y2="${Hh-B}" stroke="var(--ink)" opacity="0"/></svg>`;
-  const keys=lines.length>1?lines.map(l=>`<span><span class="key" style="border-color:var(--${l.key})"></span>${esc(l.label)}</span>`):[];
-  if(anth?.projection.length>1) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');
-  if(bands) keys.push('<span><span class="key band"></span>Every Anthropic account at its limit</span>');
+  const keys=lines.map(l=>`<span><span class="key" style="border-color:var(--${l.key})"></span>${esc(l.label)}</span>`);
+  if(projected.length) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');
+  if(hatched('anthropic')) keys.push('<span><span class="key band anthropic"></span>Every Anthropic account at its limit</span>');
+  if(hatched('openai')) keys.push(`<span><span class="key band openai"></span>${names.length>1?'An OpenAI provider':'OpenAI'} at 100%</span>`);
   return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')+`<div class="wk" id="wk-plot">${s}</div>`}
 function sentence(p,now){
   const rate=p.rate_per_day==null?'':`at the current rate (${p.rate_per_day}% of a weekly quota per day), `;
