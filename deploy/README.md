@@ -555,7 +555,10 @@ config. Panel device-pin overrides clear on every restart.
 From the release with usage resets, every panel write needs the panel PIN code.
 After upgrading, run `sudo claude-rotate-admin set-panel-pin`, or the panel's
 switch and device-pin buttons stop working: they answer that a PIN code must be
-set first. The admin commands that edit config are unaffected.
+set first. The admin commands that edit config are unaffected. Usage reset
+reminders go out as the `reset_expiring` webhook event: if `alerts.webhook.events`
+lists events explicitly, add `reset_expiring` to it, or no reminder is sent. The
+panel and `add-reset` warn when reminders have nowhere to go.
 
 For a manual promotion or a rollback to a kept release, as root, stop the
 service, then replace the root-owned `current` symlink atomically on the same

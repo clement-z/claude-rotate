@@ -324,6 +324,17 @@ class ResetApiTests(Gateway):
         r = await self.add(client, target="chatgpt", type="weekly")
         self.assertEqual((r.status_code, r.json()["reset"]["kind"]), (200, "openai-siwc"))
 
+    async def test_status_and_add_say_whether_reminders_can_be_delivered(self):
+        client = await self.unlocked()
+        hook = {"url": "https://hooks.example.test/fake", "format": "ntfy"}
+        for alerts, enabled in (({}, False), ({"webhook": hook}, True),
+                                ({"webhook": hook | {"events": ["auth_failed"]}}, False),
+                                ({"webhook": hook | {"events": ["reset_expiring"]}}, True)):
+            with self.subTest(alerts=alerts), patch.object(R, "ALERT_CFG", {"missing_quota_headers_after": 5} | alerts):
+                status = (await client.get("/rotate/status")).json()
+                self.assertIs(status["reset_reminders_enabled"], enabled)
+                self.assertIs((await self.add(client)).json()["reset_reminders_enabled"], enabled)
+
     async def test_add_validation(self):
         client = await self.unlocked()
         now = time.time()

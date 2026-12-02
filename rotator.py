@@ -1879,6 +1879,12 @@ def usage_resets_view(now: float) -> list:
     return [reset_view(rec, now) for rec in pending + ended]
 
 
+def reset_reminders_enabled() -> bool:
+    """Whether reset_expiring messages have somewhere to go."""
+    webhook = ALERT_CFG.get("webhook")
+    return bool(webhook) and "reset_expiring" in webhook.get("events", WEBHOOK_EVENTS)
+
+
 def reset_targets() -> dict:
     """What a reset can belong to: a Claude account, or an openai-siwc provider (Codex)."""
     targets = {name: "claude" for name in ACCOUNTS}
@@ -2412,6 +2418,7 @@ async def rotate_status(request: Request):
         "runway": runway_report(now),
         "usage_resets": usage_resets_view(now),
         "panel_pin_configured": PANEL_PIN is not None,
+        "reset_reminders_enabled": reset_reminders_enabled(),
         "reset_targets": reset_targets(),
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
@@ -2691,7 +2698,7 @@ async def rotate_add_reset(request: Request):
     save_usage_resets()
     audit_admin({"admin": "usage_reset_added", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "expires_at": expires})
-    return reset_saved({"reset": reset_view(rec, now)})
+    return reset_saved({"reset": reset_view(rec, now), "reset_reminders_enabled": reset_reminders_enabled()})
 
 
 async def confirmed_reset(request: Request) -> tuple[dict | None, JSONResponse | None]:
@@ -3712,6 +3719,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   <input id="reset-expires" type="datetime-local" aria-label="Expires (local time)"><input id="reset-note" maxlength="200" placeholder="Note (optional)" aria-label="Note">
   <button class="linkbtn primary" id="reset-add">Add reset</button></div>
  <div class="small" id="reset-error" role="alert" style="color:var(--crit)"></div>
+ <div class="small" id="reset-warning" style="color:var(--warn)"></div>
  <p class="muted small" id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</p>
 </section>
 <section class="card"><h2>Weekly quota, all accounts <span class="muted" style="font-weight:400">summed weekly usage &middot; 14 days + 7.5-day projection</span>
@@ -4177,6 +4185,8 @@ function renderResets(st){
   const targets=Object.entries(st.reset_targets||{}), select=$('reset-target'), keep=select.value;
   const options=targets.map(([n,k])=>`<option value="${esc(n)}">${esc(n)} (${k==='claude'?'Claude':'Codex'})</option>`).join('');
   if(select.innerHTML!==options){select.innerHTML=options; if(targets.some(([n])=>n===keep))select.value=keep}
+  $('reset-warning').textContent=st.reset_reminders_enabled===false
+    ?'No reminders will be sent: configure alerts.webhook, and add reset_expiring to its events list if it has one.':'';
   $('reset-hint').textContent=st.panel_pin_configured===false
     ?'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'
     :'Changes need the panel PIN code; one entry unlocks them for 5 minutes.';

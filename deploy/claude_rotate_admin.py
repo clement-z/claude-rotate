@@ -1657,8 +1657,12 @@ def cmd_add_reset(args) -> int:
     body = {"target": args.target, "type": args.type, "expires_at": expires}
     if args.note:
         body["note"] = args.note
-    rec = reset_write(load_config(), "/rotate/resets", body).get("reset") or {}
+    answer = reset_write(load_config(), "/rotate/resets", body)
+    rec = answer.get("reset") or {}
     out(f"recorded {reset_name(rec)} as {rec.get('id')}")
+    if answer.get("reset_reminders_enabled") is False:
+        out("warning: no reminder will be sent: configure alerts.webhook, and add reset_expiring "
+            "to alerts.webhook.events if it lists events")
     return EXIT_OK
 
 

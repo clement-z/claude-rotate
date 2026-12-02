@@ -396,6 +396,7 @@ elements.tip.parentNode=new Element();
     {id:'b1b2c3d4e5f6',target:value+'x',kind:'openai-siwc',type:'5h',expires_at:receipt-D,status:'applied',applied_at:receipt-600}];
   status.reset_targets={[value]:'claude',[value+'x']:'openai-siwc'};
   status.panel_pin_configured=true;
+  status.reset_reminders_enabled=true;
   await timers.get(10000)();
   const resets=elements.resets.innerHTML;
   assert(!resets.includes('<mark')&&resets.includes('&lt;mark'),'reset rows escape the target and note');
@@ -457,6 +458,10 @@ elements.tip.parentNode=new Element();
   status.panel_pin_configured=false;
   await timers.get(10000)();
   assert(elements['reset-hint'].textContent.includes('set-panel-pin'));
+  assert.equal(elements['reset-warning'].textContent,'');
+  status.reset_reminders_enabled=false;
+  await timers.get(10000)();
+  assert(elements['reset-warning'].textContent.includes('No reminders')&&elements['reset-warning'].textContent.includes('reset_expiring'));
   console.log('panel JavaScript security checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1});
 '''

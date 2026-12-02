@@ -1028,7 +1028,8 @@ class FakeGateway:
                 elif self.headers.get("Cookie") != "claude_rotate_unlock=fake-token":
                     self.answer(401, {"error": "Enter the panel PIN code", "reason": "locked"})
                 elif self.path == "/rotate/resets":
-                    self.answer(200, {"reset": body | {"id": "c1c2c3c4c5c6", "status": "pending"}})
+                    self.answer(200, {"reset": body | {"id": "c1c2c3c4c5c6", "status": "pending"},
+                                      "reset_reminders_enabled": False})
                 elif self.path == "/rotate/resets/applied":
                     self.answer(200, {"reset": gateway.resets[0] | {"status": "applied"}, "refresh": "probe"})
                 else:
@@ -1074,6 +1075,7 @@ def test_usage_reset_commands(f):
                   input="246810\n")
         assert r.returncode == 0, r
         assert "2026-12-10 22:00 UTC" in r.stdout and "c1c2c3c4c5c6" in r.stdout
+        assert "no reminder will be sent" in r.stdout and "reset_expiring" in r.stdout
         assert gateway.posts()[-2:] == [
             ("/rotate/unlock", {"pin": "246810"}),
             ("/rotate/resets", {"target": "acct-1", "type": "fable", "expires_at": 1796940000.0,
