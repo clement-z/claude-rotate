@@ -228,9 +228,11 @@ the address bar and polls with headers, so a reload needs the original link.
   every Anthropic account is at its limit, projected time included. When the
   chart is under 600 px wide it covers about 3 days either side of now. Tap or
   hover for values. **Table** has a row every 6 hours over all the history the
-  server keeps (14 days) and the projection: a % column per provider, and an "Anthropic used" column with the summed usage
-  of the combined limit, such as "140% of 200%". With several OpenAI providers
-  the table can scroll sideways. The Anthropic line
+  server keeps (14 days) and the projection: a % column per provider, and an
+  "Anthropic used" column with the summed usage of the combined limit, such as
+  "140% of 200%". After now only the Anthropic projection has values; the
+  tooltip and other cells show "–". With several OpenAI providers the table can
+  scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
   sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
