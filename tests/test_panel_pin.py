@@ -227,6 +227,9 @@ class PanelWriteTests(Gateway):
         with patch.object(R, "_AUDIT_CACHE", {"offset": 0, "sig": b"", "records": R.deque()}):
             stats = R.aggregate_audit()
         self.assertEqual(stats["by_device"], {})
+        records = [json.loads(line) for line in self.audit.read_text().splitlines()]
+        self.assertIsNone(R.quota_rate.collect_audit(records, {"a": {}}, {}, 0, time.time() + 60, {})[3],
+                          "quota-rate audit coverage starts at a request, not an admin record")
 
 
 if __name__ == "__main__":

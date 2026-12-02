@@ -154,7 +154,7 @@ def collect_audit(records, accounts, providers, start, now, prices):
     earliest = None
     for record in records:
         at = audit_time(record.get("ts"))
-        if at is None or at > now:
+        if at is None or at > now or "admin" in record:  # an administrative action, not a request
             continue
         earliest = at if earliest is None else min(at, earliest)
         if at < start:
