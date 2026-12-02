@@ -1229,7 +1229,9 @@ Omit `events` to receive all eight signals.
 - `refresh_loop` when minute maintenance stops or goes three minutes without a successful cycle.
 - `storage_error` for each operation that has failed within the last five minutes.
 - `runway_low` when any claim of a [runway](#runway-for-orchestrators) entry
-  runs out within `alerts.runway_low_minutes` (default 60) before its next reset. It clears
+  runs out within `alerts.runway_low_minutes` (default 60) before its next reset.
+  The notification names the claim it opened on, which can differ from the
+  entry's `claim` in `/rotate/status` when the binding claim has unknown accounts. It clears
   above 1.5 times the threshold or when a reset comes first. While there is no
   estimate (no burn, or collecting after a restart) it stays open until the claim
   it opened on has reset or holds more quota than it did then.
@@ -1282,7 +1284,8 @@ weekly allowance (`7d_oi`). A claim is `relieved` when its next reset comes
 before it runs out. Each family reports as `claim` the claim that runs out first
 among those that are not relieved (if every one is relieved, the soonest, with
 `relieved: true`), with its figures at the top and every claim's figures under
-`claims`; a claim no usable account reports is left out.
+`claims`; a claim no usable account reports is left out. `relieved` is absent
+while an entry is collecting or has no readings.
 A usable account that has no reading for a claim yet (idle probes use Haiku,
 so an account Fable has not run on has no Fable reading) counts as a full
 allowance and as one of the claim's `unknown_accounts` unless quota stops it
