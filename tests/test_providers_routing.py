@@ -801,8 +801,14 @@ cases += [(f"openai-siwc with {k}", {"openai": {"kind": "openai-siwc", k: "https
           for k in ("upstream", "auth_url")]
 cases += [("openai-siwc with credential_file, from an earlier build",
            {"openai": {"kind": "openai-siwc", "credential_file": "tokens/openai.json"}}, "credentials/<provider-name>.json")]
+cases += [(f"openai-siwc with weight {w!r}", {"openai": {"kind": "openai-siwc", "weight": w}}, "weight must be a number > 0")
+          for w in (0, -1, "1", True, None, float("nan"), float("inf"), [1])]
+cases += [("static-bearer with a weight", {"lan": LAN_SPEC | {"weight": 1}}, "unknown key")]
 for label, specs, word in cases:
     check(f"provider refused: {label}", refuses(providers_with, specs, word))
+weights = providers_with({"pro": {"kind": "openai-siwc", "weight": 0.9}, "plain": {"kind": "openai-siwc"}})
+check("an openai-siwc weight is reported in its status, 1 by default",
+      weights["pro"].status()["weight"] == 0.9 and weights["plain"].status()["weight"] == 1)
 
 variant = {"slug": "astra-team", "base": "gpt-6.2-astra", "context_window": 700000, "display_suffix": " (Team)"}
 for label, value, message in (

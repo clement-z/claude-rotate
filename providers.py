@@ -44,7 +44,7 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 URL_RE = re.compile(r"^https?://[^/?#\s@]+(/[^?#\s]*)?$")  # no userinfo, query or fragment
 MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 KEYS = {"static-bearer": {"kind", "prefix", "upstream", "token_file"},
-        "openai-siwc": {"kind", "prefix", "images", "billing", "model_variants"}}
+        "openai-siwc": {"kind", "prefix", "images", "billing", "model_variants", "weight"}}
 DEFAULT_MODEL_VARIANTS = [
     {"slug": f"{base}-{label}", "base": base, "context_window": window, "display_suffix": f" ({label})"}
     for base in ("gpt-6.2-astra", "gpt-6.2-sol")
@@ -145,6 +145,8 @@ def provider_specs(cfg: dict) -> dict:
         seen.add(segment)
         if "images" in spec and type(spec["images"]) is not bool:
             raise SystemExit(f"{field}: images must be true or false")
+        if "weight" in spec and not (number(spec["weight"]) and spec["weight"] > 0):
+            raise SystemExit(f"{field}: weight must be a number > 0 (weekly capacity relative to a Claude Max week)")
         if kind == "openai-siwc":
             load_model_variants(f"{field}: model_variants", spec.get("model_variants", DEFAULT_MODEL_VARIANTS))
         spec = dict(spec, prefix="/" + segment)
@@ -411,6 +413,7 @@ class OpenAISiwc:
         self.refreshed_at = 0.0  # when the token endpoint was last asked, for any reason
         self.quotas: dict = {}  # quota headers last seen on its answers, by limit id
         self.quota_history = QuotaHistory()
+        self.weight = spec.get("weight", 1)  # weekly capacity relative to a Claude Max week, for the panel
         self.rec = self._load()
         self.images = CodexLogin(name, state_dir) if spec.get("images") is True else None
 
@@ -760,7 +763,8 @@ class OpenAISiwc:
         now = time.time()
         saved = self.rec.get("refresh_saved_at")
         state = "down" if self.down else "unavailable" if self._remaining() <= 0 else "ok"
-        extra = {"quotas": self.quotas, "reported_plan": reported_quota_plan(self.quotas)}
+        extra = {"quotas": self.quotas, "reported_plan": reported_quota_plan(self.quotas),
+                 "weight": self.weight}
         if self.images:
             extra["images"] = self.images.login_status()
         return extra | {"kind": self.kind, "prefix": self.prefix, "upstream": self.upstream, "state": state,
