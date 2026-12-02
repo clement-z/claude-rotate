@@ -224,6 +224,16 @@ spent_out = [[t0 - 24 * H + k * H, 50 + 5 * k, t0 - 10 * H, "usage"] for k in ra
 out = R.codex_projection(spent_out, t0, 10080)
 check("after a reset that passed with no reading since, idle time counts at 0: 50 points over 20 h with quota left",
       out["projection"][:2] == [[t0, 0], [t0 + 40 * H, 100]] and out["eta"] == t0 + 40 * H)
+after_reset = [[t0 - 4 * H, 80, t0 - 3.5 * H, "usage"], [t0 - 3 * H, 2, None, "inference"], [t0 - 2 * H, 4, None, "inference"],
+               [t0 - H, 8, t0 + 50 * H, "usage"], [t0, 8, t0 + 50 * H, "usage"]]
+out = R.codex_projection(after_reset, t0, 10080)
+check("a new window counts once: 8 points in 4 h, not the first reading with the new reset again",
+      out["eta"] == t0 + 46 * H)
+moved = [[t0 - 4 * H, 10, t0 + 50 * H, "usage"], [t0 - 3 * H, 10, t0 + 50 * H, "usage"], [t0 - 2 * H, 12, t0 + 50 * H, "usage"],
+         [t0 - H, 12, t0 + 60 * H, "usage"], [t0, 14, t0 + 60 * H, "usage"]]
+out = R.codex_projection(moved, t0, 10080)
+check("a reset time moved later with no drop adds no spend: 4 points in 4 h",
+      out["projection"][:3] == [[t0, 14], [t0 + 60 * H, 74], [t0 + 60 * H, 0]] and out["eta"] == t0 + 160 * H)
 
 R.HISTORY_PATH = tmp / "usage_history.json"
 R.HISTORY = [{"ts": now - 15 * 86400, "accounts": {"a": [0.1, old_a]}}]

@@ -2148,13 +2148,18 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
     [seen, used %, resets_at, source]: rise at the last 24 h rate (time at 100% left
     out), flat at 100% until resets_at, 0 there, then the same rate again."""
     out = {"projection": [], "eta": None, "note": None}
-    spent, last, last_reset, day = 0.0, None, 0, []
+    # window_end: the current window's reset as last read, None from a new window until a reading gives it.
+    spent, last, last_reset, window_end, day = 0.0, None, 0, None, []
     for seen, used, reset, _ in points:
         if last is not None:
-            if reset and last_reset and reset > last_reset + 3600:  # a new window: all of it is new usage
-                spent += used
+            # A new window once its reset has passed, or on a drop while no reset is known: all of it is new
+            # usage. A reset time that moves with no drop is the same window.
+            if seen >= window_end if window_end else used < last:
+                spent, window_end = spent + used, None
             elif used > last:
                 spent += used - last
+        if reset and reset > seen:
+            window_end = reset
         last, last_reset = used, max(reset or 0, last_reset)
         if seen >= now - 86400:
             day.append((seen, used, spent))
