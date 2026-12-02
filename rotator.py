@@ -3990,11 +3990,12 @@ function weeklyLines(){
   for(const [n,s] of oai) lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection:[]});
   return {wk,names,lines};
 }
-function weeklyAt(l,t,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
+function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
   const p=l.projection;
   if(p.length>1&&t>p[0][0]){
     for(let k=1;k<p.length;k++) if(t<=p[k][0]){const a=p[k-1],b=p[k]; return b[0]===a[0]?b[i]:a[i]+(b[i]-a[i])*(t-a[0])/(b[0]-a[0])}
     return null}
+  if(t>now) return null;  // only a projection speaks for times after now
   let best=null;
   for(const q of l.points) if(Math.abs(q[0]-t)<=GAP&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
   return best&&best[i];
@@ -4017,7 +4018,8 @@ function weekly(){
   if(anth?.projection.length>1) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
   WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
   if(showTable){  // all the history the server keeps, whatever the chart shows; Anthropic also in absolute terms
-    const cells=(l,t)=>`<td>${pctText(weeklyAt(l,t))}</td>`+(l===anth?`<td>${pctText(weeklyAt(l,t,3))} of ${pctText(weeklyAt(l,t,4))}</td>`:'');
+    const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
+      +(l===anth?`<td>${u==null?'–':pctText(u)+' of '+pctText(weeklyAt(l,t,now,4))}</td>`:'');
     let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`+(l===anth?'<th>Anthropic used</th>':'')).join('')+'</tr>';
     for(let t=Math.ceil(Math.min(...lines.map(l=>l.points[0][0]))/(6*H))*6*H;t<=Math.max(now,end);t+=6*H)
       h+=`<tr><td>${esc(dayHour(t))}${t>now?' (projected)':''}</td>`+lines.map(l=>cells(l,t)).join('')+'</tr>';
@@ -4130,7 +4132,7 @@ function refreshWeekly(){
     // the pointer's time, or a restored selection's, moves to the nearest time with readings
     const time=t??x0+(x-L)*(x1-x0)/(W-L-R), near=times.reduce((a,b)=>Math.abs(b-time)<Math.abs(a-time)?b:a,times[0]);
     return near==null?null:[[near],X(near)];
-  },([t])=>[expiry(t)+(t>now?' · projected':''),lines.map(l=>[l.label,pctText(weeklyAt(l,t)),`var(--${l.key})`])],selected);
+  },([t])=>[expiry(t)+(t>now?' · projected':''),lines.map(l=>[l.label,pctText(weeklyAt(l,t,now)),`var(--${l.key})`])],selected);
 }
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};

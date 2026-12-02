@@ -236,7 +236,8 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(chartHTML().includes('<tr><th>Time</th><th>Anthropic %</th><th>Anthropic used</th><th>'
     +context.esc(value)+' %</th><th>'+context.esc(value+'-bare')+' %</th></tr>'),'the table has one column per series, plus Anthropic usage of its limit');
   const firstRow=Math.ceil((reset-850)/(6*H))*6*H;
-  assert(chartHTML().includes('<td>'+context.esc(context.dayHour(firstRow))+'</td>'),'the table covers all history, not only the chart range');
+  assert(chartHTML().includes('<td>'+context.esc(context.dayHour(firstRow))+'</td><td>–</td><td>–</td>'),'the table covers all history, not only the chart range');
+  assert(!chartHTML().includes('– of –'),'no Anthropic sample shows a single –');
   assert(chartHTML().includes(' (projected)</td><td>29%</td><td>29% of 100%</td>'),'projected rows interpolate usage and limit');
   vm.runInContext('showTable=false',context);
   await timers.get(10000)();
@@ -252,6 +253,11 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   await timers.get(10000)();
   assert.equal(tip.style.display,'block','a projected selection survives a refresh with a later now');
   assert.equal(tip.children[0].textContent,projectedTitle,'on the same absolute time');
+  const row=label=>tip.children.find(r=>r.children?.[0]?.textContent===label)?.children[1].textContent;
+  tap(scroll(),touch(nowX()+3));  // the 3 h stop an hour after now, within 2 h of OpenAI's last sample
+  assert(tip.children[0].textContent.endsWith(' · projected'));
+  assert.equal(row(value),'–','a line without a projection shows nothing after now');
+  assert.notEqual(row('Anthropic'),'–');
   tip.onclick();
 
   status.weekly.series[1][0]=status.weekly.projection[0][0]=now;
