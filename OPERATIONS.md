@@ -218,15 +218,20 @@ the address bar and polls with headers, so a reload needs the original link.
   reset and any block, the active account per family, **Select**, **Rotate** and
   **Resume auto**. A reading more than 10 minutes older than the account's last
   answer shows its age.
-- OpenAI cards: the plan's latest figures per limit and window, warning at 90%.
-- Weekly quota chart: each provider's use as a percentage of its own weekly
-  quota over the last 7 days, Anthropic in red with its projection, each OpenAI
-  (Codex) provider in blue, and a sentence per provider above it. On a phone it
-  covers 3 days either side of now. Tap for values; **Table** shows the same data
-  as a table. The Anthropic line sums the enabled accounts' general weekly use
-  against their combined capacity (each account weighted by plan). Its projection
-  spends the last 24 h rate consume-first and drops at each projected reset.
-  Samples are taken every 30 minutes into `usage_history.json` and kept 14 days.
+- OpenAI cards: meters for the plan's latest figures per limit and window
+  (5h, 7d, images 24h), warning at 90%.
+- Weekly quota chart: each provider's share of its own weekly quota used over
+  the last 7 days, with a sentence per provider above it. Anthropic is red, with
+  a dashed projection; each `openai-siwc` provider is blue, told apart by name,
+  and ends at its last reading. 100% is the limit. Grey hatching marks time when
+  every Anthropic account is at its limit, projected time included. When the
+  chart is under 600 px wide it covers about 3 days either side of now. Tap or
+  hover for values; **Table** shows the same data as a table. The Anthropic line
+  is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
+  summed against their combined capacity (each account weighted by plan),
+  sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
+  projection spends the last 24 h rate consume-first and drops at each projected
+  reset. The OpenAI lines come from `/rotate/quota-history`.
 - Quota rates: the [quota rate](#quota-rate) summary, recomputed every 10 minutes.
 - Subscriptions: per account or provider with `billing`, the last 13 billing
   periods with prorated price, weekly quota use, hours at the limit and
@@ -237,7 +242,7 @@ the address bar and polls with headers, so a reload needs the original link.
   model, pin, usage over 24 h, 7 d, 30 d and all time, and a 30-day cost trend.
 - By model, by account (24 h), by API key and API key use by device (24 h), and
   recent switches.
-- Usage resets, at the bottom.
+- Usage resets, the last card, after the cost footnote.
 
 The 24 h figures come from the audit log, priced at read time. Longer periods
 come from `device_usage.json` (daily totals per device and model for 31 days,
