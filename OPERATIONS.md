@@ -224,12 +224,14 @@ the address bar and polls with headers, so a reload needs the original link.
   the last 7 days, with a sentence per provider above it. Anthropic is red; each
   `openai-siwc` provider is blue, its line ending at its last reading. Each has
   a dashed projection when there is enough history; the OpenAI sentence gives the
-  run-out time when it comes before the window's reset, as the Anthropic one does.
+  run-out time when it comes before the window's reset, as the Anthropic one does,
+  and the reason when there is no projection.
   The legend names the lines ("Anthropic", and "OpenAI" or the provider names when
   more than one is configured), the projection and the hatching; no names are
   written inside the plot. Each line ends in a dot with its percentage at the
-  bottom right, or the top right at the bottom of the plot; labels that would
-  overlap stack in the order of their dots. An OpenAI dot shows no percentage
+  bottom right, or the top right at the bottom of the plot, or to the left of the
+  dot when the dot is at the plot's right edge (no projection on a narrow chart);
+  labels that would overlap stack in the order of their dots. An OpenAI dot shows no percentage
   once its weekly window has reset. 100% is the limit. Red hatching (45°) marks
   time when every Anthropic account is at its limit, blue hatching (135°) time
   when an OpenAI provider's weekly window is at 100%, past or projected; where
@@ -249,9 +251,14 @@ the address bar and polls with headers, so a reload needs the original link.
   weekly window (`limit` `codex`, `minutes` 10080) also carries `projection`
   (`[time, used %]` pairs), `eta` (first time at 100%, or null) and `note` (why
   there is no projection, or null). The same method: the rise over the last 24 h
-  divided by the time in it with quota left, from the latest reading, flat at
-  100% until `resets_at`, 0 there, then the same rate. When less than an hour
-  of that window had quota left, or usage did not rise, there is no projection.
+  divided by the time in it with quota left, idle time since the last reading
+  included, from the latest reading, flat at 100% until `resets_at`, 0 there,
+  then the same rate. A new window starts when the last known `resets_at` has
+  passed (or, with none known, when usage drops); a reset time that moves with no
+  drop is the same window. There is no projection when less than an hour of the
+  last 24 h had quota left, when usage did not rise, or when no reading carries a
+  reset time; a window already at 100% then still shows flat at 100% until its
+  reset and 0 after it.
 - Quota rates: the [quota rate](#quota-rate) summary, recomputed every 10 minutes.
 - Subscriptions: per account or provider with `billing`, the last 13 billing
   periods with prorated price, weekly quota use, hours at the limit and

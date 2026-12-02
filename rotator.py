@@ -4044,12 +4044,14 @@ function billing(b, providers){
 const GAP=2*H;  // a sample farther than this from a time does not stand for it
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
-function oaiSentence(name,p,eta){
-  const w=codexWeek(p.quotas), past=weekPassed(w);
+function oaiSentence(name,p,line){
+  const w=codexWeek(p.quotas), past=weekPassed(w), eta=line?.eta;
   if(!w) return `${esc(name)}: no weekly quota figure yet.`;
+  // the projection's note says why there is none, as the Anthropic sentence does
+  const end=[past?'the window has reset since the last reading':w.resets_at?'resets '+esc(when(w.resets_at)):'reset time unknown',
+             line?.note&&esc(line.note)].filter((x,i,a)=>x&&a.indexOf(x)===i).join('; ');
   return `${esc(name)}: ${past?0:Math.round(w.used_percent||0)}% of the weekly quota used, `
-    +(!past&&eta>Date.now()/1000+60&&eta<w.resets_at?`at the current rate runs out at <b>${esc(when(eta))}</b>, `:'')
-    +(past?'the window has reset since the last reading.':w.resets_at?'resets '+esc(when(w.resets_at))+'.':'reset time unknown.')}
+    +(!past&&eta>Date.now()/1000+60&&eta<w.resets_at?`at the current rate runs out at <b>${esc(when(eta))}</b>, `:'')+end+'.'}
 // [from,to] stretches at the limit, from [t, at the limit, reset]: each reading at it holds until the next reading or its reset
 function atLimit(pts){
   const out=[];
@@ -4067,7 +4069,7 @@ function weeklyLines(){
     lines.push({key:'anthropic',label:'Anthropic',points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
   for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]);
-    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
       limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
@@ -4084,7 +4086,7 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
-  let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n)?.eta)}</div>`).join('');
+  let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';

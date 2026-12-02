@@ -383,6 +383,11 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   await timers.get(60000)();
   ({dots,lbls}=geometry());
   assert(lbls.length===2&&lbls.every((b,i)=>b.anchor==='end'&&b.x1<dots[i][0]&&b.x0>=40),'labels left of dots at the right edge');
+  Object.assign(codexSeries,{eta:null,note:'weekly usage did not rise over the last 24 h'});
+  quotaHistory.as_of+=60;
+  await timers.get(60000)();
+  assert(chartHTML().includes(context.esc(value)+': 40% of the weekly quota used, resets '+context.esc(context.when(now+2*D))
+    +'; weekly usage did not rise over the last 24 h.'),'the OpenAI sentence gives the reason there is no projection');
   status.weekly.projection=anthProjection;
   for(const k of ['projection','eta','note']) delete codexSeries[k];
   codexWeek.resets_at=resetsAt;
