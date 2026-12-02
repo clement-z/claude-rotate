@@ -120,7 +120,7 @@ def quiet_gateway(webhook, **alerts):
 
 class ReminderTests(Files):
     async def deliver(self, client, at):
-        await R.deliver_webhook_alerts(client, {}, {}, at)
+        await R.webhook_cycle(client, {}, {}, at)
 
     def payloads(self, receiver):
         return [json.loads(body) for _, body in receiver.requests]
@@ -216,6 +216,18 @@ class ReminderTests(Files):
         self.assertEqual([p["offset_minutes"] for p in self.payloads(receiver)], [30, 10])
         self.assertEqual(receiver.requests[0][0].get("Content-Type"), "application/json")
         self.assertEqual(sorted(rec["reminders_sent"]), [10, 30, 120, 1440])
+
+    async def test_a_failing_alert_evaluation_does_not_stop_reminders(self):
+        expires = time.time() + 300
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(expires_at=expires)
+        with Receiver() as receiver, quiet_gateway({"url": receiver.url, "format": "json"}), \
+                patch.dict(R.WEBHOOK_DELIVERY, failures=0, failed_at=0), \
+                patch.object(R, "webhook_alerts", Mock(side_effect=RuntimeError("fake"))), \
+                redirect_stderr(io.StringIO()) as logs:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await self.deliver(client, expires - 240)
+        self.assertEqual([p["offset_minutes"] for p in self.payloads(receiver)], [10])
+        self.assertIn("webhook evaluation failed", logs.getvalue())
 
     async def test_a_long_past_expiry_stays_silent(self):
         now = time.time()
@@ -347,6 +359,21 @@ class ResetApiTests(Gateway):
             self.assertEqual(r.status_code, 404)
         self.assertEqual(R.USAGE_RESETS["a1b2c3d4e5f6"]["status"], "pending")
         self.probe.assert_not_called()
+
+    async def test_writes_report_a_failed_save(self):
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="5h")
+        R.USAGE_RESETS["b1b2c3d4e5f6"] = record(rid="b1b2c3d4e5f6", target="a", type_="5h")
+        client = await self.unlocked()
+        with patch.object(R.providers, "write_private", side_effect=OSError(28, "fake full disk")), \
+                redirect_stderr(io.StringIO()):
+            answers = [await self.add(client),
+                       await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})]
+        with patch.object(R, "USAGE_RESETS_BLOCKED", True):
+            answers.append(await self.post(client, "/rotate/resets/delete", {"id": "b1b2c3d4e5f6", "confirm": True}))
+        for r in answers:
+            self.assertEqual((r.status_code, r.json()["reason"]), (500, "storage"), r.text)
+            self.assertIn("could not be saved", r.json()["error"])
+        await self.settle()
 
     async def test_delete(self):
         R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a")

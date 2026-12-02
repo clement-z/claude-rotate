@@ -1607,9 +1607,7 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
     webhook = ALERT_CFG["webhook"]
     current = {key: details for key, details in webhook_alerts(now, opened).items()
                if key[0] in webhook.get("events", WEBHOOK_EVENTS)}
-    delivery = WEBHOOK_DELIVERY
-    if delivery["failures"] and now - delivery["failed_at"] < min(
-            WEBHOOK_BACKOFF_S * 2 ** (delivery["failures"] - 1), WEBHOOK_MAX_BACKOFF_S):
+    if webhook_backing_off(now):
         return
     for key in sorted(current.keys() ^ opened.keys()):
         clock = time.monotonic()
@@ -1635,13 +1633,31 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
             opened[key] = details
         else:
             del opened[key]
-    else:
-        if "reset_expiring" in webhook.get("events", WEBHOOK_EVENTS):
-            await deliver_reset_reminders(client, webhook, now)
     clock = time.monotonic()
     for key in list(attempts.keys() - current.keys() - opened.keys()):
         if clock - attempts[key] >= WEBHOOK_MIN_INTERVAL_S:
             del attempts[key]
+
+
+def webhook_backing_off(now: float) -> bool:
+    delivery = WEBHOOK_DELIVERY
+    return bool(delivery["failures"]) and now - delivery["failed_at"] < min(
+        WEBHOOK_BACKOFF_S * 2 ** (delivery["failures"] - 1), WEBHOOK_MAX_BACKOFF_S)
+
+
+async def webhook_cycle(client, opened: dict, attempts: dict, now: float) -> None:
+    """Alerts, then usage reset reminders; a failure in one does not stop the other."""
+    try:
+        await deliver_webhook_alerts(client, opened, attempts, now)
+    except Exception as exc:
+        print(f"warning: webhook evaluation failed ({type(exc).__name__})", file=sys.stderr)
+    webhook = ALERT_CFG.get("webhook")
+    if not webhook or "reset_expiring" not in webhook.get("events", WEBHOOK_EVENTS) or webhook_backing_off(now):
+        return
+    try:
+        await deliver_reset_reminders(client, webhook, now)
+    except Exception as exc:
+        print(f"warning: usage reset reminders failed ({type(exc).__name__})", file=sys.stderr)
 
 
 async def send_webhook(client, webhook: dict, payload: dict, now: float) -> bool:
@@ -1749,10 +1765,7 @@ async def webhook_loop() -> None:
     await asyncio.sleep(WEBHOOK_STARTUP_GRACE_S)
     async with httpx.AsyncClient(trust_env=False) as client:
         while True:
-            try:
-                await deliver_webhook_alerts(client, opened, attempts, time.time())
-            except Exception as exc:
-                print(f"warning: webhook evaluation failed ({type(exc).__name__})", file=sys.stderr)
+            await webhook_cycle(client, opened, attempts, time.time())
             if opened != saved and save_open_alerts(opened):
                 saved = dict(opened)
             await asyncio.sleep(WEBHOOK_POLL_S)
@@ -2596,6 +2609,17 @@ def reset_refusal(error: str, status: int = 400, reason: str | None = None) -> J
     return JSONResponse({"error": error} | ({"reason": reason} if reason else {}), status_code=status)
 
 
+RESET_STORAGE_ERROR = ("Done in memory, but usage_resets.json could not be saved: check the data disk. "
+                       "The change is retried each minute and is lost if the gateway restarts first.")
+
+
+def reset_saved(result: dict) -> dict | JSONResponse:
+    """The answer to a reset write once save_usage_resets has run: 500 when it did not save."""
+    if USAGE_RESETS_DIRTY:
+        return JSONResponse(result | {"error": RESET_STORAGE_ERROR, "reason": "storage"}, status_code=500)
+    return result
+
+
 @app.post("/rotate/resets")
 async def rotate_add_reset(request: Request):
     """Record a usage reset: {"target", "type", "expires_at" (Unix seconds), optional "note"}."""
@@ -2627,7 +2651,7 @@ async def rotate_add_reset(request: Request):
     save_usage_resets()
     audit_admin({"admin": "usage_reset_added", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "expires_at": expires})
-    return {"reset": reset_view(rec, now)}
+    return reset_saved({"reset": reset_view(rec, now)})
 
 
 async def confirmed_reset(request: Request) -> tuple[dict | None, JSONResponse | None]:
@@ -2657,7 +2681,7 @@ async def rotate_reset_applied(request: Request):
     refresh = await refresh_after_reset(rec)
     audit_admin({"admin": "usage_reset_applied", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "refresh": refresh})
-    return {"reset": reset_view(rec, now), "refresh": refresh}
+    return reset_saved({"reset": reset_view(rec, now), "refresh": refresh})
 
 
 @app.post("/rotate/resets/delete")
@@ -2669,7 +2693,7 @@ async def rotate_reset_delete(request: Request):
     save_usage_resets()
     audit_admin({"admin": "usage_reset_deleted", "identity": panel_identity(request), "reset_id": rec["id"],
                  "target": rec["target"], "type": rec["type"], "status": rec["status"]})
-    return {"deleted": rec["id"]}
+    return reset_saved({"deleted": rec["id"]})
 
 
 def clear_reset_quota(name: str, reset_type: str) -> None:
