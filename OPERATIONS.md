@@ -226,7 +226,9 @@ the address bar and polls with headers, so a reload needs the original link.
   and ends at its last reading. 100% is the limit. Grey hatching marks time when
   every Anthropic account is at its limit, projected time included. When the
   chart is under 600 px wide it covers about 3 days either side of now. Tap or
-  hover for values; **Table** shows the same data as a table. The Anthropic line
+  hover for values. **Table** lists every sample the server keeps (14 days),
+  with each provider's % column and, for Anthropic, the summed usage and
+  combined limit as absolute values. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
   sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
@@ -373,6 +375,11 @@ sudo claude-rotate-admin resets
 sudo claude-rotate-admin reset-applied a1b2c3d4e5f6    # after applying it in Claude or Codex
 sudo claude-rotate-admin remove-reset a1b2c3d4e5f6
 ```
+
+`add-reset`, `reset-applied` and `remove-reset` go to the running gateway over
+loopback and ask for the panel PIN code, so they fail while the service is
+stopped or before `set-panel-pin`. `resets` reads live status and falls back to
+`usage_resets.json` when the gateway does not answer.
 
 Marking a reset applied makes the gateway forget what it refilled and re-read the
 account. `5h` clears the 5h reading; `weekly` the 7d reading and both families'
