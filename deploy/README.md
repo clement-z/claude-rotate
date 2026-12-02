@@ -160,10 +160,16 @@ tailnet access policy and existing Serve routes before changing them. With
 ([SECURITY.md](../SECURITY.md)). See the
 [Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
-Without Tailscale, keep the loopback bind and reach it through an SSH tunnel
-(`ssh -N -L 8484:127.0.0.1:8484 server`) or another private overlay bound to its
-interface. The gateway speaks plain HTTP and device keys are bearer secrets:
-never expose the port publicly.
+Other ways to reach it. The gateway speaks plain HTTP and device keys are bearer
+secrets, so never expose the port publicly.
+
+- Same LAN: `bind` to the LAN address; anyone on that network can read keys off the wire.
+- Plain WireGuard: `bind` to the server's WireGuard address.
+- ZeroTier or NetBird: like Tailscale, `bind` to the overlay address.
+- SSH tunnel: keep the loopback `bind` and forward port 8484.
+- Cloudflare Tunnel: makes the gateway internet-reachable; put Cloudflare Access in front.
+
+`panel_tailnet` needs a loopback `bind`, so it works only with Tailscale Serve.
 
 ## Upgrade and rollback
 
