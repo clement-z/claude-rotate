@@ -4124,19 +4124,20 @@ function weekly(){
     if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
   s+='</g>';
-  // The latest value next to each line's end dot, bottom-right so it clears the line coming in from the left;
-  // top-right at the bottom of the plot, left at its right edge, moved a line away from a label it would overlap.
-  // The legend names the lines. A weekly window that passed since its last reading shows no stale value.
-  const kept=[];
+  // The latest value next to each line's end dot, bottom-right so it clears the line coming in from the left
+  // (left of the dot at the plot's right edge). Labels that would overlap stack in the order of their dots; one
+  // that would leave the plot goes top-right. The legend names the lines. A weekly window that passed since its
+  // last reading shows no stale value.
+  const ends=[];
   for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
     const x=X(q[0]), y=Y(q[1]), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
-    if(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas))) continue;
-    const lx=right?x+6:x-6-w;
-    let ly=y+16>Hh-B?y-8:y+16;
-    for(const k of kept) if(lx<k.x+k.w&&k.x<lx+w&&Math.abs(k.y-ly)<14) ly=k.y+14>Hh-B?k.y-14:k.y+14;
-    kept.push({x:lx,y:ly,w});
-    s+=`<text class="lbl" x="${f(right?lx:x-6)}" y="${f(ly)}" text-anchor="${right?'start':'end'}">${label}</text>`}
+    if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16})}
+  const byY=[...ends].sort((a,b)=>a.y-b.y), overlapX=(a,b)=>a.lx<b.lx+b.w&&b.lx<a.lx+a.w;
+  byY.forEach((e,i)=>{for(const k of byY.slice(0,i)) if(overlapX(e,k)) e.ly=Math.max(e.ly,k.ly+14)});
+  for(let i=byY.length-1;i>=0;i--){const e=byY[i], cap=Math.min(Hh-B,...byY.slice(i+1).filter(k=>overlapX(e,k)).map(k=>k.ly-14));
+    if(e.ly>cap) e.ly=Math.min(cap,e.y-8)}
+  for(const e of ends) s+=`<text class="lbl" x="${f(e.right?e.lx:e.x-6)}" y="${f(e.ly)}" text-anchor="${e.right?'start':'end'}">${e.label}</text>`;
   s+=`<line class="crosshair" x1="0" x2="0" y1="${T}" y2="${Hh-B}" stroke="var(--ink)" opacity="0"/></svg>`;
   const keys=lines.map(l=>`<span><span class="key" style="border-color:var(--${l.key})"></span>${esc(l.label)}</span>`);
   if(projected.length) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');

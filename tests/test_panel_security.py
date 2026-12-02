@@ -358,7 +358,8 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   codexSeries.points.at(-1)[1]=12;  // OpenAI ends next to Anthropic's 10%
   quotaHistory.as_of+=60;
   await timers.get(60000)();
-  ({lbls}=geometry());
+  ({dots,lbls}=geometry());
+  assert.equal(dots[0][1]<dots[1][1],lbls[0].y0<lbls[1].y0,'close labels keep the order of their dots');
   assert(lbls.length===2&&lbls.every((a,i)=>lbls.every((b,j)=>i===j||a.x1<=b.x0||b.x1<=a.x0||a.y1<=b.y0||b.y1<=a.y0)),
     'two close labels do not overlap');
   codexSeries.points.at(-1)[1]=40;
