@@ -2489,11 +2489,50 @@ def same_origin_json(request: Request) -> bool:
 # entry, bound to who unlocked, in an HttpOnly cookie; tokens live in memory only.
 UNLOCK_COOKIE = "claude_rotate_unlock"
 UNLOCK_S = 300
-PIN_MAX_FAILURES = 5
-PIN_LOCKOUT_S = 900  # after PIN_MAX_FAILURES wrong codes, every unlock is refused this long
+PIN_MAX_FAILURES = 5  # wrong codes from one identity within PIN_WINDOW_S lock that identity out
+PIN_MAX_FAILURES_ALL = 20  # wrong codes from all identities within PIN_WINDOW_S lock everyone out
+PIN_WINDOW_S = PIN_LOCKOUT_S = 900
 MAX_UNLOCKS = 64
 UNLOCKS: dict[str, tuple[str, float]] = {}  # token -> (identity, expiry)
-PIN_THROTTLE = {"failures": 0, "locked_until": 0.0}
+
+
+class PinThrottle:
+    """Wrong panel PIN codes, kept in memory: a restart clears them and any lockout."""
+
+    def __init__(self):
+        self.failures: dict[str, deque] = {}  # identity -> times of its recent wrong codes
+        self.recent: deque = deque()  # times of everyone's recent wrong codes
+        self.locked: dict[str, float] = {}  # identity -> end of its lockout
+        self.everyone_until = 0.0
+
+    def locked_until(self, identity: str, now: float) -> float:
+        until = max(self.everyone_until, self.locked.get(identity, 0))
+        return until if until > now else 0
+
+    def failed(self, identity: str, now: float) -> str | None:
+        """Count a wrong code; returns the scope of a lockout it starts: the identity or "all"."""
+        for times in (self.recent, self.failures.setdefault(identity, deque())):
+            times.append(now)
+            while times and times[0] <= now - PIN_WINDOW_S:
+                times.popleft()
+        for name, until in list(self.locked.items()):
+            if until <= now:
+                del self.locked[name]
+        if len(self.recent) >= PIN_MAX_FAILURES_ALL:
+            self.recent.clear()
+            self.everyone_until = now + PIN_LOCKOUT_S
+            return "all"
+        if len(self.failures[identity]) >= PIN_MAX_FAILURES:
+            del self.failures[identity]
+            self.locked[identity] = now + PIN_LOCKOUT_S
+            return identity
+        return None
+
+    def succeeded(self, identity: str) -> None:
+        self.failures.pop(identity, None)
+
+
+PIN_THROTTLE = PinThrottle()
 PIN_LOCK = asyncio.Lock()  # one check at a time, so concurrent guesses cannot pass the limit
 NO_PIN_MESSAGE = "Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin."
 LOCKED_MESSAGE = "Enter the panel PIN code to unlock changes for 5 minutes."
@@ -2565,26 +2604,27 @@ async def rotate_unlock(request: Request):
     identity = panel_identity(request)
     async with PIN_LOCK:
         now = time.time()
-        if now < PIN_THROTTLE["locked_until"]:
-            return pin_throttled(now)
+        if until := PIN_THROTTLE.locked_until(identity, now):
+            return pin_throttled(until, now)
         matches = await asyncio.to_thread(panel_pin_matches, pin, PANEL_PIN)
         now = time.time()
         if not matches:
-            PIN_THROTTLE["failures"] += 1
-            audit_admin({"admin": "panel_unlock_failed", "identity": identity, "failures": PIN_THROTTLE["failures"]})
-            if PIN_THROTTLE["failures"] < PIN_MAX_FAILURES:
+            scope = PIN_THROTTLE.failed(identity, now)
+            audit_admin({"admin": "panel_unlock_failed", "identity": identity})
+            if scope is None:
                 return JSONResponse({"error": "wrong PIN code", "reason": "wrong_pin"}, status_code=401)
-            PIN_THROTTLE.update(failures=0, locked_until=now + PIN_LOCKOUT_S)
-            print(f"warning: {PIN_MAX_FAILURES} wrong panel PIN codes; unlocking refused for "
-                  f"{PIN_LOCKOUT_S // 60} min", file=sys.stderr)
-            audit_admin({"admin": "panel_pin_locked", "identity": identity, "until": now + PIN_LOCKOUT_S})
+            reason = (f"{PIN_MAX_FAILURES_ALL} wrong panel PIN codes in {PIN_WINDOW_S // 60} min" if scope == "all"
+                      else f"{PIN_MAX_FAILURES} wrong panel PIN codes from {identity}")
+            print(f"warning: {reason}; unlocking refused for {'everyone' if scope == 'all' else 'it'} "
+                  f"for {PIN_LOCKOUT_S // 60} min", file=sys.stderr)
+            audit_admin({"admin": "panel_pin_locked", "identity": identity, "scope": scope,
+                         "until": now + PIN_LOCKOUT_S})
             STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "panel_pin_locked",
-                                    "reason": f"{PIN_MAX_FAILURES} wrong panel PIN codes",
-                                    "until": now + PIN_LOCKOUT_S})
+                                    "reason": reason, "until": now + PIN_LOCKOUT_S})
             STATE["events"] = STATE["events"][-200:]
             save_state()
-            return pin_throttled(now)
-        PIN_THROTTLE["failures"] = 0
+            return pin_throttled(now + PIN_LOCKOUT_S, now)
+        PIN_THROTTLE.succeeded(identity)
         for token in [t for t, (_, until) in UNLOCKS.items() if until <= now]:
             del UNLOCKS[token]
         while len(UNLOCKS) >= MAX_UNLOCKS:
@@ -2745,8 +2785,8 @@ async def refresh_after_reset(rec: dict) -> str:
     return "usage_query"
 
 
-def pin_throttled(now: float) -> JSONResponse:
-    minutes = max(1, round((PIN_THROTTLE["locked_until"] - now) / 60))
+def pin_throttled(until: float, now: float) -> JSONResponse:
+    minutes = max(1, round((until - now) / 60))
     return JSONResponse({"error": f"Too many wrong PIN codes; try again in {minutes} min.", "reason": "throttled"},
                         status_code=429)
 

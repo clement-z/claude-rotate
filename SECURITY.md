@@ -36,8 +36,10 @@ on the panel's buttons. Each write also needs an unlock by the panel PIN code
 (`claude-rotate-admin set-panel-pin`), so a viewer of the panel cannot change
 routing without it. The unlock is an `HttpOnly`, `SameSite=Strict` cookie for 5
 minutes, bound to the identity that entered the code and held in memory only;
-the code is stored as a salted PBKDF2-SHA256 hash, compared in constant time,
-and 5 wrong codes refuse every unlock for 15 minutes.
+the code is stored as a salted PBKDF2-SHA256 hash and compared in constant time.
+5 wrong codes from one identity within 15 minutes lock that identity out for 15
+minutes, and 20 from all identities together lock everyone out, so one tailnet
+user cannot lock out the others with a few guesses. A restart clears the lockout.
 
 Run the service as a dedicated unprivileged user. Keep the installation directory
 and backups private. `setup.sh` enforces mode 0600 for configuration and tokens,

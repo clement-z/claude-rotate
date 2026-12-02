@@ -44,7 +44,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         self.audit = Path(self.tmp.name) / "audit.jsonl"
         self.state = {"active_account": "a", "events": [], "accounts": {"a": {}, "b": {}}}
         self.patches = [patch.multiple(
-            R, PANEL_PIN=self.pin, UNLOCKS={}, PIN_THROTTLE={"failures": 0, "locked_until": 0.0},
+            R, PANEL_PIN=self.pin, UNLOCKS={}, PIN_THROTTLE=R.PinThrottle(),
             AUDIT_PATH=self.audit, STATE=self.state, ACCOUNTS={"a": {}, "b": {}}, PANEL_TAILNET=False,
             DEVICE_BY_KEY={"fake-key-1": "laptop", "fake-key-2": "desk"}, DEVICE_GRANTS={},
             DEVICE_PIN_OVERRIDES={}, PROVIDERS={}, HISTORY=[], save_state=Mock()),
@@ -150,24 +150,47 @@ class UnlockTests(Gateway):
         r = await bob.post("/rotate/switch", content=b'{"auto": true}', headers=JSON)
         self.assertEqual(r.status_code, 401)
 
-    async def test_five_wrong_codes_refuse_every_unlock_for_15_minutes(self):
+    async def test_five_wrong_codes_lock_out_that_identity_for_15_minutes(self):
         laptop, desk = self.client(), self.client("fake-key-2")
         with redirect_stderr(io.StringIO()) as logs:
             codes = [(await self.unlock(laptop, "000000")).status_code for _ in range(4)]
-            fifth = await self.unlock(desk, "000000")
+            fifth = await self.unlock(laptop, "000000")
         self.assertEqual(codes, [401] * 4)
         self.assertEqual((fifth.status_code, fifth.json()["reason"]), (429, "throttled"))
-        self.assertAlmostEqual(R.PIN_THROTTLE["locked_until"], time.time() + 900, delta=5)
+        self.assertAlmostEqual(R.PIN_THROTTLE.locked["device:laptop"], time.time() + 900, delta=5)
         self.assertIn("panel PIN code", logs.getvalue())
         r = await self.unlock(laptop)
         self.assertEqual((r.status_code, r.json()["reason"]), (429, "throttled"), "even the right code")
         self.assertNotIn(R.UNLOCK_COOKIE, laptop.cookies)
-        rows = [row["admin"] for row in self.audit_rows()]
-        self.assertEqual(rows, ["panel_unlock_failed"] * 5 + ["panel_pin_locked"])
+        self.assertEqual((await self.unlock(desk)).status_code, 200, "another identity is not locked out")
+        rows = [(row["admin"], row.get("scope")) for row in self.audit_rows()]
+        self.assertEqual(rows, [("panel_unlock_failed", None)] * 5 + [("panel_pin_locked", "device:laptop"),
+                                                                       ("panel_unlocked", None)])
         self.assertEqual(self.state["events"][-1]["type"], "panel_pin_locked")
-        R.PIN_THROTTLE["locked_until"] = time.time() - 1  # the 15 minutes have passed
+        R.PIN_THROTTLE.locked["device:laptop"] = time.time() - 1  # the 15 minutes have passed
         self.assertEqual((await self.unlock(laptop)).status_code, 200)
-        self.assertEqual(R.PIN_THROTTLE["failures"], 0)
+        self.assertNotIn("device:laptop", R.PIN_THROTTLE.failures)
+
+    async def test_wrong_codes_spread_over_identities_hit_a_global_ceiling(self):
+        R.PANEL_TAILNET = True
+        users = [self.client(None, **{"tailscale-user-login": f"user{n}@example.com"}) for n in range(6)]
+        with redirect_stderr(io.StringIO()):
+            for user in users[:4]:
+                codes = [(await self.unlock(user, "000000")).status_code for _ in range(5)]
+                self.assertEqual(codes[:4], [401] * 4)
+            r = await self.unlock(users[4])
+        self.assertEqual((r.status_code, r.json()["reason"]), (429, "throttled"), "20 wrong codes lock everyone out")
+        self.assertAlmostEqual(R.PIN_THROTTLE.everyone_until, time.time() + 900, delta=5)
+        self.assertEqual([row.get("scope") for row in self.audit_rows() if row["admin"] == "panel_pin_locked"][-1], "all")
+        R.PIN_THROTTLE.everyone_until = time.time() - 1
+        self.assertEqual((await self.unlock(users[5])).status_code, 200)
+
+    def test_failures_older_than_15_minutes_do_not_count(self):
+        throttle, now = R.PinThrottle(), time.time()
+        for _ in range(4):
+            self.assertIsNone(throttle.failed("device:laptop", now - 901))
+        self.assertIsNone(throttle.failed("device:laptop", now))
+        self.assertEqual(throttle.locked_until("device:laptop", now), 0)
 
     async def test_unlock_refusals(self):
         laptop = self.client()
@@ -178,7 +201,7 @@ class UnlockTests(Gateway):
         for body in (b"[]", b'{"pin": 246810}', b"{"):
             r = await laptop.post("/rotate/unlock", content=body, headers=JSON)
             self.assertEqual(r.status_code, 400, body)
-        self.assertEqual(R.PIN_THROTTLE["failures"], 0, "malformed requests are not guesses")
+        self.assertEqual(R.PIN_THROTTLE.failures, {}, "malformed requests are not guesses")
         R.PANEL_PIN = None
         r = await self.unlock(laptop)
         self.assertEqual((r.status_code, r.json()["reason"]), (403, "no_pin"))

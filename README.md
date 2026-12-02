@@ -1379,9 +1379,11 @@ The first write asks for the PIN code. `POST /rotate/unlock` with
 `/rotate` (`Secure` over HTTPS) that unlocks writes for 5 minutes from entry,
 not from the last use. The unlock belongs to whoever entered it: the
 `Tailscale-User-Login` identity, or the device key's name. Unlocks are kept in
-memory, so a restart locks the panel. After 5 wrong PIN codes every unlock is
-refused for 15 minutes; the gateway logs it, records a `panel_pin_locked`
-event, and audits each failure.
+memory, so a restart locks the panel. After 5 wrong PIN codes from one identity
+within 15 minutes, that identity's unlocks are refused for 15 minutes; after 20
+wrong codes within 15 minutes from all identities together, everyone's are. The
+gateway logs a lockout, records a `panel_pin_locked` event, and audits each
+failure. The counts and lockouts are kept in memory: a restart clears them.
 
 ## Comparison with similar projects
 
