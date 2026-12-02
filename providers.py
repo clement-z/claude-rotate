@@ -73,10 +73,11 @@ CODEX_REFRESH_FALLBACK_S = 8 * 86400  # Codex's age rule, for a token without a 
 # no model call. The Sign in with ChatGPT route carries no quota headers on /responses.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 USAGE_POLL_S = 300
-HISTORY_DAYS = 14
+HISTORY_DAYS = 31  # the panel's longest range is 30 days
 QUOTA_BUCKET_S = 300
+THIN_AFTER_DAYS, THIN_BUCKET_S = 14, 1800  # older readings keep one per 30 minutes
 QUOTA_MAX_SERIES = 16
-QUOTA_MAX_POINTS = HISTORY_DAYS * 86400 // QUOTA_BUCKET_S + 1
+QUOTA_MAX_POINTS = HISTORY_DAYS * 86400 // QUOTA_BUCKET_S + 1  # a memory bound; prune() thins what is kept and served
 QUOTA_SOURCES = {"usage", "images", "inference"}
 QUOTA_ID = re.compile(r"[a-z0-9_]{1,48}")
 QUOTA_RESET_MAX = 253402300800  # the end of year 9999
@@ -355,10 +356,12 @@ class QuotaHistory:
             self.dirty = True
 
     def prune(self, now: float) -> None:
-        cutoff = now - HISTORY_DAYS * 86400
+        cutoff, thin = now - HISTORY_DAYS * 86400, now - THIN_AFTER_DAYS * 86400
         for key, points in list(self.series.items()):
-            for bucket, point in list(points.items()):
-                if not cutoff <= point[0] <= now:
+            latest = {}  # 30-minute slot -> latest reading in it, for readings older than `thin`
+            for bucket, point in sorted(points.items(), key=lambda item: item[1][0], reverse=True):
+                slot = int(point[0] // THIN_BUCKET_S)
+                if not cutoff <= point[0] <= now or point[0] < thin and latest.setdefault(slot, bucket) != bucket:
                     del points[bucket]
                     self.dirty = True
             if not points:

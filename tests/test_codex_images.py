@@ -444,7 +444,7 @@ async def history_checks():
         good = [start, 11, None, "usage"]
         valid = {"limit": "codex", "minutes": 300, "points": [
             [start + 300, 20, reset, "usage"], [start + 290, 12, None, "images"], good,
-            [now + 1, 50, None, "usage"], [now - 15*86400, 70, None, "usage"], [now, 101, None, "usage"],
+            [now + 1, 50, None, "usage"], [now - 32*86400, 70, None, "usage"], [now, 101, None, "usage"],
             [now, float("nan"), None, "usage"], [now, 10, False, "usage"], [now, 10, None, {}], "bad"]}
         path.write_text(json.dumps({"version": 1, "providers": {
             "openai": [valid, {"limit": "<invalid>", "minutes": 300, "points": [good]}, None],
@@ -470,8 +470,8 @@ async def history_checks():
             pass
         check("orderly shutdown flushes pending observations",
               json.loads(path.read_text())["providers"] == R.quota_history_snapshot(now))
-        now += P.HISTORY_DAYS * 86400 + 1
-        R.save_quota_history(now)
+        # A later clock for this check only: past 30 days the fixture's refresh token has expired.
+        R.save_quota_history(now + P.HISTORY_DAYS * 86400 + 1)
         check("idle maintenance prunes expired observations from memory and disk",
               not OAI.quota_history.series and not json.loads(path.read_text())["providers"])
 

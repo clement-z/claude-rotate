@@ -20,7 +20,7 @@ Per request, the proxy:
      account is spent (hold_max_s), so unattended runs finish on their own,
   8. refreshes the usage of idle accounts with a 1-token request every
      refresh_idle_s, so quota spent outside the proxy is seen before a switch,
-  9. keeps 14 days of weekly usage for the panel's chart and run-out estimate,
+  9. keeps 31 days of weekly usage for the panel's chart and run-out estimate,
      daily totals per device and model for its 7-day, 30-day and all-time views,
      and per-account daily totals for each subscription's billing periods.
 
