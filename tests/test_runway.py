@@ -84,9 +84,51 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((claude["default"]["claim"], claude["default"]["minutes_left"]), ("5h", 110))
         self.assertEqual(claude["default"]["next_reset"], self.now + 3 * 3600)
         self.assertEqual(set(claude["default"]["claims"]), {"7d", "5h"})
-        self.assertEqual((claude["fable"]["claim"], claude["fable"]["minutes_left"]), ("7d", 240))
+        # The 5h window stops Fable too.
+        self.assertEqual((claude["fable"]["claim"], claude["fable"]["minutes_left"]), ("5h", 110))
         self.assertEqual(claude["fable"]["claims"]["7d_oi"]["minutes_left"], 1880)  # b's allowance unknown
-        self.assertEqual(set(claude["fable"]["claims"]), {"7d_oi", "7d"})
+        self.assertEqual(set(claude["fable"]["claims"]), {"7d_oi", "7d", "5h"})
+
+    def test_a_claim_that_resets_first_does_not_bind(self):
+        accounts = self.state["accounts"]
+        accounts["a"]["claims"]["5h"] = reading(0.5, self.now + 1800)
+        accounts["b"]["claims"]["5h"] = reading(0.2, self.now + 1800)
+        accounts["b"]["claims"]["7d_oi"] = reading(0.5, self.now + 86400)
+        R.record_runway(self.now)
+        self.set_util("a", "7d", 0.3)
+        self.set_util("a", "5h", 0.7)
+        R.record_runway(self.now + 1200)
+        with patch.object(R, "api_cost", side_effect=[1.0, 1.0]):
+            R.note_burn({"device": "laptop", "model": "claude-opus-5"}, self.now + 1200)
+            R.note_burn({"device": "ci", "model": "claude-fable-5"}, self.now + 1200)
+        default = R.runway_report(self.now + 1200)["anthropic"]["default"]
+        # 5h runs out in 110 minutes but resets in 10: the weekly claim binds.
+        self.assertTrue(default["claims"]["5h"]["relieved"])
+        self.assertEqual((default["claim"], default["minutes_left"], default["relieved"]), ("7d", 240, False))
+        self.assertEqual(default["devices"], {"laptop": 0.5, "ci": 0.5})
+
+        def low(threshold):
+            with patch.multiple(R, ALERT_CFG={"runway_low_minutes": threshold, "missing_quota_headers_after": 5},
+                                STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
+                return {key: value for key, value in R.webhook_alerts(self.now + 1200).items()
+                        if key[0] == "runway_low"}
+
+        alerts = low(300)
+        self.assertEqual(set(alerts), {("runway_low", "anthropic/default"), ("runway_low", "anthropic/fable")})
+        self.assertEqual(alerts["runway_low", "anthropic/default"]["claim"], "7d")
+        self.assertEqual(low(200), {})
+
+    def test_when_every_claim_resets_first_the_soonest_is_reported_relieved(self):
+        for name in ("a", "b"):
+            claims = self.state["accounts"][name]["claims"]
+            claims["7d"] = reading(claims["7d"]["utilization"], self.now + 3600)
+            claims["5h"] = reading(0.5 if name == "a" else 0.2, self.now + 1800)
+        R.record_runway(self.now)
+        self.set_util("a", "7d", 0.3)
+        self.set_util("a", "5h", 0.7)
+        R.record_runway(self.now + 1200)
+        default = R.runway_report(self.now + 1200)["anthropic"]["default"]
+        self.assertEqual((default["claim"], default["minutes_left"], default["relieved"]), ("5h", 110, True))
 
     def test_a_new_window_counts_its_usage_and_a_rejected_token_leaves_the_pool(self):
         R.record_runway(self.now)
@@ -183,7 +225,9 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         key = ("runway_low", "anthropic/fable")
 
         def low(minutes, opened, reset=None):
-            entry = {"minutes_left": minutes, "next_reset": reset or self.now + 86400, "unknown_accounts": 0}
+            reset = reset or self.now + 86400
+            entry = {"minutes_left": minutes, "next_reset": reset, "unknown_accounts": 0,
+                     "relieved": minutes is not None and reset <= self.now + minutes * 60}
             with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
                     patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
                                    STORAGE_ERRORS={}, LAST_LOOP_OK=self.now):

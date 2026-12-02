@@ -1496,21 +1496,27 @@ def webhook_alerts(now: float, opened=()) -> dict:
     threshold = ALERT_CFG.get("runway_low_minutes", 60)
     for provider, families in runway_report(now).items():
         for family, entry in families.items():
-            minutes, reset = entry["minutes_left"], entry["next_reset"]
             key = ("runway_low", f"{provider}/{family}")
-            # A reset that comes before the runway ends is relief, not a shortfall.
-            relieved = minutes is not None and bool(reset) and reset <= now + minutes * 60
             if key in opened:
+                # The binding claim runs out first among those that do so before their reset.
                 # Clear well above the threshold, not on a small wobble, and not while the
                 # estimate is missing (idle, or collecting after a restart).
-                low = not relieved and (minutes is None or minutes < threshold * 1.5)
+                minutes = entry["minutes_left"]
+                low = not entry.get("relieved") and (minutes is None or minutes < threshold * 1.5)
+                claim = entry.get("claim")
             else:
+                # Any claim of the family that runs out within the threshold before its reset.
                 # An account whose allowance is unknown may hold plenty: wait for its reading.
-                low = (minutes is not None and minutes < threshold and not relieved
-                       and not entry.get("unknown_accounts"))
+                short = [(c, e) for c, e in (entry.get("claims") or {None: entry}).items()
+                         if e["minutes_left"] is not None and e["minutes_left"] < threshold
+                         and not e.get("relieved") and not e.get("unknown_accounts")]
+                low = bool(short)
+                claim, entry = min(short, key=lambda item: item[1]["minutes_left"]) if short else (None, entry)
+                minutes = entry["minutes_left"]
             if low:
                 alerts[key] = {
-                    "provider": provider, "family": family, "minutes_left": minutes, "next_reset": reset,
+                    "provider": provider, "family": family, "minutes_left": minutes,
+                    "next_reset": entry["next_reset"], **({"claim": claim} if claim else {}),
                     "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."
                     if minutes is not None else "Quota was low; no current burn estimate."}
     for op, entry in STORAGE_ERRORS.items():
@@ -1882,7 +1888,7 @@ RUNWAY_SEEN: dict = {}  # source -> member -> (utilization, reset) at the last s
 RUNWAY_SPENT: dict = {}  # source -> weekly-quota rises summed (weighted fraction of one quota)
 RUNWAY_BURNS: deque = deque()  # (ts, family source, device, estimated cost) of recent requests
 # The claims that can stop each Claude family; the family's runway is the shortest.
-CLAUDE_FAMILY_CLAIMS = {"default": ("7d", "5h"), "fable": ("7d_oi", "7d")}
+CLAUDE_FAMILY_CLAIMS = {"default": ("7d", "5h"), "fable": ("7d_oi", "7d", "5h")}
 WEEK_MINUTES = 7 * 24 * 60
 
 
@@ -2008,14 +2014,19 @@ def runway_entry(source: tuple, group: dict, spent: dict, base, now: float) -> d
         entry["minutes_left"] = round(left / rate / 60)
     else:
         entry["note"] = "no measurable burn in the last 30 minutes"
+    minutes, reset = entry["minutes_left"], entry["next_reset"]
+    # A reset that comes before the quota runs out is relief, not a shortfall.
+    entry["relieved"] = minutes is not None and reset is not None and reset <= now + minutes * 60
     return entry
 
 
 def binding_claim(entries: dict) -> str:
-    """The claim that runs out first; without an estimate, the one with the least left."""
+    """The claim that runs out first among those that run out before their reset; if each
+    resets first, the one that runs out first; without an estimate, the one with the least left."""
     timed = [claim for claim, entry in entries.items() if entry["minutes_left"] is not None]
-    if timed:
-        return min(timed, key=lambda claim: entries[claim]["minutes_left"])
+    short = [claim for claim in timed if not entries[claim]["relieved"]]
+    if short or timed:
+        return min(short or timed, key=lambda claim: entries[claim]["minutes_left"])
     return min(entries, key=lambda claim: entries[claim]["left_percent"])
 
 
@@ -2036,8 +2047,8 @@ def runway_report(now: float) -> dict:
                                          "devices": {}, "note": "no quota readings yet"}
             continue
         claim = binding_claim(entries)
-        # The 7d and 5h claims count every Claude request; 7d_oi only Fable ones.
-        families = [f for f, fc in CLAUDE_FAMILY_CLAIMS.items() if claim in fc] if claim != "7d_oi" else ["fable"]
+        # Every family that spends the claim: 7d and 5h count every Claude request, 7d_oi Fable ones.
+        families = [f for f, fc in CLAUDE_FAMILY_CLAIMS.items() if claim in fc]
         report[ANTHROPIC][family] = entries[claim] | {
             "claim": claim, "claims": entries, "accounts": len(members[ANTHROPIC, claim]),
             "devices": device_shares(now, {(ANTHROPIC, f) for f in families})}
