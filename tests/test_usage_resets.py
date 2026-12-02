@@ -18,6 +18,8 @@ import rotator as R
 
 sys.path.insert(0, str(ROOT / "tests"))
 from test_alerts import Receiver  # noqa: E402
+from test_panel_pin import JSON, Gateway  # noqa: E402
+import providers as P  # noqa: E402
 
 
 def record(rid="a1b2c3d4e5f6", target="acct-1", kind="claude", type_="weekly", expires_at=None, **fields):
@@ -260,6 +262,175 @@ class ReminderTests(Files):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 R.load_alert_config({"reset_reminders": bad})
         self.assertIn("reset_expiring", R.WEBHOOK_EVENTS)
+
+
+class ResetApiTests(Gateway):
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.tmp.name) / "usage_resets.json"
+        self.codex = Mock(kind="openai-siwc", refresh_usage=AsyncMock(return_value=True), quota_history=None)
+        self.codex.status.return_value = {"kind": "openai-siwc", "state": "ok", "quotas": {}}
+        self.probe = AsyncMock()
+        extra = patch.multiple(R, USAGE_RESETS_PATH=self.path, USAGE_RESETS={}, USAGE_RESETS_DIRTY=False,
+                               USAGE_RESETS_BLOCKED=False, PROVIDERS={"chatgpt": self.codex},
+                               probe_account=self.probe)
+        extra.start()
+        self.patches.append(extra)
+
+    async def unlocked(self):
+        client = self.client()
+        self.assertEqual((await self.unlock(client)).status_code, 200)
+        return client
+
+    async def post(self, client, path, body, **headers):
+        return await client.post(path, content=json.dumps(body), headers=JSON | headers)
+
+    async def add(self, client, **fields):
+        body = {"target": "a", "type": "fable", "expires_at": time.time() + 3600} | fields
+        return await self.post(client, "/rotate/resets", body)
+
+    async def settle(self):
+        await asyncio.gather(*R._RESET_TASKS)
+
+    async def test_add_persists_lists_and_audits(self):
+        client = await self.unlocked()
+        expires = time.time() + 3600
+        r = await self.add(client, expires_at=expires, note="fake note")
+        self.assertEqual(r.status_code, 200, r.text)
+        rec = r.json()["reset"]
+        self.assertEqual({k: rec[k] for k in ("target", "kind", "type", "expires_at", "note", "status")},
+                         {"target": "a", "kind": "claude", "type": "fable", "expires_at": expires,
+                          "note": "fake note", "status": "pending"})
+        self.assertEqual(list(R.load_usage_resets()), [rec["id"]])
+        listed = (await client.get("/rotate/status")).json()["usage_resets"]
+        self.assertEqual([r["id"] for r in listed], [rec["id"]])
+        row = self.audit_rows()[-1]
+        self.assertEqual((row["admin"], row["reset_id"], row["identity"]), ("usage_reset_added", rec["id"], "device:laptop"))
+        r = await self.add(client, target="chatgpt", type="weekly")
+        self.assertEqual((r.status_code, r.json()["reset"]["kind"]), (200, "openai-siwc"))
+
+    async def test_add_validation(self):
+        client = await self.unlocked()
+        now = time.time()
+        for fields in ({"target": "unknown"}, {"target": "chatgpt"}, {"type": "monthly"},
+                       {"expires_at": now - 1}, {"expires_at": now + 400 * 86400}, {"expires_at": "tomorrow"},
+                       {"expires_at": True}, {"note": "x" * 201}, {"note": "bad\u0007note"}, {"extra": 1}):
+            with self.subTest(fields=fields):
+                self.assertEqual((await self.add(client, **fields)).status_code, 400)
+        self.assertEqual(R.USAGE_RESETS, {})
+
+    async def test_write_refusals(self):
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="fable")
+        laptop = self.client()
+        writes = (("/rotate/resets", {"target": "a", "type": "5h", "expires_at": time.time() + 600}),
+                  ("/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True}),
+                  ("/rotate/resets/delete", {"id": "a1b2c3d4e5f6", "confirm": True}))
+        for path, body in writes:
+            with self.subTest(path=path):
+                r = await self.post(laptop, path, body)
+                self.assertEqual((r.status_code, r.json()["reason"]), (401, "locked"))
+                r = await self.post(laptop, path, body, **{"sec-fetch-site": "cross-site"})
+                self.assertEqual(r.status_code, 403)
+                with patch.object(R, "PANEL_PIN", None):
+                    r = await self.post(laptop, path, body)
+                self.assertEqual((r.status_code, r.json()["reason"]), (403, "no_pin"))
+        await self.unlock(laptop)
+        for path, _ in writes[1:]:
+            for confirm in ({}, {"confirm": "yes"}, {"confirm": False}):
+                with self.subTest(path=path, confirm=confirm):
+                    r = await self.post(laptop, path, {"id": "a1b2c3d4e5f6"} | confirm)
+                    self.assertEqual((r.status_code, r.json()["reason"]), (400, "confirm"))
+            r = await self.post(laptop, path, {"id": "000000000000", "confirm": True})
+            self.assertEqual(r.status_code, 404)
+        self.assertEqual(R.USAGE_RESETS["a1b2c3d4e5f6"]["status"], "pending")
+        self.probe.assert_not_called()
+
+    async def test_delete(self):
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a")
+        client = await self.unlocked()
+        r = await self.post(client, "/rotate/resets/delete", {"id": "a1b2c3d4e5f6", "confirm": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual((R.USAGE_RESETS, R.load_usage_resets()), ({}, {}))
+        self.assertEqual(self.audit_rows()[-1]["admin"], "usage_reset_deleted")
+
+    async def test_applying_a_fable_reset_lifts_a_block_held_by_a_7d_oi_reading(self):
+        now = time.time()
+        later = now + 5 * 86400
+        self.state["accounts"]["a"] = {
+            "claims": {"7d_oi": {"utilization": 1, "reset": later, "status": "rejected", "seen_at": now - 60},
+                       "7d": {"utilization": 0.5, "reset": later, "seen_at": now - 60}},
+            "blocks_by_family": {"fable": {"until": later, "reason": "rejected", "quota": True}}}
+        self.state["accounts"]["b"] = {"auth_failed": True}
+        self.assertFalse(R.usable("a", "fable"))
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_="fable")
+        client = await self.unlocked()
+        r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        await self.settle()
+        self.assertTrue(R.usable("a", "fable"))
+        self.assertEqual(R.select_account("fable", time.time()), "a")
+        info = self.state["accounts"]["a"]
+        self.assertEqual(set(info["claims"]), {"7d"}, "the 7d reading stays")
+        self.assertNotIn("fable", info["blocks_by_family"])
+        self.probe.assert_awaited_once_with("a")
+        rec = R.load_usage_resets()["a1b2c3d4e5f6"]
+        self.assertEqual(rec["status"], "applied")
+        self.assertAlmostEqual(rec["applied_at"], time.time(), delta=5)
+        self.assertEqual(self.audit_rows()[-1]["admin"], "usage_reset_applied")
+        again = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+        self.assertEqual(again.status_code, 409)
+
+    async def test_each_type_clears_its_own_claims_and_blocks(self):
+        now = time.time()
+        later = now + 86400
+        full = {"utilization": 1, "reset": later}
+        for type_, claims, blocks in (("5h", {"7d", "7d_oi"}, {"default", "fable"}),
+                                      ("weekly", {"5h", "7d_oi"}, set()),
+                                      ("fable", {"5h", "7d"}, {"default"})):
+            with self.subTest(type=type_):
+                self.state["accounts"]["a"] = {
+                    "claims": {claim: dict(full) for claim in ("5h", "7d", "7d_oi")},
+                    "util_5h": 1, "util_7d": 1,
+                    "blocks_by_family": {f: {"until": later, "reason": "rejected", "quota": True}
+                                         for f in ("default", "fable")}}
+                R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="a", type_=type_,
+                                                        expires_at=now - 60, status="expired")
+                client = await self.unlocked()
+                r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+                self.assertEqual(r.status_code, 200, "an expired reset can still be marked applied")
+                info = self.state["accounts"]["a"]
+                self.assertEqual(set(info["claims"]), claims)
+                self.assertEqual(set(info["blocks_by_family"]), blocks)
+                self.assertEqual("util_5h" in info, "5h" in claims, "the legacy fields follow")
+        await self.settle()
+
+    async def test_applying_a_codex_reset_refreshes_its_usage(self):
+        R.USAGE_RESETS["a1b2c3d4e5f6"] = record(target="chatgpt", kind="openai-siwc", type_="weekly")
+        client = await self.unlocked()
+        r = await self.post(client, "/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        await self.settle()
+        self.codex.refresh_usage.assert_awaited_once_with()
+        self.probe.assert_not_called()
+
+
+class ProviderRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_usage_reads_the_plan_usage_now(self):
+        figures = {"codex": {"primary": {"used_percent": 0, "window_minutes": 10080, "resets_at": 0}}}
+        seen = []
+        images = Mock(usage_at=time.time())
+
+        async def usage():
+            seen.append(images.usage_at)
+            return figures
+
+        images.usage = usage
+        provider = Mock(images=images)
+        self.assertTrue(await P.OpenAISiwc.refresh_usage(provider))
+        self.assertEqual(seen, [0.0], "the five-minute poll interval does not hold it back")
+        provider.record_quotas.assert_called_once()
+        self.assertEqual(provider.record_quotas.call_args.args[:2], (figures, "usage"))
+        self.assertFalse(await P.OpenAISiwc.refresh_usage(Mock(images=None)))
 
 
 if __name__ == "__main__":

@@ -2583,6 +2583,138 @@ async def rotate_unlock(request: Request):
     return response
 
 
+RESET_FIELDS = {"target", "type", "expires_at", "note"}
+RESET_MAX_AHEAD_S = 366 * 86400
+# What applying a reset of each type refills: the claim readings and family blocks it clears.
+RESET_CLEARS = {"5h": (("5h",), ()), "weekly": (("7d",), MODEL_FAMILIES), "fable": (("7d_oi",), ("fable",))}
+_RESET_TASKS: set = set()
+
+
+def reset_refusal(error: str, status: int = 400, reason: str | None = None) -> JSONResponse:
+    return JSONResponse({"error": error} | ({"reason": reason} if reason else {}), status_code=status)
+
+
+@app.post("/rotate/resets")
+async def rotate_add_reset(request: Request):
+    """Record a usage reset: {"target", "type", "expires_at" (Unix seconds), optional "note"}."""
+    if refusal := panel_write_refusal(request):
+        return refusal
+    body = await json_object(request)
+    if body is None or set(body) - RESET_FIELDS:
+        return reset_refusal("send target, type, expires_at and an optional note")
+    now = time.time()
+    kind = reset_targets().get(body.get("target")) if isinstance(body.get("target"), str) else None
+    if kind is None:
+        return reset_refusal("target must be a Claude account or an openai-siwc provider")
+    if body.get("type") not in RESET_TYPES or (kind != "claude" and body["type"] == "fable"):
+        return reset_refusal("type must be 5h or weekly, or fable for a Claude account")
+    expires = body.get("expires_at")
+    if not providers.number(expires) or isinstance(expires, bool) or not now < expires <= now + RESET_MAX_AHEAD_S:
+        return reset_refusal("expires_at must be a time in the coming year, in Unix seconds")
+    note = body.get("note")
+    note = note.strip() or None if isinstance(note, str) else note
+    if note is not None and (not isinstance(note, str) or len(note) > RESET_NOTE_MAX or not note.isprintable()):
+        return reset_refusal(f"note must be printable text of at most {RESET_NOTE_MAX} characters")
+    sweep_usage_resets(now)
+    if len(USAGE_RESETS) >= MAX_USAGE_RESETS:
+        return reset_refusal("too many usage resets recorded; delete some first", 409)
+    rec = {"id": secrets.token_hex(6), "target": body["target"], "kind": kind, "type": body["type"],
+           "expires_at": expires, "note": note, "created_at": now, "status": "pending", "applied_at": None,
+           "reminders_sent": []}
+    USAGE_RESETS[rec["id"]] = rec
+    save_usage_resets()
+    audit_admin({"admin": "usage_reset_added", "identity": panel_identity(request), "reset_id": rec["id"],
+                 "target": rec["target"], "type": rec["type"], "expires_at": expires})
+    return {"reset": reset_view(rec, now)}
+
+
+async def confirmed_reset(request: Request) -> tuple[dict | None, JSONResponse | None]:
+    """The record a confirmed applied or delete action names."""
+    if refusal := panel_write_refusal(request):
+        return None, refusal
+    body = await json_object(request)
+    if body is None or not isinstance(body.get("id"), str) or set(body) - {"id", "confirm"}:
+        return None, reset_refusal("send {\"id\": ..., \"confirm\": true}")
+    if body.get("confirm") is not True:
+        return None, reset_refusal("confirm the action with \"confirm\": true", reason="confirm")
+    rec = USAGE_RESETS.get(body["id"])
+    return (rec, None) if rec else (None, reset_refusal("no such usage reset", 404))
+
+
+@app.post("/rotate/resets/applied")
+async def rotate_reset_applied(request: Request):
+    """Mark a reset applied, then re-read the account so routing sees the refilled quota."""
+    rec, refusal = await confirmed_reset(request)
+    if refusal:
+        return refusal
+    if rec["status"] == "applied":
+        return reset_refusal("this usage reset is already marked applied", 409)
+    now = time.time()
+    rec.update(status="applied", applied_at=now)
+    save_usage_resets()
+    refresh = await refresh_after_reset(rec)
+    audit_admin({"admin": "usage_reset_applied", "identity": panel_identity(request), "reset_id": rec["id"],
+                 "target": rec["target"], "type": rec["type"], "refresh": refresh})
+    return {"reset": reset_view(rec, now), "refresh": refresh}
+
+
+@app.post("/rotate/resets/delete")
+async def rotate_reset_delete(request: Request):
+    rec, refusal = await confirmed_reset(request)
+    if refusal:
+        return refusal
+    USAGE_RESETS.pop(rec["id"], None)
+    save_usage_resets()
+    audit_admin({"admin": "usage_reset_deleted", "identity": panel_identity(request), "reset_id": rec["id"],
+                 "target": rec["target"], "type": rec["type"], "status": rec["status"]})
+    return {"deleted": rec["id"]}
+
+
+def clear_reset_quota(name: str, reset_type: str) -> None:
+    """Forget what an applied reset refilled. Idle probes use Haiku and report no 7d_oi,
+    and routing sends no Fable request to a blocked account, so without this a Fable block
+    would last until the old reset. If the reset was not really applied, the next request
+    gets a 429 and the block comes back."""
+    info = STATE["accounts"].setdefault(name, {})
+    claims, families = RESET_CLEARS[reset_type]
+    info["claims"] = account_claims(info)
+    for claim in claims:
+        info["claims"].pop(claim, None)
+    for family in families:
+        info.get("blocks_by_family", {}).pop(family, None)
+    sync_legacy_claims(info)
+
+
+def start_reset_task(coro) -> None:
+    def done(task: asyncio.Task) -> None:
+        _RESET_TASKS.discard(task)
+        if not task.cancelled() and (exc := task.exception()):
+            print(f"warning: refresh after a usage reset failed ({type(exc).__name__})", file=sys.stderr)
+
+    task = asyncio.create_task(coro)
+    _RESET_TASKS.add(task)
+    task.add_done_callback(done)
+
+
+async def refresh_after_reset(rec: dict) -> str:
+    """Re-read the target now; returns what was started."""
+    if rec["kind"] == "claude":
+        if rec["target"] not in ACCOUNTS:
+            return "account_gone"
+        async with state_lock:
+            clear_reset_quota(rec["target"], rec["type"])
+            save_state()
+        start_reset_task(probe_account(rec["target"]))
+        return "probe"
+    provider = PROVIDERS.get(rec["target"])
+    if getattr(provider, "kind", None) != "openai-siwc":
+        return "provider_gone"
+    if not getattr(provider, "images", True):
+        return "no_usage_query"
+    start_reset_task(provider.refresh_usage())
+    return "usage_query"
+
+
 def pin_throttled(now: float) -> JSONResponse:
     minutes = max(1, round((PIN_THROTTLE["locked_until"] - now) / 60))
     return JSONResponse({"error": f"Too many wrong PIN codes; try again in {minutes} min.", "reason": "throttled"},

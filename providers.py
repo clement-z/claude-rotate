@@ -710,6 +710,17 @@ class OpenAISiwc:
         if not self.down and self._remaining() < REFRESH_AHEAD_S:
             await self.refresh(self.rec["access_token"])
 
+    async def refresh_usage(self) -> bool:
+        """Read the plan's usage now, as after a usage reset was applied. Only the images
+        login can query it; without one, False and the figures wait for the next answer."""
+        if not self.images:
+            return False
+        self.images.usage_at = 0.0
+        usage = await self.images.usage()
+        if usage:
+            self.record_quotas(usage, "usage", time.time())
+        return True
+
     def record_quotas(self, quotas: dict, source: str, seen: float) -> None:
         slots = ("primary", "secondary")
         for limit, figures in quotas.items():
