@@ -56,7 +56,11 @@ def demo(now: float) -> dict:
     back = a_reset + 7 * D
     projection = [[round(now), used, 200], [round(full), 200, 200], [round(back), 200, 200],
                   [round(back), 100, 200], [round(now + 7.5 * D), 100 + min(100, 30 * (now + 7.5 * D - back) / D), 200]]
-    codex = [[t, u, o_reset + 7 * D, "usage"] for t, u in week(now, [o_reset], 12, now - 8 * D, 300, 15.0)]
+    codex = [[t, u, o_reset + 7 * D, "usage"] for t, u in week(now, [o_reset], 30, now - 8 * D, 300, 15.0)]
+    o_rate = codex[-1][1] - next(p[1] for p in codex if p[0] >= now - D)  # points a day; enough to run out before the reset
+    o_full, o_back, o_end = now + (100 - codex[-1][1]) / o_rate * D, o_reset + 7 * D, now + 7.5 * D
+    o_projection = [[round(now), codex[-1][1]], [round(o_full), 100], [round(o_back), 100], [round(o_back), 0],
+                    [round(o_end), round(min(100, o_rate * (o_end - o_back) / D), 1)]]
     claim = lambda u, reset: {"label": "7d", "families": ["default", "fable"], "effective_utilization": u,
                               "threshold": .98, "freshness": "current", "status": "allowed", "reset": reset, "seen_at": now - 60}
     five = lambda u: {"label": "5h", "families": ["default", "fable"], "effective_utilization": u, "threshold": .8,
@@ -101,7 +105,8 @@ def demo(now: float) -> dict:
         "alerts": [],
     }
     return {"/rotate/status": status, "/rotate/stats": stats,
-            "/rotate/quota-history": {"as_of": now, "providers": {"openai": [{"limit": "codex", "minutes": 10080, "points": codex}]}},
+            "/rotate/quota-history": {"as_of": now, "providers": {"openai": [{"limit": "codex", "minutes": 10080, "points": codex,
+                                                                                 "projection": o_projection, "eta": round(o_full), "note": None}]}},
             "/rotate/quota-rate": {"computed_at": now - 300, "summary": [], "fits": []}}
 
 
