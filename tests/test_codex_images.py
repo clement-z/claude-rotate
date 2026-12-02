@@ -401,7 +401,14 @@ async def history_checks():
             admission.active = 0
         check("the uncached history endpoint serves observations even at proxy capacity",
               reply.status_code == 200 and reply.headers["cache-control"] == "no-store"
-              and reply.json() == {"as_of": now, "providers": saved})
+              and reply.json()["as_of"] == now
+              and {n: [{k: e[k] for k in ("limit", "minutes", "points")} for e in series]
+                   for n, series in reply.json()["providers"].items()} == saved)
+        served = {(e["limit"], e["minutes"]): e for e in reply.json()["providers"]["openai"]}
+        check("the Codex weekly entry adds a projection, eta and note; other entries do not",
+              served["codex", 10080] | R.codex_projection(served["codex", 10080]["points"], now, 10080)
+              == served["codex", 10080] and "projection" in served["codex", 10080]
+              and all("projection" not in e for key, e in served.items() if key != ("codex", 10080)))
         body = (await C.get("/rotate/status", headers={"authorization": f"Bearer {DESK}"})).json()
         check("status still serves latest figures without including quota history",
               body["providers"]["openai"]["quotas"] == OAI.quotas

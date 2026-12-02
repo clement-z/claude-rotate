@@ -181,6 +181,40 @@ R.HISTORY = []
 check("no rate without an hour of history", R.weekly_outlook(now)["eta"] is None
       and "not enough history" in R.weekly_outlook(now)["note"])
 
+# --- OpenAI weekly projection: the same method on one Codex weekly window ---
+t0 = 1_800_000_000
+
+
+def codex(values, reset, step=1800):
+    """[seen, used, reset, source] ending at t0, one per step."""
+    return [[t0 - (len(values) - 1 - k) * step, v, reset, "usage"] for k, v in enumerate(values)]
+
+
+rising = codex([40 + k / 2 for k in range(49)], t0 + 50 * H)  # 1 point/h over 24 h
+out = R.codex_projection(rising, t0, 10080)
+check("OpenAI usage reaching 100% before its reset: flat until resets_at, then 0 and rising",
+      out["projection"] == [[t0, 64], [t0 + 36 * H, 100], [t0 + 50 * H, 100], [t0 + 50 * H, 0],
+                            [t0 + 150 * H, 100], [t0 + 180 * H, 100]]
+      and out["eta"] == t0 + 36 * H and out["note"] is None)
+out = R.codex_projection(codex([30] * 49, t0 + 50 * H), t0, 10080)
+check("no rise over 24 h: no projection, a note",
+      out["projection"] == [] and out["eta"] is None and "did not rise" in out["note"])
+out = R.codex_projection(codex([10 - 4.8 + k / 10 for k in range(49)], t0 + 20 * H), t0, 10080)
+check("a reset inside the horizon with headroom drops to 0 at resets_at",
+      out["projection"] == [[t0, 10], [t0 + 20 * H, 14], [t0 + 20 * H, 0], [t0 + 180 * H, 32]]
+      and out["eta"] is None)
+out = R.codex_projection(codex([20, 21], t0 + 50 * H), t0, 10080)
+check("less than an hour of history with quota left: no projection, a note",
+      out["projection"] == [] and "not enough history" in out["note"])
+out = R.codex_projection(codex([20] + [100] * 48, t0 + 50 * H), t0, 10080)
+check("time at 100% is not quota left", out["projection"] == [] and "not enough history" in out["note"])
+capped = codex([50 + 5 * k for k in range(11)] + [100] * 14, t0 + 5 * H, H)  # 50 points in 10 h, then 14 h at 100%
+out = R.codex_projection(capped, t0, 10080)
+check("time spent at 100% is left out of the rate: 5 points/h, not 50 over 24 h",
+      out["projection"] == [[t0, 100], [t0, 100], [t0 + 5 * H, 100], [t0 + 5 * H, 0], [t0 + 25 * H, 100],
+                            [t0 + 173 * H, 100], [t0 + 173 * H, 0], [t0 + 180 * H, 35]]
+      and out["eta"] == t0)
+
 R.HISTORY_PATH = tmp / "usage_history.json"
 R.HISTORY = [{"ts": now - 15 * 86400, "accounts": {"a": [0.1, old_a]}}]
 R.record_history(now)

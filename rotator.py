@@ -2143,6 +2143,58 @@ def weekly_outlook(now: float) -> dict:
     return out
 
 
+def codex_projection(points: list, now: float, minutes: int) -> dict:
+    """weekly_outlook's method for one OpenAI weekly window, from its quota history
+    [seen, used %, resets_at, source]: rise at the last 24 h rate (time at 100% left
+    out), flat at 100% until resets_at, 0 there, then the same rate again."""
+    out = {"projection": [], "eta": None, "note": None}
+    spent, last, last_reset, day = 0.0, None, 0, []
+    for seen, used, reset, _ in points:
+        if last is not None:
+            if reset and last_reset and reset > last_reset + 3600:  # a new window: all of it is new usage
+                spent += used
+            elif used > last:
+                spent += used - last
+        last, last_reset = used, max(reset or 0, last_reset)
+        if seen >= now - 86400:
+            day.append((seen, used, spent))
+    span = sum(b[0] - a[0] for a, b in zip(day, day[1:]) if a[1] < 100)
+    if span < 3600:
+        out["note"] = "not enough history with quota left yet to measure a rate"
+        return out
+    rate = (day[-1][2] - day[0][2]) / span  # % per second
+    if rate <= 0:
+        out["note"] = "weekly usage did not rise over the last 24 h"
+        return out
+    if not last_reset:
+        out["note"] = "reset time unknown"
+        return out
+    window, (seen, u), reset = minutes * 60, points[-1][:2], last_reset
+    while reset <= now:  # reset passed with no reading since: assume the next window follows
+        reset += window
+    if seen < reset - window:
+        u = 0.0
+    t, horizon = now, now + PROJECT_DAYS * 86400
+    proj = [[t, u]]
+    while t < horizon:
+        end = min(reset, horizon)
+        full = t + (100 - u) / rate
+        if full < end:
+            proj.append([full, 100.0])
+            u = 100.0
+            if out["eta"] is None:
+                out["eta"] = round(full)
+        else:
+            u += rate * (end - t)
+        proj.append([end, u])
+        if end == reset:
+            u, reset = 0.0, reset + window
+            proj.append([end, u])
+        t = end
+    out["projection"] = [[round(t), round(u, 1)] for t, u in proj]
+    return out
+
+
 # Runway: minutes of runtime left per provider and model family at the burn rate of the
 # last 30 minutes. Samples live in memory; after a restart it collects for 10 minutes.
 RUNWAY_WINDOW_S = 1800
@@ -2432,7 +2484,12 @@ async def rotate_quota_history(request: Request):
     if not panel_allowed(request):
         return JSONResponse({"error": "unknown device key"}, status_code=401)
     now = time.time()
-    return {"as_of": now, "providers": quota_history_snapshot(now)}
+    snapshot = quota_history_snapshot(now)
+    for series in snapshot.values():
+        for entry in series:
+            if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
+                entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
+    return {"as_of": now, "providers": snapshot}
 
 
 @app.get("/rotate/quota-rate")
