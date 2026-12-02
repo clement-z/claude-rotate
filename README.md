@@ -164,10 +164,12 @@ Open `https://HOST.TAILNET.ts.net/rotate/panel?key=DEVICE-KEY`, or set
 `panel_tailnet` to open it without a key from the tailnet
 ([SECURITY.md](SECURITY.md)). It shows when the general weekly quota runs out,
 a meter per account and quota window, and one "Weekly quota" chart: each
-provider's share of its own weekly quota used over the last 7 days, Anthropic in
-red with its projection and each OpenAI (Codex) provider in blue, with a
-sentence per provider above it. 100% is the limit; grey hatching marks time,
-past or projected, when every Anthropic account is at its limit. On a phone the
+provider's share of its own weekly quota used over the last 7 days and projected
+7.5 days ahead, Anthropic in red and each OpenAI (Codex) provider in blue, with a
+sentence per provider above it that says when the quota runs out. 100% is the
+limit; red hatching marks time, past or projected, when every Anthropic account
+is at its limit, and blue hatching when an OpenAI provider is at 100%. The legend
+names the lines; each line ends in a dot with its percentage. On a phone the
 chart covers about 3 days either side of now and never scrolls sideways. Tap for
 values, or switch to a table. The OpenAI cards keep their quota meters. Below
 come quota rates, subscriptions

@@ -221,23 +221,37 @@ the address bar and polls with headers, so a reload needs the original link.
 - OpenAI cards: meters for the plan's latest figures per limit and window
   (5h, 7d, images 24h), warning at 90%.
 - Weekly quota chart: each provider's share of its own weekly quota used over
-  the last 7 days, with a sentence per provider above it. Anthropic is red, with
-  a dashed projection; each `openai-siwc` provider is blue, labelled with its
-  name when more than one is configured, and ends at its last reading; its end
-  label drops the percentage once its weekly window has reset. 100% is the limit. Grey hatching marks time when
-  every Anthropic account is at its limit, projected time included. When the
+  the last 7 days, with a sentence per provider above it. Anthropic is red; each
+  `openai-siwc` provider is blue, its line ending at its last reading. Each has
+  a dashed projection when there is enough history; the OpenAI sentence gives the
+  run-out time when it comes before the window's reset, as the Anthropic one does.
+  The legend names the lines ("Anthropic", and "OpenAI" or the provider names when
+  more than one is configured), the projection and the hatching; no names are
+  written inside the plot. Each line ends in a dot with its percentage at the
+  bottom right, or the top right at the bottom of the plot; labels that would
+  overlap stack in the order of their dots. An OpenAI dot shows no percentage
+  once its weekly window has reset. 100% is the limit. Red hatching (45°) marks
+  time when every Anthropic account is at its limit, blue hatching (135°) time
+  when an OpenAI provider's weekly window is at 100%, past or projected; where
+  both apply they cross. When the
   chart is under 600 px wide it covers about 3 days either side of now. Tap or
   hover for values. **Table** has a row every 6 hours over all the history the
   server keeps (14 days) and the projection: a % column per provider, and an
   "Anthropic used" column with the summed usage of the combined limit, such as
-  "140% of 200%". After now only the Anthropic projection has values; the
-  tooltip and other cells show "–". With several OpenAI providers the table can
+  "140% of 200%". After now only the projections have values; the tooltip and
+  the cells of a line without one show "–". With several OpenAI providers the table can
   scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
   sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
   projection spends the last 24 h rate consume-first and drops at each projected
-  reset. The OpenAI lines come from `/rotate/quota-history`.
+  reset. The OpenAI lines come from `/rotate/quota-history`, where the Codex
+  weekly window (`limit` `codex`, `minutes` 10080) also carries `projection`
+  (`[time, used %]` pairs), `eta` (first time at 100%, or null) and `note` (why
+  there is no projection, or null). The same method: the rise over the last 24 h
+  divided by the time in it with quota left, from the latest reading, flat at
+  100% until `resets_at`, 0 there, then the same rate. When less than an hour
+  of that window had quota left, or usage did not rise, there is no projection.
 - Quota rates: the [quota rate](#quota-rate) summary, recomputed every 10 minutes.
 - Subscriptions: per account or provider with `billing`, the last 13 billing
   periods with prorated price, weekly quota use, hours at the limit and
@@ -266,7 +280,7 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 | `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. |
 | `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
 | `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
-| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. |
 | `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
 ### Panel PIN code
