@@ -254,8 +254,8 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
     def test_an_open_runway_low_clears_after_its_reset_or_a_refill_while_idle(self):
         key = ("runway_low", "anthropic/fable")
 
-        def still_open(recorded, left):
-            claim = {"minutes_left": None, "next_reset": self.now + 86400, "left_percent": left, "relieved": False}
+        def still_open(recorded, left, minutes=None):
+            claim = {"minutes_left": minutes, "next_reset": self.now + 86400, "left_percent": left, "relieved": False}
             entry = claim | {"claim": "7d_oi", "claims": {"7d_oi": claim}}
             with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
                     patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
@@ -267,6 +267,15 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(still_open(opened_at | {"next_reset": self.now - 1}, 10.0), "its reset has passed")
         self.assertFalse(still_open(opened_at, 60.0), "more quota left than when it opened")
         self.assertTrue(still_open({"minutes_left": 20}, 60.0), "an alert from before this record keeps the old rule")
+        # Under burn the estimate decides: one account's 5h window reset, but the claim still
+        # runs out within the threshold.
+        on_5h = {"claim": "5h", "next_reset": self.now - 1, "left_percent": 10.0, "minutes_left": 20}
+        claim = {"minutes_left": 50, "next_reset": self.now + 3 * 3600, "left_percent": 60.0, "relieved": False}
+        entry = claim | {"claim": "5h", "claims": {"5h": claim}}
+        with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
+                patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                               STORAGE_ERRORS={}, LAST_LOOP_OK=self.now):
+            self.assertIn(key, R.webhook_alerts(self.now, opened={key: on_5h}))
 
     def test_an_opening_runway_low_records_its_claim_reset_and_quota_left(self):
         self.set_util("a", "7d_oi", 0.5, self.now + 86400)

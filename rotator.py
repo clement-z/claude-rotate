@@ -1501,16 +1501,18 @@ def webhook_alerts(now: float, opened: dict | None = None) -> dict:
             if key in opened:
                 # The binding claim runs out first among those that do so before their reset.
                 # Clear well above the threshold, not on a small wobble, and not while the
-                # estimate is missing (idle, or collecting after a restart), unless the claim
-                # it opened on has reset or holds more quota than it did then.
+                # estimate is missing (idle, or collecting after a restart). Without an estimate,
+                # it clears once the claim it opened on has reset or holds more quota than it
+                # did then; with one, the threshold and its hysteresis decide.
                 minutes = entry["minutes_left"]
                 low = not entry.get("relieved") and (minutes is None or minutes < threshold * 1.5)
                 recorded = opened.get(key) or {}
                 claim = recorded.get("claim") or entry.get("claim")
                 then = (entry.get("claims") or {}).get(claim, entry) if claim else entry
-                if (providers.number(recorded.get("next_reset")) and recorded["next_reset"] <= now) or (
+                if minutes is None and (
+                        (providers.number(recorded.get("next_reset")) and recorded["next_reset"] <= now) or (
                         providers.number(recorded.get("left_percent")) and providers.number(then.get("left_percent"))
-                        and then["left_percent"] > recorded["left_percent"]):
+                        and then["left_percent"] > recorded["left_percent"])):
                     low = False
             else:
                 # Any claim of the family that runs out within the threshold before its reset.
