@@ -264,6 +264,12 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   await timers.get(10000)();
   assert(chartHTML().includes('<svg width="1100" height="260"'),'the wide chart is taller');
   elements.weekly.clientWidth=360;
+  await timers.get(10000)();
+  const nowBefore=nowX(), seriesBefore=status.weekly.series;
+  status.weekly.series=[[now-2*D,0,100],[now-D,10,100],[now,0,0]];
+  await timers.get(10000)();
+  assert.equal(nowX(),nowBefore,'now is the last sample, even one with no capacity');
+  status.weekly.series=seriesBefore;
   historyOK=false;
   await timers.get(60000)();
   assert.equal(lines('openai'),2,'a failed history fetch keeps the OpenAI lines');

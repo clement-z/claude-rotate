@@ -4003,13 +4003,13 @@ function weeklyAt(l,t,i=1){  // field i at t: the projection interpolates; histo
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
-  let text=(anth?sentence(wk,anth.points.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n])}</div>`).join('');
+  let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n])}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
   // Fit the container: a week back plus the projection, or three days each way on a phone.
   const W=$('weekly').clientWidth||600, narrow=W<600, Hh=narrow?200:260, L=40, R=narrow?8:12, T=24, B=26;
-  const now=anth?anth.points.at(-1)[0]:quotaHistory.as_of, end=anth?.projection.length?anth.projection.at(-1)[0]:now;
+  const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, end=anth?.projection.length?anth.projection.at(-1)[0]:now;
   const x0=now-(narrow?3:7)*D, x1=Math.max(now+1,Math.min(end,now+(narrow?3:7.5)*D));
   const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=v=>T+(100-v)*(Hh-T-B)/100, f=n=>n.toFixed(1);
   const times=new Set();
