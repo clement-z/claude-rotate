@@ -344,6 +344,9 @@ Live per-account quota gauges, straight from Anthropic's rate-limit headers:
   the eligible automatic routes. Each route keeps its preference until the
   account reaches a threshold, runs out of quota or is disabled. **Resume auto**
   clears both route preferences. Device pins take precedence.
+- **Usage resets** — banked resets recorded by hand, with their expiry in local
+  time and the time left, a form to add one, and **Mark applied** and **Delete**
+  buttons. See [Usage resets](#usage-resets).
 - **Weekly quota, all accounts** — the enabled accounts' current general weekly
   usage, summed (blue), against their combined capacity (orange: 100% per
   account, scaled by its plan's weight). Usage drops at each account's weekly
@@ -415,7 +418,12 @@ computation time in Unix seconds and the weekly Fable cost fits. It reports
 `"status":"computing"` before the first attempt completes and includes any
 audit or history errors in `source_errors`. It uses the same panel authorization and
 `Cache-Control: no-store`.
-Both panel writes require same-origin JSON. `POST /rotate/switch` takes
+Every panel write requires same-origin JSON and an unlock by the panel PIN code
+(see [Usage resets](#usage-resets)): `POST /rotate/switch`, `POST /rotate/device-pin`
+and the three usage reset writes. Without an unlock they answer 401 with
+`"reason": "locked"`, and the panel asks for the PIN code and retries. Without a
+configured PIN code they answer 403 with `"reason": "no_pin"`: run
+`sudo claude-rotate-admin set-panel-pin`. `POST /rotate/switch` takes
 `{"account": NAME}` or `{"auto": true}`. `POST /rotate/device-pin` takes
 `{"device": NAME, "account_pin": {"account": ACCOUNT, "mode": MODE}}`.
 Use `"account_pin": null` for Auto until restart or send `"use_config": true`
@@ -942,7 +950,8 @@ sum the amounts available in the retained audit records.
 | `refresh_idle_s` | send an account with no quota headers for this long a 1-token `claude-haiku-4-5` request (~9 tokens of its quota) to read current usage (default 1800). Set to 0 to skip ordinary idle probes. Rejected tokens are checked every five minutes. |
 | `panel_tailnet` | `true` lets tailnet users open the panel without a device key, trusting the `Tailscale-User-Login` header from Tailscale Serve; requires a loopback `bind` (default false). See [SECURITY.md](SECURITY.md). |
 | `prices_per_mtok` | `[input, output]` or `[input, output, cached input]` dollars per MTok for the cost columns. The longest pattern in the model ID wins. Entries change or add to `BUILTIN_PRICES` in `pricing.py`. Without a cached-input price, cache reads cost 0.1× input. Default `{}`. |
-| `alerts` | `device_tokens_per_hour`, `util_warn`, `missing_quota_headers_after` (default 5), `runway_low_minutes` (default 60), and optional [webhook](#webhook-alerts) |
+| `alerts` | `device_tokens_per_hour`, `util_warn`, `missing_quota_headers_after` (default 5), `runway_low_minutes` (default 60), `reset_reminders` (minutes before a [usage reset](#usage-resets) expires, default `[1440, 120, 30, 10]`), and optional [webhook](#webhook-alerts) |
+| `panel_pin_hash` | the panel PIN code's salted PBKDF2-SHA256 hash, written by `claude-rotate-admin set-panel-pin`. Every panel write needs it; without it they are refused. See [Usage resets](#usage-resets). |
 
 Claude prices use the 2026-11-27 list. The audit retains `usage.speed` and
 the cache-write split when Anthropic reports them. Fast mode doubles the
@@ -1215,7 +1224,7 @@ operation when applicable. The `ntfy` format sends a plain-text body with `Title
 `Priority`, and `Tags` headers. Use an HTTP or HTTPS URL without user info
 or a fragment.
 
-Omit `events` to receive all eight signals.
+Omit `events` to receive all nine signals.
 
 - `family_spent` when quota blocks every account with a usable token for a family
   until a reset. Five-minute blocks after bursts do not count.
@@ -1238,6 +1247,9 @@ Omit `events` to receive all eight signals.
 - `quota_headers_missing` after `alerts.missing_quota_headers_after` consecutive
   successful or 429 inference or probe answers lack a valid per-window quota
   header. The default is five.
+- `reset_expiring` before a recorded [usage reset](#usage-resets) expires, and
+  once when it expires unused. These are one-shot messages with `state`
+  `reminder` or `expired`, not conditions that clear.
 
 The evaluator checks every 30 seconds, starting two minutes after the gateway
 starts so that providers have refreshed expired access tokens. It sends one `active` notification and
@@ -1306,6 +1318,68 @@ Readings change only when an account answers, so a light burn can read as
 zero; the estimate is most useful under sustained use. `sudo
 claude-rotate-admin status` prints the same per line, the panel shows it under
 the weekly headline, and the `runway_low` webhook pushes it.
+
+### Usage resets
+
+Claude and Codex sometimes offer a banked usage reset that expires if unused.
+The gateway cannot see or apply them, so record each one by hand and the gateway
+reminds you before it expires. A reset belongs to a Claude account or an
+`openai-siwc` provider (Codex) and has a type: `5h`, `weekly`, or `fable`
+(Claude only). Record it in the panel's **Usage resets** card, or with
+`claude-rotate-admin add-reset TARGET TYPE EXPIRES [--note NOTE]`.
+
+After you apply a reset in Claude or Codex settings, mark it applied. The
+gateway then re-reads the account instead of waiting for the next idle probe.
+For a Claude account it first forgets what the reset refilled: `5h` clears the
+5h reading, `weekly` the 7d reading and both families' quota blocks, `fable`
+the Fable 7d reading and the Fable block. Then it probes the account. Without
+this a Fable block would last until the old reset, because idle probes use Haiku
+and routing sends no Fable request to a blocked account. If the reset was not
+really applied, the next request gets a 429 and the block comes back. For a
+Codex provider it reads the plan's usage at once; this needs the provider's
+images login (`--images`), and without one the figures update with its next
+answer.
+
+Reminders go to the [webhook](#webhook-alerts) as `reset_expiring` events,
+by default 24 h, 2 h, 30 min and 10 min before the expiry
+(`alerts.reset_reminders`, a list of minutes), and once at the expiry, when
+the reset is marked expired. ntfy gets its highest priority, 5, for reminders
+10 minutes or less before the expiry and for the expiry itself, and 4 for the
+others. Each reset
+records which reminders it sent, so a restart does not send them again. After
+downtime, or a reminder that could not be delivered, only the latest due one
+is sent. A reset recorded less than 24 h before its expiry gets its first
+reminder at once. An expiry more than 24 h old when first noticed is not sent.
+Reminders follow the webhook's backoff and its two-minute startup wait: one due
+during the wait is sent after it.
+
+Records live in `usage_resets.json` next to `state.json`. Applied and expired
+ones are kept for 30 days, then dropped. `GET /rotate/status` lists them as
+`usage_resets`, pending first, with `seconds_left`. The writes are
+`POST /rotate/resets` with `{"target", "type", "expires_at"}` in Unix seconds
+and an optional `"note"`, and `POST /rotate/resets/applied` and
+`POST /rotate/resets/delete` with `{"id": ID, "confirm": true}`. The panel and
+the admin command ask to confirm before they send `confirm`. Each action is
+written to the audit log as a record with an `admin` field, which the usage
+figures skip.
+
+#### Panel PIN code
+
+Every panel write, including **Select**, **Rotate**, **Resume auto** and the
+device pin editor, needs the panel PIN code. It is separate from a device's
+`account_pin`. Set it with `sudo claude-rotate-admin set-panel-pin`: it asks
+twice for at least 6 digits, stores a salted PBKDF2-SHA256 hash as
+`panel_pin_hash` in `config.json` and restarts the service. Until it is set,
+panel writes are refused.
+
+The first write asks for the PIN code. `POST /rotate/unlock` with
+`{"pin": "..."}` then sets an `HttpOnly`, `SameSite=Strict` cookie for
+`/rotate` (`Secure` over HTTPS) that unlocks writes for 5 minutes from entry,
+not from the last use. The unlock belongs to whoever entered it: the
+`Tailscale-User-Login` identity, or the device key's name. Unlocks are kept in
+memory, so a restart locks the panel. After 5 wrong PIN codes every unlock is
+refused for 15 minutes; the gateway logs it, records a `panel_pin_locked`
+event, and audits each failure.
 
 ## Comparison with similar projects
 

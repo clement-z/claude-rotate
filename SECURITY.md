@@ -28,10 +28,16 @@ required loopback bind only Serve can add it — or any process on the server
 itself, which can then read the dashboard without a key. The dashboard shows
 account and device names, the last 4 characters of device keys and per-device
 usage; never tokens or message content. Proxy endpoints still require a device key.
-The account switch (`POST /rotate/switch`) accepts only `application/json` and
-refuses a request a browser marks as cross-site (`Sec-Fetch-Site`), and the panel
-forbids framing, so another web page open in a tailnet user's browser can neither
-send the switch nor trick a click on the panel's buttons.
+The panel writes (`POST /rotate/switch`, `/rotate/device-pin` and the usage
+reset writes) accept only `application/json` and refuse a request a browser marks
+as cross-site (`Sec-Fetch-Site`), and the panel forbids framing, so another web
+page open in a tailnet user's browser can neither send a write nor trick a click
+on the panel's buttons. Each write also needs an unlock by the panel PIN code
+(`claude-rotate-admin set-panel-pin`), so a viewer of the panel cannot change
+routing without it. The unlock is an `HttpOnly`, `SameSite=Strict` cookie for 5
+minutes, bound to the identity that entered the code and held in memory only;
+the code is stored as a salted PBKDF2-SHA256 hash, compared in constant time,
+and 5 wrong codes refuse every unlock for 15 minutes.
 
 Run the service as a dedicated unprivileged user. Keep the installation directory
 and backups private. `setup.sh` enforces mode 0600 for configuration and tokens,

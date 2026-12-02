@@ -191,6 +191,31 @@ sudo claude-rotate-admin unpin-device laptop
 sudo claude-rotate-admin rotate acct-2
 ```
 
+### Usage resets and the panel PIN code
+
+```sh
+sudo claude-rotate-admin set-panel-pin                 # asks twice; at least 6 digits; restarts
+sudo claude-rotate-admin add-reset acct-1 weekly "2026-12-10 23:00" --note "from claude.ai"
+sudo claude-rotate-admin resets                        # list them; --json for structured output
+sudo claude-rotate-admin reset-applied a1b2c3d4e5f6    # after applying it in Claude or Codex settings
+sudo claude-rotate-admin remove-reset a1b2c3d4e5f6
+```
+
+`set-panel-pin` stores a salted PBKDF2-SHA256 hash of the panel PIN code as
+`panel_pin_hash` and restarts the service (`--no-restart` stores it only). Every
+panel write needs it, including the account switch and device pin buttons.
+
+`add-reset` takes `TYPE` `5h`, `weekly` or `fable` (Claude accounts only) and
+`EXPIRES` as ISO 8601 with an offset (`2026-12-10T23:00+01:00`) or as
+`YYYY-MM-DD HH:MM` in the server's local zone; it prints the parsed time in UTC
+and local time. `reset-applied` and `remove-reset` ask to confirm with y/N.
+The three writes go to the running gateway over loopback, like live status, and
+ask for the panel PIN code. `resets` reads live status and falls back to
+`/var/lib/claude-rotate/usage_resets.json` when the gateway does not answer.
+`status` lists pending resets with the time left. See
+[Usage resets](../README.md#usage-resets) for reminders and what marking one
+applied does.
+
 A strict pin uses its account even after a quota block and relays its first
 429. A fallback pin goes through automatic routing if its account is
 unavailable or blocked for the request's family. Pins require the Claude grant.
@@ -526,6 +551,11 @@ one-way state migration. A rollback loses changes made between the copy and
 that restart. To roll back, stop the service, restore both copies, switch
 `current` back, and start the older release, which rejects `account_pin` in
 config. Panel device-pin overrides clear on every restart.
+
+From the release with usage resets, every panel write needs the panel PIN code.
+After upgrading, run `sudo claude-rotate-admin set-panel-pin`, or the panel's
+switch and device-pin buttons stop working: they answer that a PIN code must be
+set first. The admin commands that edit config are unaffected.
 
 For a manual promotion or a rollback to a kept release, as root, stop the
 service, then replace the root-owned `current` symlink atomically on the same

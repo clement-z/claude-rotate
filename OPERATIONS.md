@@ -2,7 +2,8 @@
 
 Manage the installed service over SSH. Accounts, device keys and the active
 upstream account are administered with `claude-rotate-admin`, installed by
-`install.sh`; the web dashboard can only switch the active account. For installation, upgrades and
+`install.sh`; the web dashboard can only switch the active account, set device pins until restart and
+record usage resets, each behind the panel PIN code (`claude-rotate-admin set-panel-pin`). For installation, upgrades and
 removal, see [the deployment guide](deploy/README.md).
 
 ## Install, upgrade, remove
