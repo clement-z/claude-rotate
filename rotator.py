@@ -107,6 +107,8 @@ async def lifespan(app):
         save_quotas()
         save_quota_history(time.time())
         save_ratelimit_headers()
+        if USAGE_RESETS_DIRTY:
+            save_usage_resets()
         save_storage_errors()
 
 
@@ -1433,7 +1435,7 @@ async def refresh_cycle(sweep: asyncio.Task | None) -> asyncio.Task | None:
     now = time.time()
     for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()),
                        (save_quotas, ()), (save_quota_history, (now,)), (save_ratelimit_headers, ()),
-                       (save_storage_errors, ())):
+                       (maintain_usage_resets, (now,)), (save_storage_errors, ())):
         try:
             step(*args)
         except Exception as exc:
@@ -1645,6 +1647,125 @@ async def webhook_loop() -> None:
             if opened != saved and save_open_alerts(opened):
                 saved = dict(opened)
             await asyncio.sleep(WEBHOOK_POLL_S)
+
+
+# Banked usage resets, recorded by hand: Claude and Codex offer them and each expires
+# unused. The gateway reminds before the expiry and re-reads the quota once one is applied.
+USAGE_RESETS_PATH = STATE_PATH.with_name("usage_resets.json")
+USAGE_RESETS_VERSION = 1
+RESET_TYPES = ("5h", "weekly", "fable")
+RESET_KINDS = ("claude", "openai-siwc")
+RESET_STATUSES = ("pending", "applied", "expired")
+RESET_KEEP_S = 30 * 86400  # applied and expired records, then dropped
+MAX_USAGE_RESETS = 200
+RESET_NOTE_MAX = 200
+RESET_ID = re.compile(r"[0-9a-f]{12}")
+USAGE_RESETS: dict = {}
+USAGE_RESETS_DIRTY = False
+USAGE_RESETS_BLOCKED = False  # the file could not be read or moved aside: never overwrite it
+
+
+def valid_reset(rec) -> bool:
+    return bool(isinstance(rec, dict) and isinstance(rec.get("id"), str) and RESET_ID.fullmatch(rec["id"])
+                and isinstance(rec.get("target"), str) and rec.get("kind") in RESET_KINDS
+                and rec.get("type") in RESET_TYPES and rec.get("status") in RESET_STATUSES
+                and providers.number(rec.get("expires_at")) and providers.number(rec.get("created_at"))
+                and (rec.get("applied_at") is None or providers.number(rec["applied_at"]))
+                and (rec.get("note") is None or (isinstance(rec["note"], str) and len(rec["note"]) <= RESET_NOTE_MAX))
+                and isinstance(rec.get("reminders_sent"), list)
+                and all(type(m) is int and m >= 0 for m in rec["reminders_sent"]))
+
+
+def load_usage_resets() -> dict:
+    global USAGE_RESETS_BLOCKED
+    try:
+        data = json.loads(USAGE_RESETS_PATH.read_text())
+        if (not isinstance(data, dict) or data.get("version") != USAGE_RESETS_VERSION
+                or not isinstance(data.get("resets"), list)):
+            raise ValueError("invalid usage resets")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        storage_error("usage_resets_load", exc)
+        kept = USAGE_RESETS_PATH.with_name(f"{USAGE_RESETS_PATH.name}.corrupt-{time.time_ns()}")
+        try:
+            if isinstance(exc, OSError):
+                raise exc
+            USAGE_RESETS_PATH.rename(kept)
+        except OSError:
+            USAGE_RESETS_BLOCKED = True
+            print(f"error: {USAGE_RESETS_PATH.name} could not be read or moved aside; usage resets "
+                  "recorded now are kept in memory only", file=sys.stderr)
+        else:
+            print(f"error: corrupt {USAGE_RESETS_PATH.name} moved to {kept.name}; starting without usage resets",
+                  file=sys.stderr)
+        return {}
+    records = {rec["id"]: rec for rec in data["resets"] if valid_reset(rec)}
+    if len(records) != len(data["resets"]):
+        storage_error("usage_resets_load", ValueError(f"{len(data['resets']) - len(records)} invalid records skipped"))
+    return records
+
+
+def save_usage_resets() -> bool:
+    global USAGE_RESETS_DIRTY
+    USAGE_RESETS_DIRTY = True
+    if USAGE_RESETS_BLOCKED:
+        return False
+    rows = sorted(USAGE_RESETS.values(), key=lambda rec: (rec["expires_at"], rec["id"]))
+    try:
+        providers.write_private(USAGE_RESETS_PATH, json.dumps({"version": USAGE_RESETS_VERSION, "resets": rows}),
+                                backup=False)
+    except OSError as exc:
+        storage_error("usage_resets_write", exc)
+        return False
+    USAGE_RESETS_DIRTY = False
+    return True
+
+
+def sweep_usage_resets(now: float) -> None:
+    """Mark pending resets past their expiry as expired; drop records 30 days after they ended."""
+    global USAGE_RESETS_DIRTY
+    for rid, rec in list(USAGE_RESETS.items()):
+        if rec["status"] == "pending" and rec["expires_at"] <= now:
+            rec["status"] = "expired"
+            USAGE_RESETS_DIRTY = True
+        ended = rec["applied_at"] if rec["status"] == "applied" else rec["expires_at"]
+        if rec["status"] != "pending" and now - ended >= RESET_KEEP_S:
+            del USAGE_RESETS[rid]
+            USAGE_RESETS_DIRTY = True
+
+
+def maintain_usage_resets(now: float) -> None:
+    sweep_usage_resets(now)
+    if USAGE_RESETS_DIRTY:
+        save_usage_resets()
+
+
+def reset_view(rec: dict, now: float) -> dict:
+    return {key: rec.get(key) for key in ("id", "target", "kind", "type", "expires_at", "note", "created_at",
+                                          "status", "applied_at", "reminders_sent")} | {
+        "seconds_left": max(0, round(rec["expires_at"] - now)) if rec["status"] == "pending" else None}
+
+
+def usage_resets_view(now: float) -> list:
+    sweep_usage_resets(now)
+    pending = sorted((rec for rec in USAGE_RESETS.values() if rec["status"] == "pending"),
+                     key=lambda rec: (rec["expires_at"], rec["id"]))
+    ended = sorted((rec for rec in USAGE_RESETS.values() if rec["status"] != "pending"),
+                   key=lambda rec: rec["applied_at"] or rec["expires_at"], reverse=True)
+    return [reset_view(rec, now) for rec in pending + ended]
+
+
+def reset_targets() -> dict:
+    """What a reset can belong to: a Claude account, or an openai-siwc provider (Codex)."""
+    targets = {name: "claude" for name in ACCOUNTS}
+    for name, provider in PROVIDERS.items():
+        if getattr(provider, "kind", None) == "openai-siwc":
+            targets.setdefault(name, "openai-siwc")
+    return targets
+
+
+USAGE_RESETS.update(load_usage_resets())
 
 
 QUOTAS_PATH = STATE_PATH.with_name("provider_quotas.json")
@@ -2166,6 +2287,8 @@ async def rotate_status(request: Request):
         "weekly": weekly_outlook(now),
         "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
         "runway": runway_report(now),
+        "usage_resets": usage_resets_view(now),
+        "reset_targets": reset_targets(),
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
     }
