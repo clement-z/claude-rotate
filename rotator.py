@@ -4029,9 +4029,10 @@ function weekly(){
     +`<pattern id="wk-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="var(--muted)" opacity=".6"/></pattern></defs>`
     +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
   for(const v of [0,50,100]) s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(${v?'--grid':'--axis'})"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}%</text>`;
-  const step=Math.max(1,Math.ceil((x1-x0)/D/4)), d=new Date(x0*1000); d.setHours(24,0,0,0);
+  // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
+  const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R))), d=new Date(x0*1000); d.setHours(24,0,0,0);
   for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
-    if(x>L+20&&x<W-R-20) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(day(d/1000))}</text>`}
+    if(x>=L&&x<=W-22) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(day(d/1000))}</text>`}
   s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
     +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`
     +(X(x1)-X(now)>90?`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`:'');
