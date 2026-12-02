@@ -255,7 +255,9 @@ the address bar and polls with headers, so a reload needs the original link.
   included, from the latest reading, flat at 100% until `resets_at`, 0 there,
   then the same rate. A new window starts when the last known `resets_at` has
   passed (or, with none known, when usage drops); a reset time that moves with no
-  drop is the same window. There is no projection when less than an hour of the
+  drop is the same window. A reading whose own `resets_at` is behind it still
+  shows the old window: it starts no new one, and as the latest reading the
+  projection starts from 0. There is no projection when less than an hour of the
   last 24 h had quota left, when usage did not rise, or when no reading carries a
   reset time; a window already at 100% then still shows flat at 100% until its
   reset and 0 after it.

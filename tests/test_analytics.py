@@ -234,6 +234,19 @@ check("falling usage is no spend: no projection, a note",
       out["projection"] == [] and out["eta"] is None and "did not rise" in out["note"])
 out = R.codex_projection([], t0, 10080)
 check("no history: no projection, a note", out["projection"] == [] and "not enough history" in out["note"])
+old_reset = t0 - 10 * H
+before = [[t0 - 24 * H + k * H, 90, old_reset, "usage"] for k in range(14)]
+stale = [[old_reset + 1, 90, old_reset, "inference"]]  # recorded after the reset, still the old window's figures
+out = R.codex_projection(before + stale + [[t0 - 9 * H + k * H, 2, t0 + 158 * H, "usage"] for k in range(10)], t0, 10080)
+check("a reading after the reset that still reports the old window starts no window: 2 points in 24 h",
+      out["eta"] is None and out["note"] is None and out["projection"][:2] == [[t0, 2], [t0 + 158 * H, 15.2]])
+out = R.codex_projection(before + [[old_reset + 1 + k * H, 90, old_reset, "inference"] for k in range(10)], t0, 10080)
+check("old figures kept after the reset with no use: no rise, no projection",
+      out["projection"] == [] and "did not rise" in out["note"])
+capped_stale = [[t0 - 24 * H + k * H, 50 + 5 * k, t0 - H, "usage"] for k in range(11)] + [
+    [t0 - 2 * H, 100, t0 - H, "usage"], [t0 - 0.5 * H, 100, t0 - H, "inference"]]
+out = R.codex_projection(capped_stale, t0, 10080)
+check("a last reading whose own reset has passed starts the projection at 0", out["projection"][0] == [t0, 0])
 moved = [[t0 - 4 * H, 10, t0 + 50 * H, "usage"], [t0 - 3 * H, 10, t0 + 50 * H, "usage"], [t0 - 2 * H, 12, t0 + 50 * H, "usage"],
          [t0 - H, 12, t0 + 60 * H, "usage"], [t0, 14, t0 + 60 * H, "usage"]]
 out = R.codex_projection(moved, t0, 10080)

@@ -2151,10 +2151,13 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
     # window_end: the current window's reset as last read, None from a new window until a reading gives it.
     spent, last, last_reset, window_end, day = 0.0, None, 0, None, []
     for seen, used, reset, _ in points:
+        # A reading whose own reset is behind it still reports the old window: the new one has quota left.
+        stale = bool(reset) and reset <= seen
+        level = 0.0 if stale else used
         if last is not None:
-            # A new window once its reset has passed, or on a drop while no reset is known: all of it is new
-            # usage. A reset time that moves with no drop is the same window.
-            if seen >= window_end if window_end else used < last:
+            # A new window once its reset has passed (not on a stale reading), or on a drop while no reset is
+            # known: all of it is new usage. A reset time that moves with no drop is the same window.
+            if (seen >= window_end and not stale) if window_end else used < last:
                 spent, window_end = spent + used, None
             elif used > last:
                 spent += used - last
@@ -2162,9 +2165,9 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
             window_end = reset
         last, last_reset = used, max(reset or 0, last_reset)
         if seen >= now - 86400:
-            day.append((seen, used, spent))
+            day.append((seen, level, spent))
     if points:  # idle time since the last reading counts, at 0 after a reset that passed since
-        tail = [(last_reset, 0.0), (now, 0.0)] if points[-1][0] < last_reset <= now else [(now, last)]
+        tail = [(last_reset, 0.0), (now, 0.0)] if points[-1][0] < last_reset <= now else [(now, level)]
         day += [(t, u, spent) for t, u in tail if t >= now - 86400]
     span = sum(b[0] - a[0] for a, b in zip(day, day[1:]) if a[1] < 100)
     rate = (day[-1][2] - day[0][2]) / span if span >= 3600 else None  # % per second
@@ -2178,7 +2181,7 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
     window, (seen, u), reset = minutes * 60, points[-1][:2], last_reset
     while reset <= now:  # reset passed with no reading since: assume the next window follows
         reset += window
-    if seen < reset - window:
+    if seen < reset - window or stale:
         u = 0.0
     if rate is None:
         if u >= 100:  # spent, with no rate to project past the reset: at the limit until it
