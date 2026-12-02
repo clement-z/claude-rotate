@@ -1385,6 +1385,9 @@ within 15 minutes, that identity's unlocks are refused for 15 minutes; after 20
 wrong codes within 15 minutes from all identities together, everyone's are. The
 gateway logs a lockout, records a `panel_pin_locked` event, and audits each
 failure. The counts and lockouts are kept in memory: a restart clears them.
+The admin commands unlock as the first device in `config.json` with the
+`anthropic` grant, so a lockout of that device also blocks `add-reset`,
+`reset-applied` and `remove-reset` until it expires or the gateway restarts.
 
 ## Comparison with similar projects
 
