@@ -222,13 +222,15 @@ the address bar and polls with headers, so a reload needs the original link.
   (5h, 7d, images 24h), warning at 90%.
 - Weekly quota chart: each provider's share of its own weekly quota used over
   the last 7 days, with a sentence per provider above it. Anthropic is red, with
-  a dashed projection; each `openai-siwc` provider is blue, told apart by name,
-  and ends at its last reading. 100% is the limit. Grey hatching marks time when
+  a dashed projection; each `openai-siwc` provider is blue, labelled with its
+  name when more than one is configured, and ends at its last reading; its end
+  label drops the percentage once its weekly window has reset. 100% is the limit. Grey hatching marks time when
   every Anthropic account is at its limit, projected time included. When the
   chart is under 600 px wide it covers about 3 days either side of now. Tap or
-  hover for values. **Table** lists every sample the server keeps (14 days),
-  with each provider's % column and, for Anthropic, the summed usage and
-  combined limit as absolute values. The Anthropic line
+  hover for values. **Table** has a row every 6 hours over all the history the
+  server keeps (14 days) and the projection: a % column per provider, and an "Anthropic used" column with the summed usage
+  of the combined limit, such as "140% of 200%". With several OpenAI providers
+  the table can scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
   sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
