@@ -34,12 +34,16 @@ A device key given as a string reaches the Claude accounts only; an object
 """
 
 import asyncio
+import base64
+import binascii
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -235,6 +239,27 @@ def valid_account_pin(pin, accounts) -> bool:
             and pin["mode"] in ("strict", "fallback"))
 
 
+PANEL_PIN_ITERATIONS_MIN = 100_000
+
+
+def parse_panel_pin_hash(value) -> tuple[int, bytes, bytes]:
+    """pbkdf2_sha256$ITERATIONS$SALT$DIGEST (base64), as claude-rotate-admin set-panel-pin writes it."""
+    try:
+        scheme, iterations, salt, digest = value.split("$")
+        salt, digest = base64.b64decode(salt, validate=True), base64.b64decode(digest, validate=True)
+    except (AttributeError, ValueError, binascii.Error):
+        raise ValueError("malformed panel PIN code hash") from None
+    if (scheme != "pbkdf2_sha256" or not iterations.isdigit()
+            or not PANEL_PIN_ITERATIONS_MIN <= int(iterations) <= 100_000_000 or len(salt) < 16 or len(digest) != 32):
+        raise ValueError("malformed panel PIN code hash")
+    return int(iterations), salt, digest
+
+
+def panel_pin_matches(pin: str, stored: tuple[int, bytes, bytes]) -> bool:
+    iterations, salt, digest = stored
+    return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, iterations), digest)
+
+
 CFG = load_config()
 
 
@@ -385,6 +410,10 @@ if PANEL_TAILNET and CFG.get("bind", "127.0.0.1") not in ("127.0.0.1", "::1", "l
                      "address a client could send Tailscale-User-Login itself and skip the key")
 
 ALERT_CFG = load_alert_config(CFG.get("alerts", {}))
+try:
+    PANEL_PIN = parse_panel_pin_hash(CFG["panel_pin_hash"]) if "panel_pin_hash" in CFG else None
+except ValueError:
+    raise SystemExit("panel_pin_hash must be a hash from claude-rotate-admin set-panel-pin") from None
 
 
 def load_api_key_sets() -> dict:
@@ -2367,6 +2396,7 @@ async def rotate_status(request: Request):
         "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
         "runway": runway_report(now),
         "usage_resets": usage_resets_view(now),
+        "panel_pin_configured": PANEL_PIN is not None,
         "reset_targets": reset_targets(),
         "providers": {name: p.status() | ({"billing": provider_billing_info(name, now)} if name in PROVIDER_BILLING else {})
                       for name, p in PROVIDERS.items()},
@@ -2400,12 +2430,8 @@ async def rotate_switch(request: Request):
     """Panel buttons: {"account": name} makes it active, {"auto": true} hands back to
     the strategy. A pick holds until the account crosses a switch threshold, runs out
     of quota or is disabled."""
-    if not panel_allowed(request):
-        return JSONResponse({"error": "unknown device key"}, status_code=401)
-    # Serve adds the tailnet identity to any request, a cross-site form post included:
-    # only same-origin JSON, which another page cannot send without a CORS preflight.
-    if not same_origin_json(request):
-        return JSONResponse({"error": "send same-origin JSON"}, status_code=403)
+    if refusal := panel_write_refusal(request):
+        return refusal
     try:
         body = json.loads(await bounded_body(request) or b"{}")
     except ValueError:
@@ -2444,13 +2470,130 @@ def same_origin_json(request: Request) -> bool:
             and request.headers.get("sec-fetch-site", "same-origin") == "same-origin")
 
 
-@app.post("/rotate/device-pin")
-async def rotate_device_pin(request: Request):
-    """Set account_pin (null means Auto) or use_config for one device until restart."""
+# The panel PIN code gates every panel write. Unlocking issues a token for 5 minutes from
+# entry, bound to who unlocked, in an HttpOnly cookie; tokens live in memory only.
+UNLOCK_COOKIE = "claude_rotate_unlock"
+UNLOCK_S = 300
+PIN_MAX_FAILURES = 5
+PIN_LOCKOUT_S = 900  # after PIN_MAX_FAILURES wrong codes, every unlock is refused this long
+MAX_UNLOCKS = 64
+UNLOCKS: dict[str, tuple[str, float]] = {}  # token -> (identity, expiry)
+PIN_THROTTLE = {"failures": 0, "locked_until": 0.0}
+PIN_LOCK = asyncio.Lock()  # one check at a time, so concurrent guesses cannot pass the limit
+NO_PIN_MESSAGE = "Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin."
+LOCKED_MESSAGE = "Enter the panel PIN code to unlock changes for 5 minutes."
+
+
+def panel_identity(request: Request) -> str | None:
+    login = request.headers.get("tailscale-user-login") if PANEL_TAILNET else None
+    if login:
+        return "tailnet:" + login
+    device = device_from_request(request)
+    return "device:" + device if device is not None and granted(device, ANTHROPIC) else None
+
+
+def unlocked(request: Request, now: float) -> bool:
+    entry = UNLOCKS.get(request.cookies.get(UNLOCK_COOKIE, ""))
+    identity = panel_identity(request)
+    return entry is not None and identity is not None and entry[0] == identity and now < entry[1]
+
+
+def panel_write_refusal(request: Request) -> JSONResponse | None:
+    """None when a panel write may proceed: an allowed viewer, same-origin JSON and an unlock."""
+    if not panel_allowed(request):
+        return JSONResponse({"error": "unknown device key"}, status_code=401)
+    # Serve adds the tailnet identity to any request, a cross-site form post included:
+    # only same-origin JSON, which another page cannot send without a CORS preflight.
+    if not same_origin_json(request):
+        return JSONResponse({"error": "send same-origin JSON"}, status_code=403)
+    if PANEL_PIN is None:
+        return JSONResponse({"error": NO_PIN_MESSAGE, "reason": "no_pin"}, status_code=403)
+    if not unlocked(request, time.time()):
+        return JSONResponse({"error": LOCKED_MESSAGE, "reason": "locked"}, status_code=401)
+    return None
+
+
+def audit_admin(rec: dict) -> None:
+    """An administrative action in the audit log; the usage figures skip records with "admin"."""
+    try:
+        _write_audit(rec)
+    except (OSError, ValueError) as exc:
+        storage_error("audit_write", exc)
+
+
+def request_over_https(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or forwarded == "https"
+
+
+async def json_object(request: Request) -> dict | None:
+    try:
+        body = json.loads(await bounded_body(request, 64 * 1024))
+    except (ValueError, RecursionError, HTTPException):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+@app.post("/rotate/unlock")
+async def rotate_unlock(request: Request):
+    """{"pin": CODE} unlocks the panel's writes for 5 minutes from now."""
     if not panel_allowed(request):
         return JSONResponse({"error": "unknown device key"}, status_code=401)
     if not same_origin_json(request):
         return JSONResponse({"error": "send same-origin JSON"}, status_code=403)
+    if PANEL_PIN is None:
+        return JSONResponse({"error": NO_PIN_MESSAGE, "reason": "no_pin"}, status_code=403)
+    body = await json_object(request)
+    pin = body.get("pin") if body else None
+    if not isinstance(pin, str) or len(pin) > 128:
+        return JSONResponse({"error": "send {\"pin\": \"...\"}"}, status_code=400)
+    identity = panel_identity(request)
+    async with PIN_LOCK:
+        now = time.time()
+        if now < PIN_THROTTLE["locked_until"]:
+            return pin_throttled(now)
+        matches = await asyncio.to_thread(panel_pin_matches, pin, PANEL_PIN)
+        now = time.time()
+        if not matches:
+            PIN_THROTTLE["failures"] += 1
+            audit_admin({"admin": "panel_unlock_failed", "identity": identity, "failures": PIN_THROTTLE["failures"]})
+            if PIN_THROTTLE["failures"] < PIN_MAX_FAILURES:
+                return JSONResponse({"error": "wrong PIN code", "reason": "wrong_pin"}, status_code=401)
+            PIN_THROTTLE.update(failures=0, locked_until=now + PIN_LOCKOUT_S)
+            print(f"warning: {PIN_MAX_FAILURES} wrong panel PIN codes; unlocking refused for "
+                  f"{PIN_LOCKOUT_S // 60} min", file=sys.stderr)
+            audit_admin({"admin": "panel_pin_locked", "identity": identity, "until": now + PIN_LOCKOUT_S})
+            STATE["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": "panel_pin_locked",
+                                    "reason": f"{PIN_MAX_FAILURES} wrong panel PIN codes",
+                                    "until": now + PIN_LOCKOUT_S})
+            STATE["events"] = STATE["events"][-200:]
+            save_state()
+            return pin_throttled(now)
+        PIN_THROTTLE["failures"] = 0
+        for token in [t for t, (_, until) in UNLOCKS.items() if until <= now]:
+            del UNLOCKS[token]
+        while len(UNLOCKS) >= MAX_UNLOCKS:
+            del UNLOCKS[min(UNLOCKS, key=lambda t: UNLOCKS[t][1])]
+        token = secrets.token_urlsafe(32)
+        UNLOCKS[token] = (identity, now + UNLOCK_S)
+    audit_admin({"admin": "panel_unlocked", "identity": identity})
+    response = JSONResponse({"unlocked_until": now + UNLOCK_S})
+    response.set_cookie(UNLOCK_COOKIE, token, max_age=UNLOCK_S, path="/rotate", secure=request_over_https(request),
+                        httponly=True, samesite="strict")
+    return response
+
+
+def pin_throttled(now: float) -> JSONResponse:
+    minutes = max(1, round((PIN_THROTTLE["locked_until"] - now) / 60))
+    return JSONResponse({"error": f"Too many wrong PIN codes; try again in {minutes} min.", "reason": "throttled"},
+                        status_code=429)
+
+
+@app.post("/rotate/device-pin")
+async def rotate_device_pin(request: Request):
+    """Set account_pin (null means Auto) or use_config for one device until restart."""
+    if refusal := panel_write_refusal(request):
+        return refusal
     try:
         body = json.loads(await bounded_body(request))
     except (ValueError, RecursionError):
@@ -2843,6 +2986,8 @@ def aggregate_audit() -> dict:
     while records and records[0]["_ts"] < day_ago:
         _AUDIT_CACHE["bytes"] -= records.popleft().get("_bytes", 0)
     for rec in records:
+        if "admin" in rec:
+            continue
         # Old logs may contain arbitrary JSON values supplied as `model`.
         model = rec.get("model")
         model = model if isinstance(model, str) else None
@@ -3044,7 +3189,7 @@ def load_rollup() -> None:
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(rec, dict) and isinstance(rec.get("ts"), str):
+                    if isinstance(rec, dict) and isinstance(rec.get("ts"), str) and "admin" not in rec:
                         if "api_key_set" in rec:
                             if rebuild_api_keys:
                                 roll_up(rec, rec["ts"][:10])

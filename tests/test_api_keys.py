@@ -206,7 +206,9 @@ async def main():
         audit = R.AUDIT_PATH.read_text()
         assert "fake-secret" not in audit and "fake-client-supplied-key" not in audit
         assert "fake-secret" not in response.text
-        response = await client.post("/rotate/device-pin", headers=headers,
+        R.PANEL_PIN = (1000, b"fake-salt-16-byt", bytes(32))  # panel writes need an unlock
+        R.UNLOCKS["fake-unlock-desk"] = ("device:desk", time.time() + 300)
+        response = await client.post("/rotate/device-pin", headers=headers | {"cookie": f"{R.UNLOCK_COOKIE}=fake-unlock-desk"},
                                      json={"device": "desk", "use_config": True})
         assert response.status_code == 409
         response = await client.post("/openrouter/v1/responses", headers=headers,

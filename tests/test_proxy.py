@@ -1198,14 +1198,24 @@ R.PANEL_TAILNET = False
 
 # --- 11. panel switch: select an account and hold it, or hand back to the strategy
 J = {"content-type": "application/json"}
+# Panel writes need an unlock by the panel PIN code; these tokens stand in for /rotate/unlock.
+R.PANEL_PIN = (1000, b"fake-salt-16-byt", bytes(32))
+R.UNLOCKS.update({"fake-unlock-laptop": ("device:laptop", time.time() + 3600),
+                  "fake-unlock-alice": ("tailnet:alice@example.com", time.time() + 3600)})
 
 
-def sw(body, key="devkey-1", headers=J):
-    return call(path="/rotate/switch", key=key, body=body, headers=headers)
+def sw(body, key="devkey-1", headers=J, unlock="fake-unlock-laptop"):
+    return call(path="/rotate/switch", key=key, body=body, headers=headers | {"cookie": f"{R.UNLOCK_COOKIE}={unlock}"})
 
 
 fresh_state(active="a", accounts={"a": {"util_5h": 0.3}, "b": {"util_5h": 0.9}})
 check("switch needs auth", sw({"account": "b"}, key="nope").status_code == 401)
+r = sw({"account": "a"}, unlock="none")
+check("switch needs an unlock by the panel PIN code", r.status_code == 401 and r.json()["reason"] == "locked")
+with patch.object(R, "PANEL_PIN", None):
+    r = sw({"account": "a"})
+check("switch is refused while no panel PIN code is configured",
+      r.status_code == 403 and "set-panel-pin" in r.json()["error"] and R.STATE["active_account"] == "a")
 check("switch refuses an account at its threshold",
       sw({"account": "b"}).status_code == 409 and R.STATE["active_account"] == "a")
 check("switch refuses an unknown account", sw({"account": "zz"}).status_code == 404)
@@ -1223,7 +1233,8 @@ check("auto releases the pin", r.status_code == 200 and "pinned" not in R.STATE
       and R.STATE["active_account"] == "b")
 R.PANEL_TAILNET = True
 check("panel_tailnet: a tailnet viewer can switch with same-origin JSON",
-      sw({"account": "a"}, key=None, headers=J | ts).status_code == 200 and R.STATE["active_account"] == "a")
+      sw({"account": "a"}, key=None, headers=J | ts, unlock="fake-unlock-alice").status_code == 200
+      and R.STATE["active_account"] == "a")
 check("panel_tailnet: a cross-site post through Serve is refused",
       sw({"account": "b"}, key=None, headers=ts | {"content-type": "text/plain",
                                                    "sec-fetch-site": "cross-site"}).status_code == 403)

@@ -109,6 +109,16 @@ def leaks(req, key):
     return any(key in t for t in texts) or "x-api-key" in req.headers or "cookie" in req.headers
 
 
+# Panel writes need an unlock by the panel PIN code; these tokens stand in for /rotate/unlock.
+R.PANEL_PIN = (1000, b"fake-salt-16-byt", bytes(32))
+
+
+def unlock(identity):
+    token = "fake-unlock-" + identity.replace(":", "-").replace("@", "-")
+    R.UNLOCKS[token] = (identity, time.time() + 3600)
+    return {"cookie": f"{R.UNLOCK_COOKIE}={token}"}
+
+
 async def ask(c, path, device=None, method="GET", headers=None, key=None, body=b""):
     key = key or (KEY[device] if device else None)
     hdrs = {"authorization": f"Bearer {key}"} if key else {}
@@ -313,6 +323,9 @@ async def panel(c):
             hdrs["authorization"] = f"Bearer {key}"
         if login:
             hdrs["tailscale-user-login"] = login
+        if method == "POST":
+            device = next((d for d, k in KEY.items() if k == key), None)
+            hdrs |= unlock(f"tailnet:{login}" if login else f"device:{device}")
         url = "http://proxy" + path + (f"?key={key}" if query else "")
         return (await c.request(method, url, headers=hdrs,
                                 content=b'{"auto": true}' if method == "POST" else b"")).status_code
@@ -517,7 +530,7 @@ async def device_pins(c):
 
     async def change(body, device="claude", **headers):
         return await ask(c, "/rotate/device-pin", device, method="POST", body=json.dumps(body).encode(),
-                         headers={"content-type": "application/json"} | headers)
+                         headers={"content-type": "application/json"} | unlock(f"device:{device}") | headers)
 
     with patch.dict(R.CFG, {"account_pins": pins, "configured_accounts": {*accounts, "missing"}}), \
          patch.object(R, "ACCOUNTS", accounts), patch.object(R, "DEVICE_PIN_OVERRIDES", {}), \
@@ -525,7 +538,7 @@ async def device_pins(c):
          patch.dict(reply, {"anthropic": respond}):
         default_auth, pinned_auth = f"Bearer {ACCOUNT_TOKEN}", "Bearer fake-backup-token"
         r = await ask(c, "/rotate/switch", "claude", method="POST", body=b'{"account":"acct"}',
-                      headers={"content-type": "application/json"})
+                      headers={"content-type": "application/json"} | unlock("device:claude"))
         check("the legacy panel pick sets both eligible soft preferences",
               r.status_code == 200 and all(route["manual_account"] == "acct" for route in R.STATE["routes"].values()))
         for path in ("/v1/messages", "/v1/chat/completions"):
@@ -556,7 +569,7 @@ async def device_pins(c):
               and sent == [pinned_auth, default_auth])
         R.STATE["accounts"]["backup"]["claims"]["7d_oi"]["reset"] = time.time() - 1
         r = await ask(c, "/rotate/switch", "claude", method="POST", body=b'{"account":"backup"}',
-                      headers={"content-type": "application/json"})
+                      headers={"content-type": "application/json"} | unlock("device:claude"))
         assert r.status_code == 200
         r, sent = await dispatch("tiny")
         check("an automatic Fable exhaustion releases only the Fable panel preference",
@@ -617,10 +630,18 @@ async def device_pins(c):
                  (await change(auto | {"use_config": True}), 400)]
         check("unauthorized, cross-site, invalid and provider-only pin writes leave the override map empty",
               all(response.status_code == expected for response, expected in cases) and not R.DEVICE_PIN_OVERRIDES)
+        locked = await ask(c, "/rotate/device-pin", "claude", method="POST", body=json.dumps(auto).encode(),
+                           headers={"content-type": "application/json"})
+        with patch.object(R, "PANEL_PIN", None):
+            closed = await change(auto)
+        check("a pin write needs an unlock, and a configured panel PIN code",
+              (locked.status_code, locked.json()["reason"]) == (401, "locked")
+              and (closed.status_code, closed.json()["reason"]) == (403, "no_pin") and not R.DEVICE_PIN_OVERRIDES)
         gate = R.RequestAdmission(R.app, limit=1)
         gate.active = 1
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gate), base_url="http://proxy") as gated:
-            r = await gated.post("/rotate/device-pin", json=auto, headers={"authorization": f"Bearer {KEY['claude']}"})
+            r = await gated.post("/rotate/device-pin", json=auto,
+                                 headers={"authorization": f"Bearer {KEY['claude']}"} | unlock("device:claude"))
         check("Auto until restart has a runtime source and works at full proxy admission",
               r.status_code == 200 and r.json() == {"device": "claude", "account_pin": None, "source": "runtime"}
               and gate.active == 1)
