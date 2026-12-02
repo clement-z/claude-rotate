@@ -1577,6 +1577,8 @@ async def deliver_webhook_alerts(client, opened: dict, attempts: dict, now: floa
             if key[0] == "runway_low":  # today's figures, not those from when it opened
                 provider, _, family = key[1].partition("/")
                 entry = runway_report(now).get(provider, {}).get(family, {})
+                # The claim it opened on, when the family still reports it.
+                entry = (entry.get("claims") or {}).get(details.get("claim"), entry)
                 payload.update(minutes_left=entry.get("minutes_left"), next_reset=entry.get("next_reset"))
         try:
             await asyncio.wait_for(post_webhook(client, webhook, payload), WEBHOOK_TIMEOUT_S)
