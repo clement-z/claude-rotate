@@ -4013,7 +4013,8 @@ function weekly(){
   const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=v=>T+(100-v)*(Hh-T-B)/100, f=n=>n.toFixed(1);
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
-  if(anth?.projection.length>1) for(let t=now+3*H;t<=x1;t+=3*H) times.add(t);  // hover stops along the projection
+  // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
+  if(anth?.projection.length>1) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
   WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
   if(showTable){  // all the history the server keeps, whatever the chart shows; Anthropic also in absolute terms
     const cells=(l,t)=>`<td>${pctText(weeklyAt(l,t))}</td>`+(l===anth?`<td>${pctText(weeklyAt(l,t,3))} of ${pctText(weeklyAt(l,t,4))}</td>`:'');
@@ -4127,9 +4128,9 @@ function refreshWeekly(){
   if(!plot||!WK){tip.style.display='none'; weeklySelection=null; return}
   const {W,L,R,X,x0,x1,now,lines,times}=WK;
   weeklySelection=bindTooltip(plot,plot.querySelector('.crosshair'),tip,(x,y,t)=>{
-    if(t==null){const time=x0+(x-L)*(x1-x0)/(W-L-R); t=times.reduce((a,b)=>Math.abs(b-time)<Math.abs(a-time)?b:a,times[0])}
-    else if(!times.includes(t)) return null;
-    return t==null?null:[[t],X(t)];
+    // the pointer's time, or a restored selection's, moves to the nearest time with readings
+    const time=t??x0+(x-L)*(x1-x0)/(W-L-R), near=times.reduce((a,b)=>Math.abs(b-time)<Math.abs(a-time)?b:a,times[0]);
+    return near==null?null:[[near],X(near)];
   },([t])=>[expiry(t)+(t>now?' · projected':''),lines.map(l=>[l.label,pctText(weeklyAt(l,t)),`var(--${l.key})`])],selected);
 }
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};

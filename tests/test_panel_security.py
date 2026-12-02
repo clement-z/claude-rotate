@@ -242,8 +242,16 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   tap(scroll(),mainPoint);
   status.weekly.series[1][0]=status.weekly.projection[0][0]=now+1;
   await timers.get(10000)();
-  assert.equal(tip.style.display,'none','a vanished observation clears the tooltip');
-  assert.equal(line(scroll()).opacity,'0');
+  assert.equal(tip.style.display,'block','a moved latest sample keeps the selection on the nearest time');
+  assert.equal(line(scroll()).opacity,'.6');
+  tap(scroll(),touch(nowX()+40));
+  const projectedTitle=tip.children[0].textContent;
+  assert(projectedTitle.endsWith(' · projected'),projectedTitle);
+  status.weekly.series[1][0]=status.weekly.projection[0][0]=now+601;
+  await timers.get(10000)();
+  assert.equal(tip.style.display,'block','a projected selection survives a refresh with a later now');
+  assert.equal(tip.children[0].textContent,projectedTitle,'on the same absolute time');
+  tip.onclick();
 
   status.weekly.series[1][0]=status.weekly.projection[0][0]=now;
   // At 390 px the card's content box is 390 - 2*12 (main) - 2*14 (card) - 2 (border) = 336 px.
