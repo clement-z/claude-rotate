@@ -2162,21 +2162,23 @@ def codex_projection(points: list, now: float, minutes: int) -> dict:
         tail = [(last_reset, 0.0), (now, 0.0)] if points[-1][0] < last_reset <= now else [(now, last)]
         day += [(t, u, spent) for t, u in tail if t >= now - 86400]
     span = sum(b[0] - a[0] for a, b in zip(day, day[1:]) if a[1] < 100)
-    if span < 3600:
+    rate = (day[-1][2] - day[0][2]) / span if span >= 3600 else None  # % per second
+    if rate is None:
         out["note"] = "not enough history with quota left yet to measure a rate"
-        return out
-    rate = (day[-1][2] - day[0][2]) / span  # % per second
-    if rate <= 0:
-        out["note"] = "weekly usage did not rise over the last 24 h"
-        return out
+    elif rate <= 0:
+        out["note"], rate = "weekly usage did not rise over the last 24 h", None
     if not last_reset:
-        out["note"] = "reset time unknown"
+        out["note"] = out["note"] or "reset time unknown"
         return out
     window, (seen, u), reset = minutes * 60, points[-1][:2], last_reset
     while reset <= now:  # reset passed with no reading since: assume the next window follows
         reset += window
     if seen < reset - window:
         u = 0.0
+    if rate is None:
+        if u >= 100:  # spent, with no rate to project past the reset: at the limit until it
+            out.update(projection=[[round(now), 100], [round(reset), 100], [round(reset), 0]], eta=round(now))
+        return out
     t, horizon = now, now + PROJECT_DAYS * 86400
     proj = [[t, u]]
     while t < horizon:

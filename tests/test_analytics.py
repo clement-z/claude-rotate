@@ -207,7 +207,9 @@ out = R.codex_projection(codex([20, 21], t0 + 50 * H), t0, 10080)
 check("less than an hour of history with quota left: no projection, a note",
       out["projection"] == [] and "not enough history" in out["note"])
 out = R.codex_projection(codex([20] + [100] * 48, t0 + 50 * H), t0, 10080)
-check("time at 100% is not quota left", out["projection"] == [] and "not enough history" in out["note"])
+check("time at 100% is not quota left; with no rate, a window at 100% stays there until its reset and drops to 0",
+      out["projection"] == [[t0, 100], [t0 + 50 * H, 100], [t0 + 50 * H, 0]] and out["eta"] == t0
+      and "not enough history" in out["note"])
 capped = codex([50 + 5 * k for k in range(11)] + [100] * 14, t0 + 5 * H, H)  # 50 points in 10 h, then 14 h at 100%
 out = R.codex_projection(capped, t0, 10080)
 check("time spent at 100% is left out of the rate: 5 points/h, not 50 over 24 h",
