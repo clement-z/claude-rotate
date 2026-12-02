@@ -3939,17 +3939,23 @@ function askPin(then,cancel){
   unlocked=then; unlockCancelled=cancel;
   $('unlock-pin').value=''; $('unlock-error').textContent=''; $('unlock-form').showModal();
 }
-$('unlock-cancel').onclick=()=>{$('unlock-form').close(); const c=unlockCancelled; unlocked=unlockCancelled=null; if(c)c()};
+// Every way the dialog closes (Esc, Cancel) settles the waiting write as cancelled; a
+// successful unlock clears the callbacks first, so its close cancels nothing.
+$('unlock-form').onclose=()=>{const c=unlockCancelled; unlocked=unlockCancelled=null; if(c)c()};
+$('unlock-cancel').onclick=()=>$('unlock-form').close();
 $('unlock-ok').onclick=async()=>{
+  if($('unlock-ok').disabled) return;  // one request at a time
   $('unlock-ok').disabled=true;
+  let then=null;
   try{
     const r=await panelFetch('/rotate/unlock',{pin:$('unlock-pin').value}), data=await r.json().catch(()=>({}));
     $('unlock-pin').value='';
-    if(r.ok){$('unlock-form').close(); const then=unlocked; unlocked=unlockCancelled=null; if(then)await then()}
+    if(r.ok){then=unlocked; unlocked=unlockCancelled=null; $('unlock-form').close()}
     else $('unlock-error').textContent=data.error||'error '+r.status;
   }catch(err){$('unlock-error').textContent='request failed'}finally{$('unlock-ok').disabled=false}
+  if(then) await then();
 };
-$('unlock-pin').onkeydown=e=>{if(e.key==='Enter')$('unlock-ok').onclick()};
+$('unlock-pin').onkeydown=e=>{if(e.key==='Enter'&&!e.repeat)$('unlock-ok').onclick()};
 async function refreshQuotaHistory(){
   try{
     const response=await panelFetch('/rotate/quota-history');

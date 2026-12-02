@@ -98,7 +98,7 @@ class Element {
   prepend(...children){this.children.unshift(...children)}
   replaceChildren(){this.children=[]}
   showModal(){this.open=true}
-  close(){this.open=false}
+  close(){if(this.open){this.open=false; this.onclose?.()}}  // a dialog fires close, as on Esc
 }
 const html=e=>e.innerHTML+e.children.map(html).join('');
 const allText=e=>e.textContent+e.children.map(allText).join(' ');
@@ -121,6 +121,8 @@ const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fak
 }});
 elements.tip=new Element();
 elements.tip.parentNode=new Element();
+let finished=false;  // a promise that never settles would otherwise let Node exit with status 0
+process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel checks did not finish');process.exitCode=1}});
 (async()=>{
   vm.runInContext(script,context,{timeout:1000});
   await timers.get(10000)();
@@ -455,6 +457,37 @@ elements.tip.parentNode=new Element();
   elements['unlock-cancel'].onclick();
   await switching;
   assert(elements.confirm.open&&elements['cf-err'].textContent===''&&!elements['unlock-form'].open);
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const escape=async(start,button,path)=>{
+    replies[path]=[answer(401,{reason:'locked'})];
+    const pending=start();
+    await tick();
+    assert(elements['unlock-form'].open,path+' asks for the PIN code');
+    elements['unlock-form'].close();  // Esc closes the dialog without the cancel button
+    await pending;
+    assert(!elements[button].disabled,'Esc settles '+path+' and re-enables '+button);
+  };
+  elements.accounts.onclick({target:{closest:()=>({dataset:{sw:value}})}});
+  await escape(()=>elements['cf-yes'].onclick(),'cf-yes','/rotate/switch');
+  elements['cf-no'].onclick();
+  field('reset-expires').value='2030-01-02T03:04';
+  await escape(()=>elements['reset-add'].onclick(),'reset-add','/rotate/resets');
+  edit();
+  await escape(()=>elements['pin-save'].onclick(),'pin-save','/rotate/device-pin');
+  elements['pin-cancel'].onclick();
+  let release;
+  replies['/rotate/resets']=[answer(401,{reason:'locked'})];
+  replies['/rotate/unlock']=[new Promise(resolve=>{release=resolve})];
+  const adding=elements['reset-add'].onclick();
+  await tick();
+  const enter=extra=>elements['unlock-pin'].onkeydown({key:'Enter',...extra});
+  const unlocks=()=>urls.filter(u=>u.url==='/rotate/unlock').length, before=unlocks();
+  enter(); enter(); enter({repeat:true});
+  await tick();
+  assert.equal(unlocks(),before+1,'Enter sends one unlock while one is in flight, and key repeat is ignored');
+  release(answer(200,{}));
+  await adding;
+  assert(!elements['unlock-form'].open&&!elements['reset-add'].disabled);
   status.panel_pin_configured=false;
   await timers.get(10000)();
   assert(elements['reset-hint'].textContent.includes('set-panel-pin'));
@@ -462,6 +495,7 @@ elements.tip.parentNode=new Element();
   status.reset_reminders_enabled=false;
   await timers.get(10000)();
   assert(elements['reset-warning'].textContent.includes('No reminders')&&elements['reset-warning'].textContent.includes('reset_expiring'));
+  finished=true;
   console.log('panel JavaScript security checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1});
 '''
