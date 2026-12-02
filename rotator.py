@@ -1457,7 +1457,8 @@ WEBHOOK_DELIVERY = {"failures": 0, "failed_at": 0.0}
 STORAGE_ALERT_QUIET_S = 300
 
 
-def webhook_alerts(now: float, opened=()) -> dict:
+def webhook_alerts(now: float, opened: dict | None = None) -> dict:
+    opened = opened or {}
     alerts = {}
     for family, health in quota_health(now).items():
         if health["all_accounts_spent"]:
@@ -1500,10 +1501,17 @@ def webhook_alerts(now: float, opened=()) -> dict:
             if key in opened:
                 # The binding claim runs out first among those that do so before their reset.
                 # Clear well above the threshold, not on a small wobble, and not while the
-                # estimate is missing (idle, or collecting after a restart).
+                # estimate is missing (idle, or collecting after a restart), unless the claim
+                # it opened on has reset or holds more quota than it did then.
                 minutes = entry["minutes_left"]
                 low = not entry.get("relieved") and (minutes is None or minutes < threshold * 1.5)
-                claim = entry.get("claim")
+                recorded = opened.get(key) or {}
+                claim = recorded.get("claim") or entry.get("claim")
+                then = (entry.get("claims") or {}).get(claim, entry) if claim else entry
+                if (providers.number(recorded.get("next_reset")) and recorded["next_reset"] <= now) or (
+                        providers.number(recorded.get("left_percent")) and providers.number(then.get("left_percent"))
+                        and then["left_percent"] > recorded["left_percent"]):
+                    low = False
             else:
                 # Any claim of the family that runs out within the threshold before its reset.
                 # An account whose allowance is unknown may hold plenty: wait for its reading.
@@ -1516,7 +1524,8 @@ def webhook_alerts(now: float, opened=()) -> dict:
             if low:
                 alerts[key] = {
                     "provider": provider, "family": family, "minutes_left": minutes,
-                    "next_reset": entry["next_reset"], **({"claim": claim} if claim else {}),
+                    "next_reset": entry["next_reset"], "left_percent": entry.get("left_percent"),
+                    **({"claim": claim} if claim else {}),
                     "detail": f"About {minutes} minutes of quota left at the last 30 minutes' burn rate."
                     if minutes is not None else "Quota was low; no current burn estimate."}
     for op, entry in STORAGE_ERRORS.items():

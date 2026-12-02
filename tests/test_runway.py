@@ -231,7 +231,7 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
                     patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
                                    STORAGE_ERRORS={}, LAST_LOOP_OK=self.now):
-                return key in R.webhook_alerts(self.now, opened={key} if opened else set())
+                return key in R.webhook_alerts(self.now, opened={key: {}} if opened else {})
 
         self.assertEqual([low(80, False), low(120, False)], [True, False])
         # Open: clears above 150 minutes or when a reset comes first, not while idle or collecting.
@@ -250,6 +250,35 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
                             STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
             self.assertIn(("runway_low", "anthropic/fable"), R.webhook_alerts(self.now + 1200))
+
+    def test_an_open_runway_low_clears_after_its_reset_or_a_refill_while_idle(self):
+        key = ("runway_low", "anthropic/fable")
+
+        def still_open(recorded, left):
+            claim = {"minutes_left": None, "next_reset": self.now + 86400, "left_percent": left, "relieved": False}
+            entry = claim | {"claim": "7d_oi", "claims": {"7d_oi": claim}}
+            with patch.object(R, "runway_report", return_value={"anthropic": {"fable": entry}}), \
+                    patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                                   STORAGE_ERRORS={}, LAST_LOOP_OK=self.now):
+                return key in R.webhook_alerts(self.now, opened={key: recorded})
+
+        opened_at = {"claim": "7d_oi", "next_reset": self.now + 600, "left_percent": 10.0, "minutes_left": 20}
+        self.assertTrue(still_open(opened_at, 10.0), "idle alone keeps it open")
+        self.assertFalse(still_open(opened_at | {"next_reset": self.now - 1}, 10.0), "its reset has passed")
+        self.assertFalse(still_open(opened_at, 60.0), "more quota left than when it opened")
+        self.assertTrue(still_open({"minutes_left": 20}, 60.0), "an alert from before this record keeps the old rule")
+
+    def test_an_opening_runway_low_records_its_claim_reset_and_quota_left(self):
+        self.set_util("a", "7d_oi", 0.5, self.now + 86400)
+        self.state["accounts"]["b"]["claims"]["7d_oi"] = reading(1.0, self.now + 86400)
+        R.record_runway(self.now)
+        self.set_util("a", "7d_oi", 0.6)
+        R.record_runway(self.now + 1200)
+        with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
+                            STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
+            details = R.webhook_alerts(self.now + 1200)["runway_low", "anthropic/fable"]
+        self.assertEqual((details["claim"], details["next_reset"], details["left_percent"]),
+                         ("7d_oi", self.now + 86400, 40.0))
 
     async def test_status_reports_runway(self):
         R.record_runway(self.now)
