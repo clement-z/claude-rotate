@@ -240,8 +240,9 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
 
     def test_an_account_that_cannot_serve_the_family_is_not_unknown(self):
         self.set_util("a", "7d_oi", 0.5, self.now + 86400)
-        # b has no Fable reading and is blocked for Fable for a day.
-        self.state["accounts"]["b"]["blocks_by_family"] = {"fable": {"until": self.now + 86400, "reason": "rejected"}}
+        # b has no Fable reading and is blocked for Fable until a quota reset tomorrow.
+        self.state["accounts"]["b"]["blocks_by_family"] = {
+            "fable": {"until": self.now + 86400, "reason": "rejected", "quota": True}}
         R.record_runway(self.now)
         self.set_util("a", "7d_oi", 0.9)
         R.record_runway(self.now + 1200)
@@ -250,6 +251,11 @@ class RunwayTests(unittest.IsolatedAsyncioTestCase):
         with patch.multiple(R, ALERT_CFG={"runway_low_minutes": 100, "missing_quota_headers_after": 5},
                             STORAGE_ERRORS={}, LAST_LOOP_OK=self.now + 1200):
             self.assertIn(("runway_low", "anthropic/fable"), R.webhook_alerts(self.now + 1200))
+        # A five-minute block after a burst or an unexplained rejection does not settle it.
+        for reason in ("repeated_429", "rejected"):
+            self.state["accounts"]["b"]["blocks_by_family"] = {"fable": {"until": self.now + 1500, "reason": reason}}
+            oi = R.runway_report(self.now + 1200)["anthropic"]["fable"]["claims"]["7d_oi"]
+            self.assertEqual(oi["unknown_accounts"], 1, reason)
 
     def test_an_open_runway_low_clears_after_its_reset_or_a_refill_while_idle(self):
         key = ("runway_low", "anthropic/fable")

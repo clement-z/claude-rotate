@@ -2050,10 +2050,11 @@ def runway_report(now: float) -> dict:
     usable = sum(1 for name in ACCOUNTS if routable(name))
     report = {ANTHROPIC: {}}
     for family, claims in CLAUDE_FAMILY_CLAIMS.items():
-        # An account without a reading counts only if it can serve this family now: one
-        # blocked for it would otherwise hold the family's alert closed.
+        # An account without a reading counts unless quota stops it for this family until a
+        # reset: one that cannot serve the family would otherwise hold its alert closed. A
+        # five-minute recheck after a burst or an unexplained rejection does not count.
         groups = {claim: {name: m for name, m in members[ANTHROPIC, claim].items()
-                          if not m.get("unknown") or blocker_deadline(name, family, now) <= now}
+                          if not m.get("unknown") or not quota_spent(name, family, now)}
                   for claim in claims if (ANTHROPIC, claim) in members}
         entries = {claim: runway_entry((ANTHROPIC, claim), group, spent, base, now) for claim, group in groups.items()}
         if not entries:
