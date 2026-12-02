@@ -979,6 +979,142 @@ with patch.object(Path, "unlink", unlink):
     assert not any("restart" in c for c in f.calls())
 
 
+def test_set_panel_pin(f):
+    before = f.config.read_bytes()
+    for entry, message in (("12345\n12345\n", "at least 6 digits"), ("246810\n246811\n", "differ")):
+        r = f.run("set-panel-pin", "--no-restart", input=entry)
+        assert r.returncode == 1 and message in r.stderr, r
+        assert f.config.read_bytes() == before
+    r = f.run("set-panel-pin", "--no-restart", input="246810\n246810\n")
+    assert r.returncode == 0, r
+    assert "NOT live until" in r.stdout and "246810" not in r.stdout + r.stderr
+    scheme, iterations, salt, digest = f.cfg()["panel_pin_hash"].split("$")
+    import base64, hashlib
+    assert scheme == "pbkdf2_sha256" and int(iterations) >= 600_000
+    assert hashlib.pbkdf2_hmac("sha256", b"246810", base64.b64decode(salt), int(iterations)) == base64.b64decode(digest)
+    assert mode(f.config) == 0o640
+
+
+class FakeGateway:
+    """Answers the admin's loopback calls the way the gateway would."""
+
+    def __init__(self, resets):
+        self.requests, self.resets = [], resets
+        gateway = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self, status, payload, cookie=None):
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                gateway.requests.append(("GET", self.path, dict(self.headers), None))
+                self.answer(200, {"usage_resets": gateway.resets})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                gateway.requests.append(("POST", self.path, dict(self.headers), body))
+                if self.path == "/rotate/unlock":
+                    if body.get("pin") == "246810":
+                        self.answer(200, {"unlocked_until": time.time() + 300},
+                                    "claude_rotate_unlock=fake-token; HttpOnly; Max-Age=300; Path=/rotate; SameSite=strict")
+                    else:
+                        self.answer(401, {"error": "wrong PIN code", "reason": "wrong_pin"})
+                elif self.headers.get("Cookie") != "claude_rotate_unlock=fake-token":
+                    self.answer(401, {"error": "Enter the panel PIN code", "reason": "locked"})
+                elif self.path == "/rotate/resets":
+                    self.answer(200, {"reset": body | {"id": "c1c2c3c4c5c6", "status": "pending"}})
+                elif self.path == "/rotate/resets/applied":
+                    self.answer(200, {"reset": gateway.resets[0] | {"status": "applied"}, "refresh": "probe"})
+                else:
+                    self.answer(200, {"deleted": body["id"]})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def posts(self):
+        return [(path, body) for method, path, _, body in self.requests if method == "POST"]
+
+
+def test_usage_reset_commands(f):
+    assert f.run("add-user", "reset-admin", "--no-restart").returncode == 0
+    now = time.time()
+    pending = {"id": "a1b2c3d4e5f6", "target": "acct-1", "kind": "claude", "type": "weekly",
+               "expires_at": now + 7200, "note": "fake note", "status": "pending", "seconds_left": 7200}
+    done = {"id": "b1b2c3d4e5f6", "target": "acct-1", "kind": "claude", "type": "5h",
+            "expires_at": now - 600, "note": None, "status": "expired", "seconds_left": None}
+    original = f.config.read_text()
+    with FakeGateway([pending, done]) as gateway:
+        cfg = f.cfg()
+        cfg["port"] = gateway.server.server_address[1]
+        f.config.write_text(json.dumps(cfg))
+        r = f.run("resets")
+        assert r.returncode == 0 and "a1b2c3d4e5f6" in r.stdout and "fake note" in r.stdout, r
+        assert "in 2.0 h" in r.stdout and "expired" in r.stdout
+        listed = json.loads(f.run("resets", "--json").stdout)
+        assert [row["id"] for row in listed["usage_resets"]] == ["a1b2c3d4e5f6", "b1b2c3d4e5f6"]
+
+        r = f.run("add-reset", "acct-1", "fable", "2026-12-10T23:00+01:00", "--note", "from the settings page",
+                  input="246810\n")
+        assert r.returncode == 0, r
+        assert "2026-12-10 22:00 UTC" in r.stdout and "c1c2c3c4c5c6" in r.stdout
+        assert gateway.posts()[-2:] == [
+            ("/rotate/unlock", {"pin": "246810"}),
+            ("/rotate/resets", {"target": "acct-1", "type": "fable", "expires_at": 1796940000.0,
+                                "note": "from the settings page"})]
+        auth = [headers.get("Authorization") for _, _, headers, _ in gateway.requests]
+        assert len(set(auth)) == 1 and auth[0].startswith("Bearer "), "unlock and write share one identity"
+
+        r = f.run("add-reset", "acct-1", "weekly", "2026-12-10T23:00+01:00", input="000000\n")
+        assert r.returncode == 1 and "wrong PIN code" in r.stderr
+        assert gateway.posts()[-1][0] == "/rotate/unlock"
+        r = f.run("add-reset", "acct-1", "weekly", "2026-12-10T23:00")
+        assert r.returncode == 1 and "offset" in r.stderr
+
+        count = len(gateway.posts())
+        for command in ("reset-applied", "remove-reset"):
+            r = f.run(command, "a1b2c3d4e5f6", input="n\n")
+            assert r.returncode == 1 and "nothing changed" in r.stdout + r.stderr, r
+        assert len(gateway.posts()) == count, "a refusal sends nothing"
+        r = f.run("reset-applied", "a1b2c3d4e5f6", input="y\n246810\n")
+        assert r.returncode == 0, r
+        assert "Mark the weekly reset of acct-1, expiring" in r.stdout and "Apply it in Claude or Codex" in r.stdout
+        assert gateway.posts()[-1] == ("/rotate/resets/applied", {"id": "a1b2c3d4e5f6", "confirm": True})
+        r = f.run("remove-reset", "b1b2c3d4e5f6", input="yes\n246810\n")
+        assert r.returncode == 0, r
+        assert gateway.posts()[-1] == ("/rotate/resets/delete", {"id": "b1b2c3d4e5f6", "confirm": True})
+        r = f.run("reset-applied", "000000000000", input="y\n")
+        assert r.returncode == 1 and "no usage reset" in r.stderr
+
+        f.set_active(True)
+        r = f.run("status")
+        assert "usage resets:" in r.stdout and "weekly reset of acct-1" in r.stdout and "in 2.0 h" in r.stdout, r.stdout
+        assert "b1b2c3d4e5f6" not in r.stdout, "status shows pending resets only"
+        f.set_active(False)
+
+    (f.state_dir / "usage_resets.json").write_text(json.dumps({"version": 1, "resets": [pending]}))
+    r = f.run("resets")
+    assert r.returncode == 0 and "a1b2c3d4e5f6" in r.stdout and "usage_resets.json" in r.stdout, r
+    (f.state_dir / "usage_resets.json").unlink()
+    f.config.write_text(original)
+
+
 def main():
     f = Fixture()
     order = ["test_init_creates_empty_config_and_modes", "test_invalid_names_do_nothing",
@@ -991,7 +1127,7 @@ def main():
              "test_rotate_rejections_do_not_mutate", "test_rotate_refuses_split_route_noop",
              "test_rotate_switches_after_stop_and_preserves_state",
              "test_remove_token_and_setup_needed", "test_set_url_and_symlinked_config", "test_api_key_admin",
-             "test_key_write_recovery"]
+             "test_key_write_recovery", "test_set_panel_pin", "test_usage_reset_commands"]
     tests = [(n, globals()[n]) for n in order]  # the fixture is built up step by step
     assert sorted(order) == sorted(n for n, g in globals().items() if n.startswith("test_") and callable(g))
     try:

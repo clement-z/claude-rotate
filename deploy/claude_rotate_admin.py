@@ -15,7 +15,9 @@ import base64
 import fcntl
 import getpass
 import grp
+import hashlib
 import heapq
+import http.cookies
 import importlib
 import json
 import math
@@ -32,7 +34,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 def release_modules(*names):
@@ -1470,11 +1472,16 @@ def cmd_rotate(args) -> int:
 # ---------------------------------------------------------------- status
 
 
-def live_status(cfg: dict, path="/rotate/status"):
-    # The status endpoint needs a key with the Claude grant.
+def panel_key(cfg: dict):
+    # The panel endpoints need a key with the Claude grant.
     keys = [device_key(v) for v in cfg["devices"].values() if (device_key(v) or "").strip()
             and PLACEHOLDER not in device_key(v) and isinstance(names := device_providers(v), list)
             and ANTHROPIC in names]
+    return keys[0] if keys else None
+
+
+def live_status(cfg: dict, path="/rotate/status"):
+    keys = [key] if (key := panel_key(cfg)) else []
     if not keys:
         return None, "no device key available for an authenticated query"
     host, port = bind_address(cfg)
@@ -1488,6 +1495,207 @@ def live_status(cfg: dict, path="/rotate/status"):
             return payload, None
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return None, f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
+
+
+# ---------------------------------------------------------------- usage resets
+
+RESET_TYPES = ("5h", "weekly", "fable")
+RESET_LABELS = {"5h": "5h", "weekly": "weekly", "fable": "Fable"}
+PANEL_PIN_ITERATIONS = 600_000
+PANEL_PIN = re.compile(r"[0-9]{6,64}")
+UNLOCK_COOKIE = "claude_rotate_unlock"
+USAGE_RESETS = STATE_DIR / "usage_resets.json"
+
+
+def valid_panel_pin(pin) -> bool:
+    return isinstance(pin, str) and PANEL_PIN.fullmatch(pin) is not None
+
+
+def make_panel_pin_hash(pin: str) -> str:
+    """What the gateway's parse_panel_pin_hash reads: pbkdf2_sha256$ITERATIONS$SALT$DIGEST."""
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PANEL_PIN_ITERATIONS)
+    return f"pbkdf2_sha256${PANEL_PIN_ITERATIONS}${base64.b64encode(salt).decode()}${base64.b64encode(digest).decode()}"
+
+
+def read_line(prompt: str, secret=False) -> str:
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt) if secret else input(prompt)
+    out(prompt.rstrip())  # piped input, as in tests
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def cmd_set_panel_pin(args) -> int:
+    pin = read_line("New panel PIN code (at least 6 digits): ", secret=True)
+    if not valid_panel_pin(pin):
+        raise Refused("the panel PIN code must be at least 6 digits (0-9) and at most 64; nothing changed")
+    if read_line("Enter it again: ", secret=True) != pin:
+        raise Refused("the two entries differ; nothing changed")
+    value = make_panel_pin_hash(pin)
+    with AdminLock():
+        check_fixed_tree()
+        cfg = load_config()
+        cfg["panel_pin_hash"] = value
+        write_config(cfg)
+        return activate(cfg, restart=not args.no_restart, what="panel PIN code")
+
+
+def parse_expires(text: str) -> float:
+    """ISO 8601 with an offset, or YYYY-MM-DD HH:MM in this host's local zone."""
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M").timestamp()  # naive: local time
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise Refused(f"EXPIRES {text!r} is neither ISO 8601 with an offset nor YYYY-MM-DD HH:MM") from None
+    if parsed.tzinfo is None:
+        raise Refused(f"EXPIRES {text!r} needs an offset such as +01:00 or Z, or the form YYYY-MM-DD HH:MM "
+                      "for this server's local time")
+    return parsed.timestamp()
+
+
+def expires_text(ts: float) -> tuple[str, str]:
+    return (datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M %Z"))
+
+
+def gateway_post(cfg: dict, path: str, body: dict, cookie=None):
+    """POST same-origin JSON to the gateway over loopback; returns (status, payload, headers)."""
+    key = panel_key(cfg)
+    if not key:
+        raise Refused("no device key with the anthropic grant to reach the gateway")
+    host, port = bind_address(cfg)
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
+    request = urllib.request.Request(f"http://{host}:{port}{path}", data=json.dumps(body).encode(),
+                                     headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 loopback only
+            status, raw, answer_headers = response.status, response.read(), response.headers
+    except urllib.error.HTTPError as exc:
+        status, raw, answer_headers = exc.code, exc.read(), exc.headers
+    except (urllib.error.URLError, OSError) as exc:
+        raise Refused(f"the gateway did not answer on {host}:{port} ({type(exc).__name__}); is the service running?")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        payload = None
+    return status, payload if isinstance(payload, dict) else {}, answer_headers
+
+
+def unlock_cookie(cfg: dict) -> str:
+    status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": read_line("Panel PIN code: ", secret=True)})
+    if status != 200:
+        raise Refused(f"{payload.get('error') or f'unlock refused (HTTP {status})'}; nothing changed")
+    jar = http.cookies.SimpleCookie()
+    for value in headers.get_all("Set-Cookie") or []:
+        jar.load(value)
+    if UNLOCK_COOKIE not in jar:
+        raise Refused("the gateway sent no unlock cookie; nothing changed")
+    return f"{UNLOCK_COOKIE}={jar[UNLOCK_COOKIE].value}"
+
+
+def reset_write(cfg: dict, path: str, body: dict) -> dict:
+    cookie = unlock_cookie(cfg)
+    status, payload, _ = gateway_post(cfg, path, body, cookie)
+    if status != 200:
+        raise Refused(f"{payload.get('error') or f'HTTP {status}'}; nothing changed")
+    return payload
+
+
+def reset_rows(cfg: dict):
+    """The usage resets from the running gateway, else from its file; and where they came from."""
+    live, problem = live_status(cfg)
+    if live is not None and isinstance(live.get("usage_resets"), list):
+        return [r for r in live["usage_resets"] if isinstance(r, dict)], "live"
+    try:
+        data = json.loads(USAGE_RESETS.read_text())
+        rows = data.get("resets") if isinstance(data, dict) else None
+    except FileNotFoundError:
+        rows = []
+    except (OSError, ValueError) as exc:
+        raise Refused(f"the gateway did not answer ({problem}) and {USAGE_RESETS} is unreadable ({exc})")
+    return [r for r in rows or [] if isinstance(r, dict)], f"{USAGE_RESETS} (the gateway did not answer: {problem})"
+
+
+def reset_name(rec: dict) -> str:
+    return f"{RESET_LABELS.get(rec.get('type'), rec.get('type'))} reset of {rec.get('target')}"
+
+
+def reset_line(rec: dict, now: float) -> str:
+    expires = rec.get("expires_at")
+    when = fmt_time(expires) if isinstance(expires, (int, float)) else "?"
+    if rec.get("status") == "pending" and isinstance(expires, (int, float)):
+        state = f"in {fmt_duration(max(0, expires - now))}"
+    else:
+        state = str(rec.get("status"))
+    note = f"  {rec['note']}" if isinstance(rec.get("note"), str) and rec["note"] else ""
+    return f"{rec.get('id')}  {reset_name(rec)}  expires {when} ({state}){note}"
+
+
+def cmd_resets(args) -> int:
+    rows, source = reset_rows(load_config())
+    if args.json:
+        out(json.dumps({"source": source, "usage_resets": rows}, indent=2))
+        return EXIT_OK
+    out(f"usage resets (from {source}):" if rows else f"no usage resets recorded (from {source})")
+    now = time.time()
+    for rec in rows:
+        out("  " + reset_line(rec, now))
+    return EXIT_OK
+
+
+def cmd_add_reset(args) -> int:
+    expires = parse_expires(args.expires)
+    as_utc, as_local = expires_text(expires)
+    out(f"expires {as_utc} ({as_local} server local time)")
+    if expires <= time.time():
+        raise Refused("that time has passed; nothing changed")
+    body = {"target": args.target, "type": args.type, "expires_at": expires}
+    if args.note:
+        body["note"] = args.note
+    rec = reset_write(load_config(), "/rotate/resets", body).get("reset") or {}
+    out(f"recorded {reset_name(rec)} as {rec.get('id')}")
+    return EXIT_OK
+
+
+def confirmed_reset(cfg: dict, reset_id: str, question) -> dict | None:
+    rows, _ = reset_rows(cfg)
+    rec = next((r for r in rows if r.get("id") == reset_id), None)
+    if rec is None:
+        raise Refused(f"no usage reset {reset_id}; see claude-rotate-admin resets")
+    expiring = fmt_time(rec["expires_at"]) if isinstance(rec.get("expires_at"), (int, float)) else "?"
+    answer = read_line(question(f"the {reset_name(rec)}, expiring {expiring}") + " [y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        out("cancelled; nothing changed")
+        return None
+    return rec
+
+
+def cmd_reset_applied(args) -> int:
+    cfg = load_config()
+    if not confirmed_reset(cfg, args.id, lambda what: f"Mark {what}, as applied? "
+                           "Apply it in Claude or Codex settings first."):
+        return EXIT_REFUSED
+    payload = reset_write(cfg, "/rotate/resets/applied", {"id": args.id, "confirm": True})
+    refresh = {"probe": "the account is being probed now",
+               "usage_query": "the provider's usage is being read now",
+               "no_usage_query": "the provider has no images login to read usage with; its figures "
+                                 "update with its next answer"}.get(payload.get("refresh"), payload.get("refresh"))
+    out(f"marked {reset_name(payload.get('reset') or {})} applied; {refresh}")
+    return EXIT_OK
+
+
+def cmd_remove_reset(args) -> int:
+    cfg = load_config()
+    if not confirmed_reset(cfg, args.id, lambda what: f"Delete {what}?"):
+        return EXIT_REFUSED
+    reset_write(cfg, "/rotate/resets/delete", {"id": args.id, "confirm": True})
+    out(f"deleted usage reset {args.id}")
+    return EXIT_OK
 
 
 def release_info():
@@ -1643,6 +1851,8 @@ def collect_status():
                               "accounts": {n: live_account_view(cfg, a, now)
                                            for n, a in object_fields(live.get("accounts")).items()
                                            if isinstance(a, dict)}}
+            if isinstance(resets := live.get("usage_resets"), list):
+                report["live"]["usage_resets"] = [r for r in resets if isinstance(r, dict)]
             if isinstance(pins := live.get("device_pins"), dict):
                 report["live"]["device_pins"] = {n: pin_view(p.get("account_pin"), p.get("source"))
                                                   for n, p in pins.items() if isinstance(p, dict)}
@@ -1825,12 +2035,20 @@ def cmd_status(args) -> int:
                                 + (f"; plan {q['plan']}" if q.get("plan") else ""))
     elif report.get("live_error"):
         out(f"live /rotate/status: unavailable ({report['live_error']})")
+    pending = [r for r in (live or {}).get("usage_resets") or [] if r.get("status") == "pending"]
+    if pending:
+        out("usage resets:")
+        for rec in pending:
+            out("  " + reset_line(rec, now))
     events = report.get("recent_events") or []
     if events:
         out("recent events:")
         for event in events:
             if event.get("type") == "auth_failed":
                 out(f"  {event.get('ts')} {event.get('account')}: Token rejected ({event.get('reason')})")
+                continue
+            if event.get("type") == "panel_pin_locked":
+                out(f"  {event.get('ts')} panel PIN code locked for 15 min ({event.get('reason')})")
                 continue
             family = event.get("family")
             out(f"  {event.get('ts')} " + (f"{family} " if family else "")
@@ -2210,6 +2428,20 @@ def build_parser():
     p = add("remove-token", cmd_remove_token, "remove an account and delete its token file", aliases=("remove-account",))
     p.add_argument("name", metavar="NAME")
     p.add_argument("--no-restart", action="store_true")
+    add("set-panel-pin", cmd_set_panel_pin, "set the panel PIN code that unlocks panel changes "
+        "(hidden prompt, twice); restarts the service").add_argument("--no-restart", action="store_true")
+    p = add("resets", cmd_resets, "list recorded usage resets")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = add("add-reset", cmd_add_reset, "record a banked usage reset (asks for the panel PIN code)")
+    p.add_argument("target", metavar="TARGET", help="a Claude account or an openai-siwc provider")
+    p.add_argument("type", metavar="TYPE", choices=RESET_TYPES, help="5h, weekly or fable")
+    p.add_argument("expires", metavar="EXPIRES",
+                   help="ISO 8601 with an offset, or \"YYYY-MM-DD HH:MM\" in this server's local time")
+    p.add_argument("--note", help="optional note, at most 200 characters")
+    add("reset-applied", cmd_reset_applied, "mark a usage reset applied and re-read the account "
+        "(asks to confirm, then for the panel PIN code)").add_argument("id", metavar="ID")
+    add("remove-reset", cmd_remove_reset, "delete a usage reset record "
+        "(asks to confirm, then for the panel PIN code)").add_argument("id", metavar="ID")
     add("set-url", cmd_set_url, "set public_url used in the add-user instructions").add_argument("url", metavar="URL")
     add("rotate", cmd_rotate, "make another account active (next eligible, or ACCOUNT); restarts the service").add_argument(
         "account", nargs="?", metavar="ACCOUNT")
