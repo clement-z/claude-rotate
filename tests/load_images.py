@@ -225,7 +225,8 @@ def gateway_main(args):
     startup = runner.SystemdServer.startup
 
     async def sample(path: Path):
-        """The loop's lag: how late a 50 ms sleep wakes, as the max per second."""
+        """The loop's lag: how late a 50 ms sleep wakes, as the max per second, every
+        second a stall covers getting its length."""
         loop = asyncio.get_running_loop()
         seconds, worst, samples, start = [], 0.0, 0, loop.time()
         while True:
@@ -236,7 +237,8 @@ def gateway_main(args):
             second = int(loop.time() - start)
             while len(seconds) <= second:
                 seconds.append(0.0)
-            seconds[second] = max(seconds[second], lag)
+            for covered in range(int(before - start), second + 1):
+                seconds[covered] = max(seconds[covered], lag)
             if lag > worst or samples % 20 == 0:
                 worst = max(worst, lag)
                 tmp = path.with_suffix(".tmp")
@@ -309,7 +311,7 @@ async def codex_client(n, client, base, args, stats, stop):
     images, image, turn = [], b64(args.image_mib), 0
     headers = {"authorization": f"Bearer {DESK}", "content-type": "application/json"}
     while not stop.is_set():
-        if (len(images) + 1) * args.image_mib * 4 / 3 > args.max_body_mib:
+        if (len(images) + 1) * args.image_mib > args.max_body_mib:  # image_mib is base64 already
             images = []  # a new session
         body = responses_body(images)
         started = time.monotonic()
@@ -377,12 +379,38 @@ def proc_stats(pid):
             "cpu_s": (int(stat[11]) + int(stat[12])) / ticks}
 
 
+def size_bytes(value: str) -> int | None:
+    """A systemd size (512M, 1G, 128M) in bytes; None for infinity."""
+    if value in ("infinity", "max"):
+        return None
+    units = {"K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
+    return int(float(value[:-1]) * units[value[-1]]) if value[-1] in units else int(value)
+
+
+def scope_check(path: Path | None, limits: dict) -> str:
+    """Whether the gateway's cgroup holds the limits asked for: a user manager without
+    the memory controller delegated runs the scope without them."""
+    if path is None:
+        return "no scope"
+    wrong = []
+    for name, file in (("MemoryHigh", "memory.high"), ("MemoryMax", "memory.max"),
+                       ("MemorySwapMax", "memory.swap.max")):
+        try:
+            actual = (path / file).read_text().strip()
+        except OSError:
+            wrong.append(f"{file} unreadable")
+            continue
+        if name in limits and size_bytes(limits[name]) != size_bytes(actual):
+            wrong.append(f"{file} is {actual}, not {limits[name]}")
+    return "ok" if not wrong else "MISMATCH: " + "; ".join(wrong)
+
+
 def cgroup_stats(path: Path | None):
     if path is None:
         return None
     out = {}
-    for name in ("memory.peak", "memory.current", "memory.swap.peak", "memory.events", "memory.pressure",
-                 "cpu.pressure"):
+    for name in ("memory.high", "memory.max", "memory.peak", "memory.current", "memory.swap.peak",
+                 "memory.events", "memory.pressure", "cpu.pressure"):
         try:
             out[name] = (path / name).read_text().strip()
         except OSError:
@@ -393,6 +421,9 @@ def cgroup_stats(path: Path | None):
 async def harness(args):
     import httpx
 
+    cpus = os.cpu_count() or 1
+    if cpus > 1:  # CPU 0 is the gateway's alone: the clients build and read their bodies elsewhere
+        os.sched_setaffinity(0, set(range(1, cpus)))
     unit_env, limits = unit_settings()
     limits.update(assignment.split("=", 1) for assignment in args.limit)
     tmp = Path(tempfile.mkdtemp(prefix="cr-load-"))
@@ -400,7 +431,6 @@ async def harness(args):
     out.mkdir(parents=True, exist_ok=True)
     gw_port, up_port = free_port(), free_port()
     write_fixture(tmp, gw_port)
-    cpus = os.cpu_count() or 1
     others = f"1-{cpus - 1}" if cpus > 1 else "0"
     py = sys.executable
     tls = []
@@ -497,6 +527,7 @@ async def harness(args):
         probe_times = [t for t, _ in probes] + ([open_probe] if open_probe else [])
         gaps = [b - a for a, b in zip(pings, pings[1:])] + [open_ping_gap]
         per_second = lag.get("per_second", [])
+        covered = per_second + ([open_lag] * int(open_lag) if open_lag > 2 else [])
         report = {
             "root": str(Path(args.root).resolve()),
             "settings": {k: getattr(args, k) for k in ("clients", "claude", "duration", "gen_s", "partials",
@@ -509,9 +540,9 @@ async def harness(args):
             # The sampler writes at least once a second; a stale file is a loop stalled at the end.
             "loop_lag": {"max_s": round(max(lag.get("max_lag_s", 0), open_lag if open_lag > 2 else 0), 3),
                          "stalled_at_end_s": round(open_lag, 1) if open_lag > 2 else 0,
-                         "seconds_over_1s": sum(1 for v in per_second if v > 1),
-                         "seconds_over_5s": sum(1 for v in per_second if v > 5),
-                         "seconds_over_20s": sum(1 for v in per_second if v > 20)},
+                         "seconds_in_stalls_over_1s": sum(1 for v in covered if v > 1),
+                         "seconds_in_stalls_over_5s": sum(1 for v in covered if v > 5),
+                         "seconds_in_stalls_over_20s": sum(1 for v in covered if v > 20)},
             "probe": {"count": len(probes), "failed": sum(1 for _, ok in probes if not ok),
                       "max_s": round(max(probe_times, default=0), 3),
                       "p50_s": round(sorted(probe_times)[len(probe_times) // 2], 3) if probe_times else None,
@@ -521,6 +552,7 @@ async def harness(args):
                         "end": round(final["rss_mib"])},
             "cpu_s": round(final["cpu_s"] - cpu_before, 1),
             "cpu_share": round((final["cpu_s"] - cpu_before) / elapsed, 2),
+            "scope_check": scope_check(cgroup, limits) if scoped else "no scope",
             "cgroup": cgroup_stats(cgroup),
             "answers": dict(sorted(stats.answers.items())),
             "client_errors": dict(stats.errors),

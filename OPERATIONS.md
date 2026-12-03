@@ -938,4 +938,7 @@ limits when `systemd-run --user --scope` works, against a fake TLS upstream on
 `--duration` seconds (300 by default) and prints the event loop's worst lag,
 probe latencies, the longest gap between watchdog pings, peak RSS, the cgroup's
 memory counters, CPU time and every answer's status; `--root` runs another
-checkout, `--help` lists the load settings. Run it with the venv's python.
+checkout, `--help` lists the load settings. Run it with the venv's python, on
+Linux with `taskset` and `openssl`; the memory scope needs a user systemd manager
+with the memory controller delegated, and the report says when the limits did
+not apply.
