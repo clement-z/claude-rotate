@@ -47,16 +47,22 @@ def week(now: float, resets: list, per_day: float, start: float, step: float = 1
 
 
 def demo(now: float) -> dict:
+    """Two Ultra accounts (weight 2 each: 400% of a Max week) and one OpenAI provider of weight 0.9, 30 days back."""
+    now = now // 300 * 300
     a_reset, b_reset, o_reset = now - 4 * D + 5 * H, now - 2 * D - 3 * H, now - 3 * D + 2 * H
-    a = week(now, [a_reset], 22, now - 8 * D)
-    b = week(now, [b_reset, b_reset - 7 * D], 30, now - 8 * D)
-    series = [[t, round(u + v, 1), 200] for (t, u), (_, v) in zip(a, b)]
+    start, past = now - 30 * D, lambda r: [r - k * 7 * D for k in range(5)]
+    a = week(now, past(a_reset), 22, start)
+    b = week(now, past(b_reset), 30, start)
+    series = [[t, round(2 * (u + v), 1), 400] for (t, u), (_, v) in zip(a, b)]
     used = series[-1][1]
-    full = now + (200 - used) / 30 * D  # 30 % of one weekly quota a day, both accounts
+    rate = 2 * (22 + 30)  # % of a Max week a day, both accounts
+    full = now + (400 - used) / rate * D
     back = a_reset + 7 * D
-    projection = [[round(now), used, 200], [round(full), 200, 200], [round(back), 200, 200],
-                  [round(back), 100, 200], [round(now + 7.5 * D), 100 + min(100, 30 * (now + 7.5 * D - back) / D), 200]]
-    codex = [[t, u, o_reset + 7 * D, "usage"] for t, u in week(now, [o_reset], 30, now - 8 * D, 300, 15.0)]
+    projection = [[round(now), used, 400], [round(full), 400, 400], [round(back), 400, 400],
+                  [round(back), 200, 400], [round(now + 7.5 * D), 200 + min(200, rate * (now + 7.5 * D - back) / D), 400]]
+    # As the server keeps it: a reading every 5 minutes for 14 days, one per 30 minutes before.
+    codex = [[t, u, min(r for r in past(o_reset) + [o_reset + 7 * D] if r > t), "usage"]
+             for t, u in week(now, past(o_reset), 30, start, 300, 15.0) if t >= now - 14 * D or t % 1800 == 1500]
     o_rate = codex[-1][1] - next(p[1] for p in codex if p[0] >= now - D)  # points a day; enough to run out before the reset
     o_full, o_back, o_end = now + (100 - codex[-1][1]) / o_rate * D, o_reset + 7 * D, now + 7.5 * D
     o_projection = [[round(now), codex[-1][1]], [round(o_full), 100], [round(o_back), 100], [round(o_back), 0],
@@ -73,10 +79,10 @@ def demo(now: float) -> dict:
     status = {
         "accounts": {"demo-1": account(.42, a[-1][1] / 100, back), "demo-2": account(.12, b[-1][1] / 100, b_reset + 7 * D)},
         "active_by_family": {"default": "demo-1", "fable": "demo-1"}, "manual_by_family": {},
-        "strategy": "drain", "weekly": {"series": series, "projection": projection, "rate_per_day": 30.0,
-                                        "eta": round(full), "back": round(back), "back_account": "demo-1", "capacity": 200},
+        "strategy": "drain", "weekly": {"series": series, "projection": projection, "rate_per_day": float(rate),
+                                        "eta": round(full), "back": round(back), "back_account": "demo-1", "capacity": 400},
         "runway": {"anthropic": {"default": {"minutes_left": 300}}},
-        "providers": {"openai": {"kind": "openai-siwc", "state": "ok", "reported_plan": "pro", "images": {"state": "ok"},
+        "providers": {"openai": {"kind": "openai-siwc", "state": "ok", "reported_plan": "pro", "weight": 0.9, "images": {"state": "ok"},
                                  "quotas": {"codex": {"primary": {"used_percent": 22, "window_minutes": 300, "resets_at": now + 2 * H},
                                                       "secondary": {"used_percent": codex[-1][1], "window_minutes": 10080,
                                                                     "resets_at": o_reset + 7 * D},
@@ -103,6 +109,13 @@ def demo(now: float) -> dict:
                     "all": {"device": {"laptop": usage(15000, 1900), "phone": usage(2000, 150)}},
                     "trend": {"laptop": [30, 42, 38, 51, 47, 40, 45], "phone": [3, 1, 4, 2, 5, 3, 3]}},
         "alerts": [],
+        "billing": {name: {"plan": "ultra", "price": 200, "renews": time.strftime("%Y-%m-%d", time.localtime(now + renew * D)),
+                           "periods": [{"start": time.strftime("%Y-%m-%d", time.localtime(now - (30 - renew) * D)),
+                                        "end": time.strftime("%Y-%m-%d", time.localtime(now + renew * D)),
+                                        "days": 30, "elapsed": 30 - renew, "covered": 30 - renew, "plans": ["ultra"],
+                                        "price": 200, "used": used, "peak": peak, "limited_h": 0, "blocked_h": 0,
+                                        "usage": usage(9000, cost), "pool_used": 58, "pool_peak": 81}]}
+                    for name, renew, used, peak, cost in (("demo-1", 9, 44, 71, 1650), ("demo-2", 17, 61, 88, 2100))},
     }
     return {"/rotate/status": status, "/rotate/stats": stats,
             "/rotate/quota-history": {"as_of": now, "providers": {"openai": [{"limit": "codex", "minutes": 10080, "points": codex,

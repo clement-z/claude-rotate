@@ -3778,7 +3778,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   .cards tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 12px;padding:12px 0;border-bottom:1px solid var(--grid)} .cards tr:last-child{border-bottom:0}
   .cards td{padding:0;border:0;text-align:left;white-space:normal} .cards td:nth-child(n+4):not(:last-child){order:1}
   .cards td[data-l]::before{content:attr(data-l);display:block;color:var(--muted);font-size:11px}}
- @media (max-width:600px){main{padding:12px 12px 32px;gap:12px}.card{padding:14px}.cards tr{grid-template-columns:repeat(2,minmax(0,1fr))}
+ @media (max-width:600px){main{padding:12px 12px 32px;gap:12px}.card{padding:14px} .card h2{gap:6px} .seg button{padding:4px 7px}.cards tr{grid-template-columns:repeat(2,minmax(0,1fr))}
   th,td{padding:8px 6px} .split :is(th,td):nth-child(4){display:none}}
  @media (max-width:900px){.claim-meter .meter-row{grid-template-columns:66px 1fr}}
 </style></head><body><main>
