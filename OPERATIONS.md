@@ -897,18 +897,24 @@ ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` a
 - Clients get 502 from Tailscale Serve and the journal shows `Watchdog timeout`
   then a restart: the event loop stalled for 45 seconds and systemd killed the
   gateway. After 20 seconds of stall the gateway writes every thread's stack to
-  the journal: a `Timeout (0:00:20)!` line followed by one
-  `Thread 0x... (most recent call first):` block per thread, innermost call
-  first. The stacks
-  hold file names, line numbers and function names, no request data or
+  the journal, and again every 20 seconds while the stall lasts: a
+  `Timeout (0:00:20)!` line followed by one `Thread 0x... (most recent call first):`
+  block per thread, innermost call first. A second dump with the same stack
+  means the loop is stuck there; a different one means it is crawling. The
+  stacks hold file names, line numbers and function names, no request data or
   credentials. Send the maintainer the journal from a minute before the timeout
   to the restart, for example
   `journalctl -u claude-rotate --since 23:41 --until 23:43`.
-  `CLAUDE_ROTATE_STALL_DUMP_S` in a drop-in changes the 20 seconds; 0 turns the
-  dump off. Outside systemd's watchdog nothing is armed. Send as well, before
-  any restart,
-  `cat /sys/fs/cgroup/system.slice/claude-rotate.service/memory.{peak,events,pressure}`:
-  a growing `high` count in `memory.events` and a large `full` total in
+  `CLAUDE_ROTATE_STALL_DUMP_S` in a drop-in changes the 20 seconds (at least 1,
+  and below `WatchdogSec` or no dump shows); 0 turns the dump off. Outside
+  systemd's watchdog nothing is armed. Send as well, before any restart, the
+  service's memory counters, each line prefixed with its file name:
+
+  ```
+  grep . /sys/fs/cgroup/system.slice/claude-rotate.service/memory.{peak,events,pressure}
+  ```
+
+  A growing `high` count in `memory.events` and a large `full` total in
   `memory.pressure` mean the service sat above `MemoryHigh` and the kernel held
   it back. The stack then shows wherever the gateway happened to allocate (a
   socket read, a body being collected), not a code path that loops.

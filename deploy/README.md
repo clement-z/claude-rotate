@@ -135,9 +135,9 @@ tokens in the unit or a drop-in.
 
 The runner reports ready once uvicorn listens and sends watchdog pings from
 uvicorn's event loop. A stalled loop is killed after 45 seconds (SIGKILL, core
-dumps off, so credentials never reach a dump); 20 seconds into the stall the
-runner writes every thread's stack, without variables, to the journal (see
-Troubleshooting in OPERATIONS.md). `Restart=always` retries every
+dumps off, so credentials never reach a dump); 20 seconds into the stall, and
+every 20 seconds after, the runner writes every thread's stack, without
+variables, to the journal (see Troubleshooting in OPERATIONS.md). `Restart=always` retries every
 10 seconds without a rate limit, so a bad config restarts in a loop;
 `claude-rotate-admin status` shows the last startup error. A stop gives uvicorn
 30 seconds to drain and kills the rest by 40; streams and held requests can be

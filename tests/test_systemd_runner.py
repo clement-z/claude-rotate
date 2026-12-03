@@ -1,6 +1,7 @@
 """Real local sockets verify readiness, watchdog notifications and shutdown."""
 import asyncio
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -181,7 +182,7 @@ asyncio.run(runner.run())
 
 
 class StallDumpTests(unittest.TestCase):
-    def run_blocking(self, block_s, watchdog=True):
+    def run_blocking(self, block_s, watchdog=True, dump_s=1):
         """Starts the runner, sends one request that blocks the loop for block_s, waits,
         stops it and returns its stderr."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -193,7 +194,7 @@ class StallDumpTests(unittest.TestCase):
                 port = probe.getsockname()[1]
                 probe.close()
                 env = dict(os.environ, CLAUDE_ROTATE_STATE=str(Path(tmp) / "state.json"),
-                           CLAUDE_ROTATE_STALL_DUMP_S="1")
+                           CLAUDE_ROTATE_STALL_DUMP_S=str(dump_s))
                 if watchdog:
                     env.update(NOTIFY_SOCKET=address, WATCHDOG_USEC="30000000")
                 else:
@@ -221,15 +222,17 @@ class StallDumpTests(unittest.TestCase):
                     proc.wait()
                 return stderr
 
-    def test_a_loop_stall_under_the_watchdog_dumps_every_thread(self):
-        stderr = self.run_blocking(3)
+    def test_a_loop_stall_under_the_watchdog_dumps_every_thread_each_timeout(self):
+        stderr = self.run_blocking(2.6)  # dumps at 0.75-1 s and 1.75-2 s into it
         self.assertIn("Timeout (0:00:01)!", stderr)
         self.assertIn("most recent call first", stderr)
-        self.assertIn("stalled_handler", stderr, "the dump names the function that blocks the loop")
-        self.assertEqual(stderr.count("Timeout ("), 1, "one dump per stall")
+        dumps = stderr.split("Timeout (")[1:]
+        self.assertGreaterEqual(len(dumps), 2, "a dump each timeout while the stall lasts")
+        self.assertTrue(all("stalled_handler" in dump for dump in dumps[:2]),
+                        "each dump names the function that blocks the loop")
 
     def test_a_healthy_loop_and_a_clean_stop_dump_nothing(self):
-        stderr = self.run_blocking(0)
+        stderr = self.run_blocking(0, dump_s=3)  # a loaded test machine may lag a second
         self.assertNotIn("Timeout (", stderr)
         self.assertNotIn("most recent call first", stderr)
 
@@ -240,10 +243,34 @@ class StallDumpTests(unittest.TestCase):
     def test_the_timeout_setting(self):
         with patch.dict(os.environ):
             os.environ.pop("CLAUDE_ROTATE_STALL_DUMP_S", None)
-            self.assertEqual(runner.stall_dump_timeout(), 20.0)
-            for value, expected in (("5", 5.0), ("0.5", 0.5), ("0", None), ("off", 20.0), ("-1", 20.0)):
+            self.assertEqual(runner.stall_dump_timeout(45.0), 20.0)
+            for value, expected, warned in (("5", 5.0, False), ("1", 1.0, False), ("0.5", 1.0, True),
+                                            ("0", None, False), ("off", 20.0, True), ("-1", 20.0, True),
+                                            ("45", 45.0, True), ("60", 60.0, True)):
                 os.environ["CLAUDE_ROTATE_STALL_DUMP_S"] = value
-                self.assertEqual(runner.stall_dump_timeout(), expected, value)
+                with patch("sys.stderr", new=io.StringIO()) as err:
+                    self.assertEqual(runner.stall_dump_timeout(45.0), expected, value)
+                self.assertEqual(bool(err.getvalue()), warned, (value, err.getvalue()))
+            self.assertIn("watchdog", err.getvalue(), "a dump at or past the watchdog period never shows")
+            os.environ["CLAUDE_ROTATE_STALL_DUMP_S"] = "0.05"
+            with patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(runner.stall_dump_timeout(45.0), 1.0)
+            self.assertIn("at least 1", err.getvalue())
+
+    def test_a_failure_to_arm_the_dump_warns_once_and_keeps_serving(self):
+        async def app(scope, receive, send):
+            pass
+
+        server = runner.SystemdServer(uvicorn.Config(app, lifespan="off"), runner.SystemdNotifier())
+        server.stall_dump = 20.0
+        with patch.object(runner.faulthandler, "dump_traceback_later",
+                          side_effect=RuntimeError("sys.stderr is None")) as arm, \
+                patch("sys.stderr", new=io.StringIO()) as err:
+            for counter in range(1, 4):
+                self.assertFalse(asyncio.run(server.on_tick(counter)), "on_tick does not end the server")
+        self.assertEqual(arm.call_count, 1)
+        self.assertIsNone(server.stall_dump)
+        self.assertEqual(err.getvalue().count("stall dump"), 1, err.getvalue())
 
 
 class StopBeforeReadyTests(unittest.TestCase):
