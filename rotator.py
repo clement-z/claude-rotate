@@ -5949,6 +5949,7 @@ async def proxy(request: Request, path: str):
         async def relay():
             meter = providers.SseUsage(claude=True)
             error_body = bytearray() if upstream.status_code == 429 else None
+            done = ended = False
             try:
                 async for chunk in upstream.aiter_bytes():
                     if error_body is not None:
@@ -5963,9 +5964,18 @@ async def proxy(request: Request, path: str):
                             storage_error("usage_meter", exc)
                             meter = None
                     yield chunk
+                    if meter is not None:
+                        ended = meter.ended  # set only once the client has been handed it
+                done = True
                 if error_body is not None:
                     rate_limit_error(rec["rate_limits"][-1], error_body, upstream.headers)
+            except httpx.HTTPError as exc:
+                if not ended:  # as provider_proxy's relay: the client sees the stream break
+                    rec["interrupted"] = f"upstream {type(exc).__name__}"
+                    raise StreamBroken() from exc
             finally:
+                if not done and not ended and "interrupted" not in rec:
+                    rec["interrupted"] = "client"
                 await upstream.aclose()
                 rec["usage"] = meter.usage if meter is not None else None
                 audit(rec)
