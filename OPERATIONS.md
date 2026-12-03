@@ -98,6 +98,16 @@ Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults
 `CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
 config, state and audit paths. Invalid values fail startup.
 
+Under a memory limit (systemd's `MemoryHigh`), the gateway reads its own
+cgroup's `memory.current` and `memory.high` at most once a second. Above 90% of
+`memory.high`, a request whose body is over 1 MiB, or of undeclared length, gets
+503 with `Retry-After: 5` before its body is read, audited with
+`refused: "memory pressure"`; smaller requests and the panel keep working. Past
+`MemoryHigh` the kernel slows every allocation of the process and the event loop
+can stall until the watchdog kills it, cutting every stream. Where the cgroup
+files cannot be read (no cgroup v2, macOS) this is off, and the journal says so
+once at start.
+
 ## Accounts and devices
 
 ### Claude tokens
@@ -694,7 +704,9 @@ get 503 while the login is missing or down, and 429 when 2 run and 8 wait
 (`max_concurrent_images`). Codex resends each generated image with every later
 request in its thread, so under such a provider a body may reach
 `max_image_request_bytes`, and bodies above `max_request_bytes` share
-`max_image_bytes_in_flight` (503 beyond it). Search uses `max_request_bytes`;
+`max_image_bytes_in_flight` (503 with `Retry-After` beyond it, decided from the
+`Content-Length` before the body is read, audited with
+`refused: "large requests in flight"`). Search uses `max_request_bytes`;
 its replies are buffered up to 4 MiB or `max_response_bytes`, whichever is lower,
 and audited as `route: "codex-search"` without the query or results. Image
 answers are audited as `route: "codex-images"` with duration and bytes. To turn it

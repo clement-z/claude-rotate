@@ -292,6 +292,67 @@ AUDIT_MAX_BYTES = resource_limit("audit_max_bytes", 16 * 1024 * 1024, minimum=40
 AUDIT_BACKUPS = resource_limit("audit_backups", 4)
 
 
+# Above this share of the service's memory.high, request bodies over SHED_BODY_BYTES (or of
+# undeclared length) are refused before they are read.
+SHED_AT = 0.9
+SHED_BODY_BYTES = 1 << 20
+
+
+class MemoryPressure:
+    """Whether the service's own cgroup (v2) is near its memory.high, from
+    /proc/self/cgroup and /sys/fs/cgroup, read-only and at most once an interval. Above
+    MemoryHigh the kernel throttles every allocation of the process and the event loop
+    can stall until systemd's watchdog kills it. Unreadable files turn this off, said once."""
+
+    def __init__(self, proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"), interval=1.0):
+        self.interval, self.path, self.near = interval, None, False
+        try:
+            line = next(line for line in proc.read_text().splitlines() if line.startswith("0::"))
+            self.path = root / line[3:].strip().lstrip("/")
+            self.near = self.read()
+        except (OSError, StopIteration, ValueError) as error:
+            self.off(error)
+        self.checked = time.monotonic()
+
+    def off(self, error) -> None:
+        self.path, self.near = None, False
+        print(f"warning: memory-pressure shedding is off: the service's cgroup memory files are unreadable "
+              f"({type(error).__name__})", file=sys.stderr)
+
+    def read(self) -> bool:
+        high = (self.path / "memory.high").read_text().strip()
+        if high == "max":
+            return False
+        return int((self.path / "memory.current").read_text()) > SHED_AT * int(high)
+
+    def near_high(self) -> bool:
+        if self.path is not None and time.monotonic() - self.checked >= self.interval:
+            self.checked = time.monotonic()
+            try:
+                self.near = self.read()
+            except (OSError, ValueError) as error:
+                self.off(error)
+        return self.near
+
+
+MEMORY = MemoryPressure()
+
+
+def declared_body(scope) -> int | None:
+    """A request's Content-Length, 0 without a body, None when its length is undeclared
+    (chunked) or unreadable."""
+    length, chunked = 0, False
+    for name, value in scope.get("headers", ()):
+        if name == b"content-length":
+            try:
+                length = int(value)
+            except ValueError:
+                return None
+        elif name == b"transfer-encoding":
+            chunked = True
+    return None if chunked else length
+
+
 class RequestAdmission:
     """Reject overload before body buffering; retain slots through SSE/holds."""
 
@@ -304,13 +365,21 @@ class RequestAdmission:
             ("GET", "/rotate/quota-history"), ("GET", "/rotate/quota-rate"), ("GET", "/rotate/ratelimits"),
             ("POST", "/rotate/switch"), ("POST", "/rotate/device-pin"), ("POST", "/rotate/unlock"),
             ("POST", "/rotate/resets"), ("POST", "/rotate/resets/applied"), ("POST", "/rotate/resets/delete")}
-        if scope["type"] != "http" or not self.limit or admin:
+        if scope["type"] != "http" or admin:
             return await self.app(scope, receive, send)
         # One event loop, with no await between the check and increment.
-        if self.active >= self.limit:
+        if self.limit and self.active >= self.limit:
             response = JSONResponse({"error": "proxy at capacity; retry later"},
                                     status_code=503, headers={"Retry-After": "5"})
             return await response(scope, receive, send)
+        if MEMORY.near_high() and ((size := declared_body(scope)) is None or size > SHED_BODY_BYTES):
+            # Reading the body would add to what the kernel is already holding back.
+            shed_audit(scope, size)
+            response = JSONResponse({"error": "gateway memory nearly full; retry later"},
+                                    status_code=503, headers={"Retry-After": "5"})
+            return await response(scope, receive, send)
+        if not self.limit:
+            return await self.app(scope, receive, send)
         self.active += 1
         try:
             await self.app(scope, receive, send)
@@ -3146,6 +3215,20 @@ def device_from_request(request: Request) -> str | None:
     return DEVICE_BY_KEY.get(key)
 
 
+def shed_audit(scope, size: int | None) -> None:
+    """Audit a request refused for memory pressure, when its device is known."""
+    device = device_from_request(Request(scope))
+    if device is None:
+        return
+    path = scope["path"]
+    rec = {"device": device, "path": path, "method": scope["method"], "status": 503,
+           "refused": "memory pressure", "request_bytes": size}
+    segment = path.lstrip("/").partition("/")[0]
+    if segment in PREFIXES and segment not in API_KEY_PREFIXES:
+        rec["provider"] = PREFIXES[segment].name
+    audit(rec)
+
+
 async def bounded_body(request: Request, limit: int | None = None) -> bytes:
     """Bound actual bytes, including bodies without a Content-Length header."""
     body, limit = bytearray(), limit or MAX_REQUEST_BYTES
@@ -5593,22 +5676,36 @@ async def provider_proxy(request: Request, prov):
                          and httpx.URL(prov.upstream).raw_path.strip(b"/") != b"")
     search = request.method == "POST" and path == providers.SEARCH_PATH
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
-    body = await bounded_body(request, limit)
-    if search and images:
-        body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
-        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
-                                 body_changed=changed)
-    endpoint = None
-    if images and request.method == "POST":
-        endpoint = providers.IMAGE_PATHS.get(path)
-    hold = LARGE_BODIES.take(len(body))
+
+    def take(size: int) -> Hold:
+        try:
+            return LARGE_BODIES.take(size)
+        except HTTPException:
+            audit({"device": device, "provider": prov.name, "path": prov.prefix + path, "method": request.method,
+                   "status": 503, "refused": "large requests in flight", "request_bytes": size})
+            raise
+
+    declared = declared_body(request.scope)
+    # A declared length counts before the body is read, so a request over the budget
+    # costs no memory; one of undeclared length counts once read.
+    hold = take(declared) if not search and declared is not None and MAX_REQUEST_BYTES < declared <= limit else None
     streaming = False
     try:
+        body = await bounded_body(request, limit)
+        if search and images:
+            body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
+            return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
+                                     body_changed=changed)
+        endpoint = None
+        if images and request.method == "POST":
+            endpoint = providers.IMAGE_PATHS.get(path)
+        if hold is None:
+            hold = take(len(body))
         wire_size = len(body)
         body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=endpoint is not None)
         if len(body) > wire_size:
             hold.release()
-            hold = LARGE_BODIES.take(len(body))
+            hold = take(len(body))
         if endpoint:
             response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold,
                                          body_changed=changed)
@@ -5617,7 +5714,7 @@ async def provider_proxy(request: Request, prov):
         streaming = isinstance(response, StreamingResponse)
         return response
     finally:
-        if not streaming:
+        if not streaming and hold is not None:
             hold.release()
 
 
