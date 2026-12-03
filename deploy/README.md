@@ -108,10 +108,26 @@ exempt. Overload gets 503 with `Retry-After`, oversized bodies 413, oversized
 buffered responses 502; streams are not capped. Each request keeps its body in
 memory until it ends, so 48 requests can hold 192 MiB. Under a provider with
 `"images": true` bodies may reach 32 MiB, capped together by
-`max_image_bytes_in_flight`; a model-variant rewrite of a pathological 32 MiB body
-could exceed `MemoryMax`, and systemd would restart the service. uvicorn's own
-`limit_concurrency=96` also counts idle keep-alive connections. There is no CPU
-quota.
+`max_image_bytes_in_flight` (64 MiB). uvicorn's own `limit_concurrency=96` also
+counts idle keep-alive connections. There is no CPU quota.
+
+`MemoryHigh` is where the kernel starts slowing every allocation of the
+service. The event loop then stalls, and a stall past `WatchdogSec=45s` gets
+the service killed and restarted 10 seconds later, cutting every stream; the
+clients see 502 from Tailscale Serve meanwhile. `MemoryMax` is the hard ceiling
+(an out-of-memory kill). The gateway keeps below `MemoryHigh` by refusing large
+bodies with 503 before reading them: beyond `max_image_bytes_in_flight`, and
+while it is above 90% of `MemoryHigh` (OPERATIONS.md, Configuration).
+
+Measured with `tests/load_images.py` on one CPU: Codex agents generating
+images back to back, with request bodies growing to 28 MiB, cost about 190 MB
+each while a request is in flight. With these limits, 4, 6 and 8 such agents
+ran 300 s each with no stall over 0.02 s, about 24-37 image turns in all, the
+other requests answered 503 and retried. With 256 MiB in flight, as before,
+4 agents stalled the loop for 140 s. With `MemoryHigh=768M`, `MemoryMax=1G`,
+6 agents completed 78 turns, also without a stall. Raise
+`max_image_bytes_in_flight` only together with `MemoryHigh`; a body costs 3-4
+times its size, so about 32 MiB per extra 128 MB (an estimate, not measured).
 
 ### Resource overrides
 
