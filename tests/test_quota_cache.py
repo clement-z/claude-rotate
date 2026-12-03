@@ -26,7 +26,7 @@ from pricing import BUILTIN_PRICES  # noqa: E402
 DAY = 86400
 NOW = 1_790_000_000.0
 PRICES = dict(BUILTIN_PRICES)
-ACCOUNTS, PROVIDERS = {"a", "b"}, {"work"}
+ACCOUNTS, PROVIDERS = {"a", "b", "idle"}, {"work", "unused"}  # "idle" and "unused" have no data
 BILLING = ({"max": {"price": 100, "weight": 1}, "chatgpt-pro": {"price": 200}},
            {"claude": {"a": [(0, None, "max", False)]}, "openai": {"work": [(0, None, "chatgpt-pro", False)]}})
 PASS = 0
@@ -100,9 +100,37 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
           and old["claude", "b", "7d", None]["sampled_intervals"] > 5
           and old["claude", "a", "7d", None]["legacy_history_samples"] > 5
           and old["claude", "a", "5h", None]["completion_time_readings"] > 50
-          and old["claude", "b", "7d", None]["fable_fit"]["fable_usd_per_percent"] is not None
+          and any(old["claude", name, "7d", None]["fable_fit"]["fable_usd_per_percent"] is not None for name in "ab")
           and old["openai", "work", "codex", 10080]["cost_intervals"] > 5
-          and old["claude", "a", "7d", None]["value_multiple"] is not None)
+          and old["claude", "a", "7d", None]["value_multiple"] is not None
+          and old["claude", "a", "learned", None]["cost_intervals"] > 3
+          and old["claude", "b", "learned", None]["cost_intervals"] > 3
+          and old["claude", "idle", "7d", None]["latest"] is None and ("openai", "unused", "codex", None) in old)
+
+    # Data straddling the window start: the old computation started its filter at the window, the cache
+    # at the first reading; after a restart inside the window both have the same stretches.
+    start = NOW - DAY
+    readings, traffic, reporters, earliest = REF.collect_audit(reversed(records), ACCOUNTS, PROVIDERS, start, NOW, PRICES)
+    REF.add_claude_history(readings, weekly, ACCOUNTS, start, NOW)
+    REF.add_provider_history(readings, provider, PROVIDERS, start, NOW)
+    branches = built.open_part()
+    aligned = checked = 0
+    for key, series_points in readings.items():
+        accepted = list(REF.accepted_readings(series_points))
+        intervals = REF.measurement_intervals(accepted, 5, earliest)[0]
+        mine = [series for series in (built.series.get(key), branches.get(key)) if series is not None]
+        ours = [st[:3] for series in mine for st in series.stretches if st[0] >= start]
+        restarts = [point.at for point, restart in accepted if restart]
+        same = next((t for t in restarts if [i for i in intervals if i[0] >= t] == [i for i in ours if i[0] >= t]),
+                    None)
+        if restarts:
+            checked += 1
+            aligned += same is not None and same <= restarts[min(2, len(restarts) - 1)]
+    check("a 1-day window of 3 days of data has the old stretches from the first restarts in it on",
+          checked >= 4 and aligned == checked
+          and keyed(built.report(NOW, days=1)["series"])["claude", "a", "5h", None]["intervals"]
+          == sum(st[0] >= start for st in built.series["claude", "a", "5h", None].stretches
+                 + branches["claude", "a", "5h", None].stretches))
 
     stepped = S.Install(root / "stepped", records, samples, points, rotate_every=700)
     cache, worst = step_through(stepped, start + 600, NOW, random.Random(5))
@@ -136,8 +164,8 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     whole_span = keyed(fresh.report(NOW, days=40)["series"])["claude", "a", "7d", None]
     check("a 14-day report counts the stretches that start in it",
           0 < general["intervals"] < whole_span["intervals"]
-          and sum(start >= NOW - 14 * DAY for start, *_ in fresh.series["claude", "a", "7d", None].stretches)
-          == general["intervals"])
+          and sum(start >= NOW - 14 * DAY for start, *_ in fresh.series["claude", "a", "7d", None].stretches
+                  + fresh.open_part()["claude", "a", "7d", None].stretches) == general["intervals"])
 
     # Files that do not continue what was read.
     start = NOW - 2 * DAY
@@ -167,6 +195,7 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     check("a rotated file older than the newest one read rebuilds the cache", rebuilt)
     cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS | {"c"}, PROVIDERS, PRICES, NOW - DAY)
     check("another set of accounts rebuilds the cache", rebuilt and cache.accounts == ACCOUNTS | {"c"})
+    cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
     cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES | {"opus": [1, 1]}, NOW - DAY)
     check("other prices rebuild the cache", rebuilt)
     cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
@@ -422,14 +451,27 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         check("a build without the audit reports its error but is neither kept nor saved",
               errors["audit"] == ["logs directory could not be read"] and R.QUOTA_CACHE is None
               and not path.exists() and json.loads(payload)["status"] == "ready")
-        stop.set()
-        R.QUOTA_CACHE = None
-        try:
-            R.compute_quota_rate(stop)
-            stopped = False
-        except Q.ScanStopped:
-            stopped = True
-        check("a stopped update leaves no half-updated cache behind", stopped and R.QUOTA_CACHE is None)
+        R.compute_quota_rate(stop)  # the whole build after the 15-day one
+        clock[0] += 3600
+        gateway.at(clock[0])
+        kept = R.QUOTA_CACHE
+        read = []
+        real_ingest = Q.QuotaCache.ingest_audit
+
+        def stopping_ingest(self, record):
+            read.append(record)
+            if len(read) == 5:
+                stop.set()  # a shutdown in the middle of reading
+            return real_ingest(self, record)
+
+        with patch.object(Q.QuotaCache, "ingest_audit", stopping_ingest):
+            try:
+                R.compute_quota_rate(stop)
+                stopped = False
+            except Q.ScanStopped:
+                stopped = True
+        check("an update stopped mid-read leaves no half-updated cache behind",
+              kept is not None and stopped and 5 <= len(read) < 20 and R.QUOTA_CACHE is None)
 
 # The gateway's build is paced and waits for the rollup rebuild (M2).
 class Waits:

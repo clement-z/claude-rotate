@@ -59,7 +59,8 @@ def generate(start, end, *, per_day=7500, seed=1, accounts=("a", "b"), provider=
     times = sorted(rng.uniform(start, end) for _ in range(count))
     scale = 1500 / per_day  # about the same rise per day at any request rate
     quotas = {name: {"5h": Quota(rng, 5 * 3600, .02 * scale, start), "7d": Quota(rng, 7 * DAY, .002 * scale, start),
-                     "7d_oi": Quota(rng, 7 * DAY, .003 * scale, start)} for name in accounts}
+                     "7d_oi": Quota(rng, 7 * DAY, .003 * scale, start),
+                     "learned": Quota(rng, DAY, .004 * scale, start)} for name in accounts}
     codex = Quota(rng, 7 * DAY, .01 * scale, start)
     seen = {}  # account -> (util_at, 7d value, reset) of its latest header
     records, samples, points = [], [], {("codex", 10080): [], ("imagegen_premium", 1440): []}
@@ -108,9 +109,12 @@ def generate(start, end, *, per_day=7500, seed=1, accounts=("a", "b"), provider=
         observed = t - duration
         dollars = api_cost(model, usage or {})
         limits = quotas[name]
-        for claim in ("5h", "7d") + (("7d_oi",) if fable else ()):
+        # "learned", a claim of another name: on Fable answers, and on a few others of the first account
+        claims = ("5h", "7d") + (("7d_oi", "learned") if fable else ("learned",) if name == accounts[0]
+                                 and rng.random() < .1 else ())
+        for claim in claims:
             limits[claim].spend(observed, dollars)
-        util = {claim: limits[claim].header() for claim in ("5h", "7d") + (("7d_oi",) if fable else ())}
+        util = {claim: limits[claim].header() for claim in claims}
         record = {"ts": iso(t), "account": name, "path": "/v1/messages", "method": "POST", "model": model,
                   "status": 200, "util": util}
         if usage is not None:
