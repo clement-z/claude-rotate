@@ -61,12 +61,6 @@ def plan_at(timeline, ts):
     return None
 
 
-def monthly_plan_prices(cfg, ts):
-    plans, timelines, _ = load_billing(cfg.get("plans"), cfg["accounts"], providers=cfg.get("providers"))
-    return {(kind, name): plans[plan_at(timeline, ts)[2]]["price"]
-            for kind, entries in timelines.items() for name, timeline in entries.items()}
-
-
 def token_count(value) -> int:
     return value if type(value) is int and 0 <= value < 10**15 else 0
 
