@@ -422,6 +422,7 @@ with patch.object(R, "ACCOUNTS", {name: R.ACCOUNTS[name] for name in ("a", "b")}
 
 for representative, expected in (("seven_day", R.RECHECK_S), ("seven_day_oi", 8000)):
     fresh_state()
+    now = time.time()  # the file's own start can be minutes ago on a loaded machine
     ambiguous = headers(u7=0.69, r7=now + 8000, status="rejected") | {
         "anthropic-ratelimit-unified-representative-claim": representative,
         "anthropic-ratelimit-unified-reset": str(now + 8000)}
