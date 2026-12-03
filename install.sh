@@ -278,8 +278,15 @@ rollback_hint() {
 # --- devices and API keys: copied to the state directory ----------------------------------------
 # A copy: config.json and tokens/ stay as they are, so the running (or a rolled-back) release
 # still starts. The check below then sees the copied layout. --finish runs after activation.
-CLAUDE_ROTATE_PREFIX="$P" "$release/.venv/bin/python" -I "$release/deploy/claude_rotate_admin.py" migrate-access \
-    || die "copying devices and API keys to $P/var/lib/claude-rotate failed; config.json and tokens/ are unchanged"
+if ! CLAUDE_ROTATE_PREFIX="$P" "$release/.venv/bin/python" -I "$release/deploy/claude_rotate_admin.py" migrate-access; then
+    # The admin command on PATH is still the running release's, which may predate migrate-access.
+    echo "If the error lists differing devices or keys, choose with this release's admin, then rerun install.sh:" >&2
+    for keep in --keep-access --keep-config; do
+        printf '  sudo %s%q -I %q migrate-access %s\n' "${P:+CLAUDE_ROTATE_PREFIX=$P }" \
+            "$release/.venv/bin/python" "$release/deploy/claude_rotate_admin.py" "$keep" >&2
+    done
+    die "copying devices and API keys to $P/var/lib/claude-rotate failed; config.json and tokens/ are unchanged"
+fi
 
 # --- unit, admin command, current symlink -------------------------------------------------------
 unit_changed=0

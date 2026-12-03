@@ -321,11 +321,11 @@ def load_config(overlay=True) -> dict:
     return cfg
 
 
-def read_regular(path: Path, limit=16 * 1024 * 1024) -> str:
+def read_regular(path: Path, limit=16 * 1024 * 1024, binary=False):
     """A file the service user may have replaced: no symlink, no FIFO, a regular file only."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd) as handle:
+        with os.fdopen(fd, "rb" if binary else "r") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise OSError("not a regular file")
             return handle.read(limit)
@@ -869,7 +869,8 @@ def token_key_files() -> list:
 
 
 def digest(path: Path) -> str:
-    return hashlib.sha256(read_regular(path).encode()).hexdigest()
+    """Of the key as the copy stores it: surrounding whitespace stripped. Any bytes, text or not."""
+    return hashlib.sha256(read_regular(path, binary=True).strip()).hexdigest()
 
 
 def new_backup(kind: str) -> Path:
@@ -890,9 +891,10 @@ def read_record():
         return None
 
 
-def write_record(backup: Path, raw: dict):
+def write_record(backup: Path, raw: dict, finishing=False):
+    """finishing: --finish has begun stripping config.json; a rerun completes it without comparing."""
     record = {"backup": backup.name, "entries": config_entries(raw),
-              "keys": {path.name: digest(path) for path in token_key_files()}}
+              "keys": {path.name: digest(path) for path in token_key_files()}} | ({"finishing": True} if finishing else {})
     write_private_file(MIGRATION, json.dumps(record), 0o600, owner_uid(), os.getegid())
 
 
@@ -908,12 +910,12 @@ def access_differences(raw: dict, doc: dict) -> list:
                 lines.append(f"{what} '{name}' only in access.json")
             elif mine[name] != theirs[name]:
                 lines.append(f"{what} '{name}' differs")
-    for path in token_key_files():
-        copy = API_KEYS / path.name
+    for name, secret in copyable_keys(raw).items():  # what the copy would take; the rest only goes to the backup
+        copy = API_KEYS / api_key_config.token_name(name)
         if not copy.is_file():
-            lines.append(f"API key file {path.name} only in tokens/")
-        elif digest(copy) != digest(path):
-            lines.append(f"API key file {path.name} differs")
+            lines.append(f"API key file {copy.name} only in tokens/")
+        elif digest(copy) != hashlib.sha256(secret.encode()).hexdigest():
+            lines.append(f"API key file {copy.name} differs")
     return lines
 
 
@@ -922,26 +924,48 @@ def unchanged_since_copy(raw: dict, record) -> bool:
             and record.get("keys") == {path.name: digest(path) for path in token_key_files()})
 
 
-def copy_access(raw: dict) -> dict:
-    """Write access.json and api-keys/ from config.json and tokens/, which stay as they are."""
+def copyable_keys(raw: dict, warn=False) -> dict:
+    """The API key secrets in tokens/ the copy takes: listed in a set, usable, text."""
     cfg = load_config(overlay=False)
     doc = api_key_config.access_doc(raw)
     sets = api_key_config.key_sets(cfg | {field: doc[field] for field in api_key_config.ACCESS_FIELDS})
     shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR, TOKENS)
-    secrets_by_name = {}
+    secrets_by_name, files = {}, token_key_files()
+    listed = {api_key_config.token_name(name) for spec in sets.values() for name in spec["keys"]}
+    for path in files:
+        if path.name not in listed and warn:
+            out(f"warning: {path.name} is in no API key set; not copied (--finish moves it to the backup)")
     for spec in sets.values():
         for name in spec["keys"]:
             path = TOKENS / api_key_config.token_name(name)
-            if path in token_key_files():
-                if name in shared or stat.S_IMODE(path.lstat().st_mode) != 0o600:
-                    out(f"warning: API key '{name}' is not usable (shared or not mode 0600); not copied")
-                else:
-                    secrets_by_name[name] = read_regular(path).strip()
+            if path in files:
+                try:
+                    secret = None if name in shared or stat.S_IMODE(path.lstat().st_mode) != 0o600 \
+                        else read_regular(path).strip()
+                except Refused:
+                    secret = None
+                if secret is None and warn:
+                    out(f"warning: API key '{name}' is not usable (shared, not mode 0600 or not text); not copied")
+                elif secret is not None:
+                    secrets_by_name[name] = secret
+    return secrets_by_name
+
+
+def copy_access(raw: dict) -> dict:
+    """Write access.json and api-keys/ from config.json and tokens/, which stay as they are."""
+    doc = api_key_config.access_doc(raw)
+    secrets_by_name = copyable_keys(raw, warn=True)
     store_access(doc, secrets_by_name)
     if read_access() != doc or any(read_regular(API_KEYS / api_key_config.token_name(name)) != secret
                                    for name, secret in secrets_by_name.items()):
         raise Refused(f"{ACCESS} does not read back as written; config.json unchanged")
     return doc
+
+
+CHOICE = ("choose with migrate-access --keep-access or --keep-config. --keep-access keeps access.json: the "
+          "devices and keys a release with access.json runs on, and --finish moves config.json's copies to the "
+          "backup. --keep-config replaces access.json and api-keys/ with config.json and tokens/: what an older "
+          "release ran on")
 
 
 def migrate_access(keep=None) -> bool:
@@ -955,14 +979,17 @@ def migrate_access(keep=None) -> bool:
         if not present and not token_key_files():
             return False
         record, doc = read_record(), read_access()
+        if record and record.get("finishing"):
+            out("an interrupted migrate-access --finish is pending: rerun it once this release runs")
+            return False
         differences = [] if unchanged_since_copy(raw, record) else access_differences(raw, doc)
         if not differences:
             return False
         if keep is None:
             raise Refused("config.json and access.json both hold devices or API keys, and they differ:\n  "
-                          + "\n  ".join(differences) + "\nchoose with claude-rotate-admin migrate-access "
-                          "--keep-config (config.json and tokens/ replace access.json) or --keep-access "
-                          "(access.json stays; --finish moves config.json's copies to the backup); nothing changed")
+                          + "\n  ".join(differences) + "\n" + CHOICE + "; nothing changed")
+        if keep == "config" and not object_fields(raw.get("devices")):
+            raise Refused("config.json lists no devices: --keep-config would revoke every key; nothing changed")
         backup = new_backup("pre-access")
         if keep == "config":
             write_private_file(backup / "access.json", api_key_config.access_text(doc), 0o600, owner_uid(),
@@ -994,10 +1021,14 @@ def finish_migration() -> bool:
     if not config_entries(raw) and not keys:
         MIGRATION.unlink(missing_ok=True)
         return False
-    if not unchanged_since_copy(raw, record) and (differences := access_differences(raw, read_access())):
+    finishing = bool(record and record.get("finishing"))
+    if not finishing and not unchanged_since_copy(raw, record) and (
+            differences := access_differences(raw, read_access())):
         raise Refused("config.json changed since the copy to access.json:\n  " + "\n  ".join(differences)
-                      + "\nrun claude-rotate-admin migrate-access --keep-config or --keep-access first; nothing changed")
+                      + "\n" + CHOICE + "; nothing changed")
     backup = ETC / record["backup"] if record and (ETC / record["backup"]).is_dir() else new_backup("pre-access")
+    if not finishing:
+        write_record(backup, raw, finishing=True)  # a rerun after a kill below completes without comparing
     write_config(raw, entries={})
     if keys:
         (backup / "tokens").mkdir(mode=0o700, exist_ok=True)
@@ -1025,7 +1056,10 @@ def revert_migration() -> bool:
         if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file():
             write_private_file(TOKENS / path.name, read_regular(path), 0o600, uid, gid)
     write_config(raw, entries={field: doc[field] for field in api_key_config.ACCESS_FIELDS})
-    aside = ACCESS.with_name(f"{ACCESS.name}.reverted-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
+    stamp = f"reverted-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    aside = ACCESS.with_name(f"{ACCESS.name}.{stamp}")
+    if API_KEYS.is_dir():
+        os.rename(API_KEYS, API_KEYS.with_name(f"{API_KEYS.name}.{stamp}"))  # a later copy starts clean
     os.rename(ACCESS, aside)
     fsync_dir(STATE_DIR)
     MIGRATION.unlink(missing_ok=True)
@@ -1083,12 +1117,17 @@ def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, 
 
 def live_change(cfg: dict, body: dict, pin: str, secret) -> tuple[dict | None, str | None]:
     """The gateway's answer, or why the change should be made here instead."""
+    # The panel will not revoke the device it runs as: act as another one when the target is ours.
+    target = body.get("device") if body["action"] in ("remove_device", "ungrant") else None
+    key = panel_key(cfg, avoid=target)
+    if key is None:
+        return None, f"no other device with the anthropic grant to reach the gateway as, '{target}' being the last"
     try:
-        cookie = unlock_cookie(cfg, pin)
+        cookie = unlock_cookie(cfg, pin, key)
     except Throttled as exc:
         return None, f"the gateway refuses panel PIN codes for now (PIN lockout: {exc})"
     status, payload, _ = gateway_post(cfg, "/rotate/access", body | {"confirm": True}
-                                      | ({"secret": secret} if secret is not None else {}), cookie)
+                                      | ({"secret": secret} if secret is not None else {}), cookie, key)
     if status == 409 and payload.get("reason") in ("own_device", "last_admin"):
         return None, f"the panel refuses this ({payload.get('error')})"
     if status != 200 or not isinstance(payload.get("message"), str):
@@ -1594,11 +1633,11 @@ def cmd_rotate(args) -> int:
 # ---------------------------------------------------------------- status
 
 
-def panel_key(cfg: dict):
-    # The panel endpoints need a key with the Claude grant.
-    keys = [device_key(v) for v in cfg["devices"].values() if (device_key(v) or "").strip()
+def panel_key(cfg: dict, avoid=None):
+    # The panel endpoints need a key with the Claude grant; avoid: a device not to act as.
+    keys = [device_key(v) for name, v in cfg["devices"].items() if (device_key(v) or "").strip()
             and PLACEHOLDER not in device_key(v) and isinstance(names := device_providers(v), list)
-            and ANTHROPIC in names]
+            and ANTHROPIC in names and name != avoid]
     return keys[0] if keys else None
 
 
@@ -1683,9 +1722,9 @@ def expires_text(ts: float) -> tuple[str, str]:
             datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M %Z"))
 
 
-def gateway_post(cfg: dict, path: str, body: dict, cookie=None):
+def gateway_post(cfg: dict, path: str, body: dict, cookie=None, key=None):
     """POST same-origin JSON to the gateway over loopback; returns (status, payload, headers)."""
-    key = panel_key(cfg)
+    key = key or panel_key(cfg)
     if not key:
         raise Refused("no device key with the anthropic grant to reach the gateway")
     host, port = bind_address(cfg)
@@ -1708,10 +1747,10 @@ def gateway_post(cfg: dict, path: str, body: dict, cookie=None):
     return status, payload if isinstance(payload, dict) else {}, answer_headers
 
 
-def unlock_cookie(cfg: dict, pin: str | None = None) -> str:
+def unlock_cookie(cfg: dict, pin: str | None = None, key=None) -> str:
     if pin is None:
         pin = read_line("Panel PIN code: ", secret=True)
-    status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": pin})
+    status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": pin}, key=key)
     if status == 429:
         raise Throttled(f"{payload.get('error') or 'locked out'}")
     if status != 200:

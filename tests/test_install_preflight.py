@@ -102,6 +102,10 @@ def upgrade_case(name, *, problem):
             # A config error or a missing token stops the previous release too; that is not the copy's doing.
             return kept and (problem in ("config", "missing-token-config") or missing_token
                              or old_release_starts(f.config))
+        if problem == "conflict":
+            # access.json from an earlier upgrade, then a hand restore of config.json with other devices.
+            f.state_dir.mkdir(parents=True, exist_ok=True)
+            f.access.write_text(json.dumps({"version": 1, "devices": {"stale": "fake-stale"}, "api_key_sets": {}}))
         if problem == "drop-in":
             drop_ins = unit.with_suffix(".service.d")
             drop_ins.mkdir()
@@ -193,9 +197,9 @@ os.execve(arg, [arg, *args], env)
             mv.unlink()
         r = subprocess.run(["bash", str(ROOT / "install.sh"), "--no-apt"], env=f.env, text=True,
                            capture_output=True, timeout=30)
-        if problem not in ("missing-token-running", "reload", "no-manager"):
+        if problem not in ("missing-token-running", "reload", "no-manager", "conflict"):
             assert (f.fake / "check-current").read_text().strip() == str(previous)
-        errors = {"config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
+        errors = {"conflict": "migrate-access --keep-access", "config": "weight must be a number > 0", "drop-in": "max_request_bytes must be an integer",
                   "missing-token-running": "leaving the running release in place",
                   "missing-token-config": "weight must be a number > 0",
                   "reload": "systemctl daemon-reload failed",
@@ -208,6 +212,11 @@ os.execve(arg, [arg, *args], env)
             assert (opt / "rollback").exists()
         elif problem in errors:
             assert r.returncode == 1 and errors[problem].lower() in r.stderr.lower(), r
+            if problem == "conflict":
+                # The wrapper is still the old release, which has no migrate-access: print the new one's.
+                choice = next(line for line in r.stderr.splitlines() if "--keep-access" in line and "sudo" in line)
+                assert str(release / "deploy/claude_rotate_admin.py") in choice, r.stderr
+                assert "stale" in json.loads(f.access.read_text())["devices"]
             assert current.resolve() == previous and unit.read_text() == old_unit
             # A refused upgrade leaves the devices where the running release reads them.
             assert previous_release_starts()
@@ -305,6 +314,8 @@ def main():
     finally:
         shutil.rmtree(outside, ignore_errors=True)
     upgrade_case("invalid gateway config aborts the upgrade before switching current", problem="config")
+    upgrade_case("differing devices in config.json and access.json stop the upgrade with the choice spelled out",
+                 problem="conflict")
     upgrade_case("failed start prints a rollback to the saved release and unit", problem="startup")
     upgrade_case("an invalid effective drop-in aborts the upgrade", problem="drop-in")
     upgrade_case("a retry after an interrupted wrapper install retains the rollback unit", problem="interrupted")

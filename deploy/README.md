@@ -234,7 +234,9 @@ State and config compatibility must be checked per release:
   stay. If both `config.json` and `access.json` hold entries that differ, for
   example after a hand restore of an old `config.json`, `migrate-access` and
   `install.sh` refuse and list the differing names: choose with `migrate-access
-  --keep-config` or `--keep-access`.
+  --keep-access` (what this release runs on) or `--keep-config` (what the older
+  release ran on). `install.sh` prints both with the new release's paths, since
+  `claude-rotate-admin` still runs the old release there.
 - A credential from a build that kept it at `<state dir>/<provider>-credential.json`
   or in `credential_file`: remove `credential_file`, stop the service, and install
   the server's last copy (not the sign-in machine's, which is spent) with

@@ -47,7 +47,7 @@ user and restart as above. On a host not yet migrated they run
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
-| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json`. When both hold differing entries it refuses and lists their names; `--keep-config` or `--keep-access` chooses. `install.sh` runs the copy and `--finish`; reruns do nothing. |
+| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. An interrupted `--finish` completes when rerun. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on. `install.sh` runs the copy and `--finish`; reruns do nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -371,8 +371,9 @@ NAME}` or `{"auto": true}`), `POST /rotate/device-pin` (`{"device", "account_pin
 
 The panel never revokes the key or the `anthropic` grant of the device it runs as,
 nor takes that grant from the last device holding it: both get 409 with `"reason":
-"own_device"` or `"last_admin"`. The admin commands do it from the host, with a
-warning.
+"own_device"` or `"last_admin"`. The admin commands unlock as another device with
+that grant when the target is the one they would use; for the last one they write
+the files and restart, with a warning.
 
 The rules are the admin's: a refusal is 400 with the reason and changes nothing,
 a missing confirmation adds `"reason": "confirm"`, a field of the wrong JSON type
