@@ -1079,7 +1079,9 @@ def revert_migration() -> bool:
     for path in sorted(API_KEYS.iterdir()) if API_KEYS.is_dir() else ():
         if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file():
             write_private_file(TOKENS / path.name, read_regular(path), 0o600, uid, gid)
-    write_config(raw, entries={field: doc[field] for field in api_key_config.ACCESS_FIELDS})
+    # An older release needs the upstream of an openrouter set and refuses one on anthropic or openai.
+    write_config(raw, entries={"devices": doc["devices"],
+                               "api_key_sets": api_key_config.older_release_sets(doc["api_key_sets"])})
     stamp = f"reverted-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     aside = ACCESS.with_name(f"{ACCESS.name}.{stamp}")
     if API_KEYS.is_dir():
@@ -1176,7 +1178,10 @@ def cmd_add_api_key(args) -> int:
     body = {"action": "add_api_key", "set": args.set_name, "api_key": args.name}
     body |= {k: v for k, v in (("provider", args.provider), ("upstream", args.upstream)) if v is not None}
     what = f"API key '{args.name}' in '{args.set_name}'"
-    return finish_access(args, *change_access(args, body, what, lambda: read_token(args, api_key=True)), what)
+    result, code = change_access(args, body, what, lambda: read_token(args, api_key=True))
+    if result.get("set_created"):
+        out(f"new API key set '{args.set_name}': {result.get('provider')} at {result.get('upstream')}")
+    return finish_access(args, result, code, what)
 
 
 def cmd_remove_api_key(args) -> int:
@@ -2611,7 +2616,9 @@ def build_parser():
     p.add_argument("set_name", metavar="SET")
     p.add_argument("name", metavar="KEY")
     p.add_argument("--provider", help="provider path name for a new set")
-    p.add_argument("--upstream", help="HTTP(S) base URL for an OpenAI-compatible provider")
+    p.add_argument("--upstream", help="for a new set on an OpenAI-compatible provider, its HTTP(S) URL: "
+                   "the URL before /v1, as clients use https://HOST/NAME/v1; anthropic and openai have a "
+                   "fixed one, openrouter a default")
     p.add_argument("--token-file", help="read the key from this file instead of stdin")
     p.add_argument("--no-restart", action="store_true")
     p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")

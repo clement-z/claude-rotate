@@ -632,6 +632,38 @@ async def main():
     audited = rows()
     check("each audit record names a provider or a Claude account, never both",
           audited and all(("provider" in rec) != ("account" in rec) for rec in audited))
+
+    # 9. The Claude accounts' relay: the same broken stream, the same handling.
+    stream = Body(start, text, httpx.ReadError("connection reset"))
+    claude.answer = lambda request: sse(stream)
+    sent, before = [], len(rows())
+    try:
+        await direct("POST", "/v1/messages", js({"model": "claude-x", "stream": True}), sent=sent)
+        raised = None
+    except Exception as exc:
+        raised = exc
+    chunks, new = [m for m in sent if m["type"] == "http.response.body"], rows()[before:]
+    check("a Claude stream that breaks off reaches the client broken, the app not raising",
+          raised is None and b"".join(m.get("body", b"") for m in chunks) == start + text
+          and all(m.get("more_body") for m in chunks))
+    check("and it is audited as interrupted by the upstream error, with its usage so far, the upstream closed",
+          one(new).get("interrupted") == "upstream ReadError" and one(new).get("status") == 200
+          and one(new).get("account") in ("a", "lan") and one(new).get("usage") == usage(30, 1, 500, 0)
+          and stream.closed)
+    stream = Body(start, text, final, stop, httpx.ReadError("connection reset"))
+    claude.answer = lambda request: sse(stream)
+    sent, before = [], len(rows())
+    await direct("POST", "/v1/messages", js({"model": "claude-x", "stream": True}), sent=sent)
+    check("a Claude stream that breaks off after message_stop ends cleanly, not interrupted",
+          sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+          and "interrupted" not in one(rows()[before:]))
+    stream = Body(start, asyncio.Event())
+    claude.answer = lambda request: sse(stream)
+    before = len(rows())
+    head, body = await direct("POST", "/v1/messages", js({"model": "claude-x", "stream": True}), cut_after=b"message_start")
+    check("a client that leaves a Claude stream midway is audited as interrupted by the client",
+          body == start and one(rows()[before:]).get("interrupted") == "client" and stream.closed)
+    claude.answer = lambda request: httpx.Response(200, json=CLAUDE_ANSWER)
     await C.aclose()
 
 

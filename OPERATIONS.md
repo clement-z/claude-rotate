@@ -47,7 +47,7 @@ user and restart as above. On a host not yet migrated they run
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
-| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on: it also moves `api-keys/` files of keys `config.json` no longer lists into the backup and restarts a running service. An interrupted `--finish` is completed only while `config.json` and `tokens/` are as it left them; otherwise they are compared as above. `install.sh` runs the copy and `--finish`; reruns do nothing. |
+| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release (an `openrouter` set without an `upstream` gets `https://openrouter.ai/api`, which older releases need) and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on: it also moves `api-keys/` files of keys `config.json` no longer lists into the backup and restarts a running service. An interrupted `--finish` is completed only while `config.json` and `tokens/` are as it left them; otherwise they are compared as above. `install.sh` runs the copy and `--finish`; reruns do nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -729,7 +729,7 @@ sudo claude-rotate-admin add-api-key claude-paid claude-1 --provider anthropic
 sudo claude-rotate-admin add-api-key claude-paid claude-2
 sudo claude-rotate-admin pin-api-key-set laptop claude-paid
 
-sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter --upstream https://openrouter.ai/api
+sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter
 sudo claude-rotate-admin grant laptop openrouter
 sudo claude-rotate-admin pin-api-key-set laptop router-paid
 ```
@@ -738,12 +738,29 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 | --- | --- | --- |
 | `anthropic` | `https://HOST` | `https://api.anthropic.com` with `x-api-key` and `anthropic-version` |
 | `openai` | `https://HOST/openai/v1` | `https://api.openai.com` with Bearer auth |
-| `openrouter` or another name | `https://HOST/NAME/v1` | the set's `--upstream` with Bearer auth |
+| `openrouter` | `https://HOST/openrouter/v1` | `https://openrouter.ai/api`, or the set's `--upstream`, with Bearer auth |
+| another name | `https://HOST/NAME/v1` | the set's `--upstream` (OpenAI-compatible) with Bearer auth |
+
+The upstream is the URL before `/v1`: a client on `https://HOST/NAME/v1/chat/completions`
+reaches `UPSTREAM/v1/chat/completions`. A URL given with a new set loses a trailing
+`/v1`; a stored one is used as it is. Sets on one provider path share an upstream: a
+new set there without `--upstream`, or with the same URL, takes the one stored there
+as it is. `add-api-key` prints the provider and URL of a set it creates. A set on `anthropic`, `openai` or `openrouter`
+needs no `--upstream` and stores none; that provider's URL given anyway is accepted
+and not stored. `anthropic` and `openai` take no other URL: for another endpoint,
+such as a proxy, give the set a provider name of its own (for example
+`--provider myproxy --upstream https://proxy.example`). An `openrouter` set may take
+another URL from the command line, such as `https://eu.openrouter.ai/api`; billing
+from OpenRouter's reported cost applies on `openrouter.ai` and `eu.openrouter.ai`.
+The panel adds `openrouter` sets on the default URL only.
 
 `add-api-key` reads the key from a hidden prompt, stdin or `--token-file` (through
 the running gateway, the panel PIN code comes first, then the key); the same set
 and key name replaces it, a new name is appended. The panel's API keys card does
-the same and can place a key at any position. `access.json` holds only the ordered
+the same and can place a key at any position: pick a set, or New set with its name
+and provider (Anthropic, OpenAI, OpenRouter, or Other with a provider name and an
+OpenAI-compatible base URL before `/v1`). The URL field shows the fixed URL of a known provider
+and an existing set's provider and URL, read-only. `access.json` holds only the ordered
 names in `api_key_sets.SET.keys` and each device's `api_key_pins`. Key names are
 unique across sets, and sets for one provider path share an upstream. Each key is
 `/var/lib/claude-rotate/api-keys/api-key.KEY.token` (before migration

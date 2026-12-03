@@ -699,6 +699,66 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   await elements['cf-yes'].onclick();
   assert.deepEqual(accessBodies().pop(),{action:'add_api_key',set:value,api_key:'k1',secret:'fake-secret',position:0});
   assert.equal(field('key-secret').value,'','the secret leaves the form once sent');
+  // The key form. An existing set shows its provider and URL read-only and sends neither.
+  status.api_key_providers={anthropic:'https://api.anthropic.com',openai:'https://api.openai.com',openrouter:'https://openrouter.ai/api'};
+  await timers.get(10000)();
+  assert(elements['key-provider'].innerHTML.includes('>Anthropic<')&&elements['key-provider'].innerHTML.includes('>OpenRouter<')
+    &&elements['key-provider'].innerHTML.endsWith('>Other (OpenAI-compatible)&hellip;</option>'),'the known providers, then Other');
+  assert(elements['key-set'].innerHTML.endsWith('>New set&hellip;</option>')&&!elements['key-set'].innerHTML.includes('<mark'),'the sets, escaped, then New set');
+  field('key-set').value=value; elements['key-set'].onchange();
+  assert(elements['key-provider'].disabled&&elements['key-upstream'].disabled&&elements['key-provider-name'].disabled
+    &&!elements['key-provider-name'].hidden&&elements['key-provider-name'].value===value&&elements['key-upstream'].value===value
+    &&elements['key-set-name'].hidden,'an existing set shows its provider and URL read-only');
+  field('key-name').value='k1'; field('key-secret').value='fake-secret'; field('key-position').value='';
+  elements['key-add'].onclick();
+  assert(elements['cf-text'].innerHTML.includes('(&lt;mark')&&!elements['cf-text'].innerHTML.includes('<mark'),'the confirmation escapes the set provider and URL');
+  elements['cf-no'].onclick();
+  // A new set on a known provider: its fixed URL shown, disabled, and not sent (the request that failed).
+  field('key-set').value=''; elements['key-set'].onchange();
+  field('key-provider').value='openai'; elements['key-provider'].onchange();
+  assert(!elements['key-set-name'].hidden&&!elements['key-provider'].disabled&&elements['key-upstream'].disabled
+    &&elements['key-upstream'].value==='https://api.openai.com'&&elements['key-provider-name'].hidden,'a known provider shows its fixed URL, disabled');
+  field('key-set-name').value='Test'; field('key-name').value='voice-bridge-tests'; field('key-secret').value='fake-secret'; field('key-position').value='1';
+  sent=accessBodies().length;
+  elements['key-add'].onclick();
+  assert(elements.confirm.open&&elements['cf-text'].innerHTML.endsWith('to a new set <b>Test</b> (openai at https://api.openai.com, its fixed URL), position 1?'),
+    elements['cf-text'].innerHTML);
+  await elements['cf-yes'].onclick();
+  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'Test',api_key:'voice-bridge-tests',secret:'fake-secret',provider:'openai',position:0}]);
+  // Other: a provider name and a URL, both required; the fixed URL does not carry over.
+  field('key-set').value=''; elements['key-set'].onchange();
+  field('key-provider').value=''; elements['key-provider'].onchange();
+  assert(!elements['key-upstream'].disabled&&elements['key-upstream'].value===''&&!elements['key-provider-name'].hidden
+    &&!elements['key-provider-name'].disabled,'Other takes a provider name and a URL');
+  field('key-set-name').value='lan'; field('key-name').value='k2'; field('key-secret').value='fake-secret'; field('key-provider-name').value='lan';
+  sent=accessBodies().length;
+  elements['key-add'].onclick();
+  assert(elements['key-error'].textContent.includes('base URL')&&accessBodies().length===sent,'Other without a URL sends nothing');
+  field('key-upstream').value=' https://lan.example/base/v1/ ';
+  elements['key-add'].onclick();
+  assert(elements['cf-text'].innerHTML.endsWith('to a new set <b>lan</b> (lan at https://lan.example/base/v1/), last?'),elements['cf-text'].innerHTML);
+  replies['/rotate/access']=[answer(200,{message:"API key 'k2' in new set 'lan' (lan at https://lan.example/base)",upstream:'https://lan.example/base'})];
+  await elements['cf-yes'].onclick();
+  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'lan',api_key:'k2',secret:'fake-secret',provider:'lan',upstream:'https://lan.example/base/v1/'}],'the URL goes as typed: the server drops /v1');
+  assert.equal(elements['key-done'].textContent,"API key 'k2' in new set 'lan' (lan at https://lan.example/base)",'the panel shows what the server stored');
+  field('key-set').value=''; elements['key-set'].onchange();
+  field('key-set-name').value=value; field('key-name').value='k3'; field('key-secret').value='fake-secret';
+  sent=accessBodies().length;
+  elements['key-add'].onclick();
+  assert(elements['key-error'].textContent.includes('choose it in the Set list')&&accessBodies().length===sent,'a new set cannot take an existing name');
+  // An openrouter set stored with another URL (an EU endpoint) shows it in the table and the form.
+  status.api_key_sets.eu={provider:'openrouter',upstream:'https://eu.openrouter.ai/api',keys:['e1'],unavailable:[],rejected:[]};
+  await timers.get(10000)();
+  assert(elements['key-sets'].innerHTML.includes('<span class="sub">https://eu.openrouter.ai/api</span>'),'a stored URL other than the default is listed');
+  field('key-set').value='eu'; elements['key-set'].onchange();
+  assert(elements['key-provider'].value==='openrouter'&&elements['key-upstream'].value==='https://eu.openrouter.ai/api'&&elements['key-upstream'].disabled);
+  field('key-set').value=''; elements['key-set'].onchange(); field('key-provider').value='openrouter'; elements['key-provider'].onchange();
+  assert.equal(elements['key-upstream'].value,'https://eu.openrouter.ai/api','a new set beside it shows the URL it will share');
+  field('key-set-name').value='eu2'; field('key-name').value='e2'; field('key-secret').value='fake-secret'; field('key-position').value='';
+  elements['key-add'].onclick();
+  assert(elements['cf-text'].innerHTML.includes('(openrouter at https://eu.openrouter.ai/api'),elements['cf-text'].innerHTML);
+  elements['cf-no'].onclick();
+  delete status.api_key_sets.eu;
   // Restart: hidden without a service manager; otherwise confirm, then wait until the gateway answers again.
   status.restart_available=false;
   await timers.get(10000)();

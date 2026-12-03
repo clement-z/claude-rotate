@@ -165,6 +165,14 @@ def test_migration():
         # Changes after the upgrade, then --revert for an older release.
         assert f.run("add-user", "new-phone", "--no-restart").returncode == 0
         assert f.run("remove-user", "codex", "--no-restart").returncode == 0
+        r = f.run("add-api-key", "router-new", "route-new", "--provider", "openrouter", "--no-restart",
+                  input="fake-secret-route-new\n")
+        check("a new openrouter set needs no --upstream, takes the URL the set beside it stores, and the CLI names it",
+              r.returncode == 0 and json.loads(f.access.read_text())["api_key_sets"]["router-new"]
+              == {"provider": "openrouter", "keys": ["route-new"], "upstream": "https://openrouter.ai/api"}
+              and "new API key set 'router-new': openrouter at https://openrouter.ai/api" in r.stdout, r)
+        r = f.run("add-api-key", "--help")
+        check("--upstream is described as the URL before /v1", r.returncode == 0 and "the URL before /v1" in r.stdout, r)
         f.set_active(True)
         r = f.run("migrate-access", "--revert")
         check("--revert refuses while the service runs", r.returncode == 1 and "stop the service" in r.stderr
@@ -176,12 +184,13 @@ def test_migration():
         reverted = f.cfg()
         check("--revert puts access.json's current entries back into config.json",
               r.returncode == 0 and reverted["devices"] == current["devices"] and "codex" not in reverted["devices"]
-              and "new-phone" in reverted["devices"] and reverted["api_key_sets"] == SETS
+              and "new-phone" in reverted["devices"] and reverted["api_key_sets"] == SETS | {"router-new": {
+                  "provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["route-new"]}}
               and {k: v for k, v in reverted.items() if k not in ("devices", "api_key_sets")}
               == {k: v for k, v in cfg.items() if k not in ("devices", "api_key_sets")}, r)
         check("--revert copies the API keys back to tokens/ with mode 0600 and keeps a backup",
               {p.name: p.read_text() for p in f.tokens.glob("api-key.*")}
-              == {f"api-key.{n}.token": f"fake-secret-{n}" for n in ("first", "second", "route")}
+              == {f"api-key.{n}.token": f"fake-secret-{n}" for n in ("first", "second", "route", "route-new")}
               and all(mode(p) == 0o600 for p in f.tokens.glob("api-key.*"))
               and (backups(f, "pre-revert")[0] / "config.json").read_bytes() == before_revert)
         check("--revert moves access.json and api-keys/ aside, and the previous release starts",

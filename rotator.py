@@ -2510,8 +2510,8 @@ async def rotate_status(request: Request):
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
         "weekly": weekly,
-        "api_key_sets": {name: route.status() | {"upstream": route.upstream if route.name not in api_key_config.API_ORIGINS
-                                                 else None} for name, route in API_KEY_SETS.items()},
+        "api_key_sets": {name: route.status() | {"upstream": route.upstream} for name, route in API_KEY_SETS.items()},
+        "api_key_providers": api_key_config.API_ORIGINS,
         "grantable_providers": sorted(api_key_config.known_providers(CFG)),
         "restart_available": restart_available(),
         "runway": runway_report(now),
@@ -2950,7 +2950,7 @@ async def rotate_device_pin(request: Request):
 # Live device and API key administration: one read-modify-write of access.json at a time.
 ACCESS_LOCK = asyncio.Lock()
 ACCESS_AUDIT_FIELDS = ("device", "providers", "account_pin", "api_key_pins", "set", "api_key", "replacing",
-                       "provider", "upstream", "position", "set_removed", "removed_placeholders")
+                       "provider", "upstream", "position", "set_created", "set_removed", "removed_placeholders")
 
 
 def stored_access() -> dict:
@@ -3988,7 +3988,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #pin-form label:not([hidden]){display:grid;gap:4px;margin-top:12px}
  #pin-form select{width:100%;font:inherit;padding:4px}
  [hidden]{display:none!important}
- .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+ .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} .admin-form :is(input,select):disabled{color:var(--muted);border-style:dashed} #key-upstream{flex:1 1 16em;min-width:0} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
  #unlock-pin,#reset-form :is(input,select){font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px}
  #unlock-pin{width:100%;margin-top:8px} #reset-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
  #reset-note{flex:1;min-width:140px} #resets td{white-space:normal;overflow-wrap:anywhere} #resets td:last-child{white-space:nowrap}
@@ -4037,14 +4037,16 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <section class="card"><h2>API keys <button class="info" id="i-keys" aria-expanded="false" aria-controls="h-keys" aria-label="About API keys">i</button></h2>
  <div class="help muted small" id="h-keys" hidden>Ordered sets of paid API keys; a device pinned to a set uses its keys in order. Secrets are never shown. Changes apply at once and need the panel PIN code.</div>
  <table id="key-sets" class="cards"></table>
- <div class="admin-form"><input id="key-set" maxlength="64" placeholder="Set" list="key-set-names" aria-label="Key set"><datalist id="key-set-names"></datalist>
-  <input id="key-provider" maxlength="32" placeholder="Provider (new set)" aria-label="Provider, for a new set">
-  <input id="key-upstream" maxlength="2048" placeholder="Upstream URL (OpenAI-compatible)" aria-label="Upstream URL, for a new OpenAI-compatible set">
+ <div class="admin-form"><select id="key-set" aria-label="Key set"><option value="">New set&hellip;</option></select>
+  <input id="key-set-name" maxlength="64" placeholder="New set name" aria-label="New set name">
+  <select id="key-provider" aria-label="Provider"></select>
+  <input id="key-provider-name" maxlength="32" placeholder="Provider name" aria-label="Provider name, for an OpenAI-compatible provider" hidden>
+  <input id="key-upstream" maxlength="2048" placeholder="Base URL, before /v1 (OpenAI-compatible)" aria-label="Upstream URL, before /v1">
   <input id="key-name" maxlength="64" placeholder="Key name" aria-label="Key name">
   <input id="key-secret" type="password" autocomplete="off" placeholder="Secret" aria-label="Secret">
   <input id="key-position" type="number" min="1" step="1" placeholder="Order (blank: last)" aria-label="Order in the set, 1 first">
   <button class="linkbtn primary" id="key-add">Add key</button></div>
- <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div>
+ <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div><div class="small muted" id="key-done" role="status"></div>
 </section>
 <section class="card"><h2>Gateway <button class="info" id="i-gateway" aria-expanded="false" aria-controls="h-gateway" aria-label="About restarting the gateway">i</button></h2>
  <div class="help muted small" id="h-gateway" hidden>Device, grant, pin and API key changes apply at once, without a restart. A restart lets requests in flight finish for up to 30 s, then the gateway is down for 10 s plus its startup while systemd starts it again. It needs the panel PIN code.</div>
@@ -4618,6 +4620,8 @@ $('pin-save').onclick=async()=>{
 let refreshSent=0, refreshShown=0;  // an answer older than the one on screen is dropped (it may hold another range)
 // Devices, grants, pins and API keys: /rotate/access, applied at once and saved in access.json.
 let ROSTER={}, accessDevice=null, DEVICE_GRANTS=[], ACCESS_GRANTS=[], ACCESS_KEY_PROVIDERS=[];
+const KEY_LABELS={anthropic:'Anthropic',openai:'OpenAI',openrouter:'OpenRouter'};
+let KEY_ORIGINS={}, KEY_SET_OPTIONS=null, KEY_PROVIDER_OPTIONS=null, KEY_SET_WANTED=null, KEY_FILLED={url:false,name:false};
 const checkedOf=(prefix,names)=>names.filter((n,i)=>$(prefix+i).checked);
 const ACCOUNT_PIN=p=>p?p.account+'|'+p.mode:'';
 function renderAdmin(st,roster){
@@ -4629,12 +4633,38 @@ function renderAdmin(st,roster){
   $('restart').hidden=st.restart_available===false;
   if(st.restart_available===false)$('restart-state').textContent='Not available: no systemd or launchd would start the gateway again.';
   $('key-sets').innerHTML=sets.length?'<tr><th>Set</th><th class="l">Provider</th><th class="l">Keys, in order</th></tr>'
-    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
+    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream&&s.upstream!==(st.api_key_providers||{})[s.provider]?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
       +s.keys.map((k,i)=>`<span class="sub">${i+1}. ${esc(k)}${s.unavailable.includes(k)?' (unavailable)':s.rejected.includes(k)?' (rejected)':''} <button class="linkbtn" data-key-set="${esc(set)}" data-key="${esc(k)}" aria-label="Remove ${esc(k)} from ${esc(set)}">Remove</button></span>`).join('')+'</td></tr>').join('')
     :'<tr><td class="muted">No API key sets</td></tr>';
-  const options=sets.map(([n])=>`<option value="${esc(n)}">`).join('');
-  if($('key-set-names').innerHTML!==options)$('key-set-names').innerHTML=options;
+  KEY_ORIGINS=st.api_key_providers||{};
+  const setOptions=sets.map(([n])=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')+'<option value="">New set&hellip;</option>';
+  if(KEY_SET_OPTIONS!==setOptions){
+    const want=KEY_SET_WANTED??(KEY_SET_OPTIONS===null?(sets[0]?.[0]??''):$('key-set').value);
+    $('key-set').innerHTML=setOptions; KEY_SET_OPTIONS=setOptions; KEY_SET_WANTED=null;
+    $('key-set').value=Object.hasOwn(st.api_key_sets||{},want)?want:''}
+  const providerOptions=Object.keys(KEY_ORIGINS).map(p=>`<option value="${esc(p)}">${esc(KEY_LABELS[p]||p)}</option>`).join('')
+    +'<option value="">Other (OpenAI-compatible)&hellip;</option>';
+  if(KEY_PROVIDER_OPTIONS!==providerOptions){
+    const keep=KEY_PROVIDER_OPTIONS===null?(Object.keys(KEY_ORIGINS)[0]??''):$('key-provider').value??'';
+    $('key-provider').innerHTML=providerOptions; KEY_PROVIDER_OPTIONS=providerOptions;
+    $('key-provider').value=keep===''||Object.hasOwn(KEY_ORIGINS,keep)?keep:''}
+  keyForm();
 }
+// The API key form: an existing set shows its provider and URL read-only; a new set on a
+// known provider shows the fixed URL, disabled; only Other takes a provider name and a URL.
+function keyForm(){
+  const set=(ST.api_key_sets||{})[$('key-set').value], prov=$('key-provider'), name=$('key-provider-name'), url=$('key-upstream');
+  $('key-set-name').hidden=!!set; prov.disabled=!!set;
+  if(set)prov.value=Object.hasOwn(KEY_ORIGINS,set.provider)?set.provider:'';
+  const other=prov.value==='';
+  name.hidden=!other; name.disabled=!!set; url.disabled=!!set||!other;
+  if(set){name.value=other?set.provider:''; url.value=set.upstream||KEY_ORIGINS[set.provider]||''; KEY_FILLED={url:true,name:other}}
+  else if(!other){url.value=keyPeerURL(prov.value); KEY_FILLED.url=true}
+  else{if(KEY_FILLED.url)url.value=''; if(KEY_FILLED.name)name.value=''; KEY_FILLED={url:false,name:false}}
+}
+// Sets on one provider path share an upstream: a new set takes the one already stored there.
+function keyPeerURL(provider){const peer=Object.values(ST.api_key_sets||{}).find(s=>s.provider===provider); return peer?.upstream||KEY_ORIGINS[provider]}
+$('key-set').onchange=keyForm; $('key-provider').onchange=keyForm;
 $('device-add').onclick=async()=>{
   const device=$('device-name').value.trim(), providers=checkedOf('device-grant-',DEVICE_GRANTS);
   if(!device||!providers.length){$('device-error').textContent='Name the device and pick at least one provider.'; return}
@@ -4687,20 +4717,26 @@ $('access-save').onclick=()=>{
 $('key-sets').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-key]'); if(!b)return;
   confirmWrite('/rotate/access',{action:'remove_api_key',set:b.dataset.keySet,api_key:b.dataset.key,confirm:true},'Remove',
     `Remove API key <b>${esc(b.dataset.key)}</b> from <b>${esc(b.dataset.keySet)}</b> and delete its secret?`)};
-function clearKeyForm(){for(const id of ['key-name','key-secret','key-position'])$(id).value=''}
+function clearKeyForm(){for(const id of ['key-name','key-secret','key-position','key-set-name'])$(id).value=''}
 $('key-add').onclick=()=>{
-  const body={action:'add_api_key',set:$('key-set').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
-  const provider=$('key-provider').value.trim(), upstream=$('key-upstream').value.trim(), position=$('key-position').value;
-  if(provider)body.provider=provider; if(upstream)body.upstream=upstream; if(position)body.position=Number(position)-1;
-  if(!body.set||!body.api_key||!body.secret){$('key-error').textContent='Give the set, the key name and its secret.'; return}
-  $('key-error').textContent='';
-  const set=(ST.api_key_sets||{})[body.set], replacing=!!set&&set.keys.includes(body.api_key);
+  const chosen=$('key-set').value, sets=ST.api_key_sets||{}, set=sets[chosen], other=!set&&$('key-provider').value==='';
+  const body={action:'add_api_key',set:set?chosen:$('key-set-name').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
+  const provider=set?set.provider:other?$('key-provider-name').value.trim():$('key-provider').value;
+  const url=set?set.upstream||KEY_ORIGINS[provider]||'':other?$('key-upstream').value.trim():keyPeerURL(provider);
+  const position=$('key-position').value, fail=text=>{$('key-error').textContent=text};
+  if(!body.set||!body.api_key||!body.secret)return fail('Give the set, the key name and its secret.');
+  if(!set&&Object.hasOwn(sets,body.set))return fail(`Set ${body.set} exists: choose it in the Set list.`);
+  if(other&&(!provider||!url))return fail('Name the provider and give its OpenAI-compatible base URL.');
+  if(!set){body.provider=provider; if(other)body.upstream=url}
+  if(position)body.position=Number(position)-1;
+  $('key-error').textContent=''; $('key-done').textContent='';
+  const replacing=!!set&&set.keys.includes(body.api_key);
   if(replacing)body.confirm=true;
   confirmWrite('/rotate/access',body,replacing?'Replace':'Add key',replacing
     ?`Replace the secret of API key <b>${esc(body.api_key)}</b> in <b>${esc(body.set)}</b>?`
     :`Add API key <b>${esc(body.api_key)}</b> to ${set?'':'a new '}set <b>${esc(body.set)}</b>`
-      +` (${esc(set?set.provider:provider||'?')}${upstream?' at '+esc(upstream):''})`
-      +(position?`, position ${esc(position)}`:', last')+'?',()=>{clearKeyForm(); refresh()})};
+      +` (${esc(provider)} at ${esc(url)}${other?'':set?'':', its fixed URL'})`
+      +(position?`, position ${esc(position)}`:', last')+'?',data=>{KEY_SET_WANTED=set?null:body.set; clearKeyForm(); $('key-done').textContent=data?.message||''; refresh()})};
 // Restart: the gateway answers, shuts down cleanly and systemd (or launchd) starts it again.
 async function waitForGateway(){
   const started=Date.now(), sleep=ms=>new Promise(r=>setTimeout(r,ms)); let down=false;
@@ -5595,6 +5631,9 @@ async def api_key_proxy(request: Request, route, device: str):
             hold.release()
 
 
+LIST_PRICED = {"anthropic", "openai"}  # bill at list prices; OpenRouter reports its own charge
+
+
 def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
     if api_key:
         usage = rec.get("usage") or {}
@@ -5605,7 +5644,7 @@ def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
         rec["list_cost_usd"] = list_cost
         if openrouter and charge is not None:
             rec.update(billed_cost_usd=charge, billed_cost_source="upstream")
-        elif rec["provider"] in api_key_config.API_ORIGINS and list_cost is not None:
+        elif rec["provider"] in LIST_PRICED and list_cost is not None:
             rec.update(billed_cost_usd=list_cost, billed_cost_source="list-price")
         else:
             rec["billed_cost_usd"] = None
@@ -5946,6 +5985,7 @@ async def proxy(request: Request, path: str):
         async def relay():
             meter = providers.SseUsage(claude=True)
             error_body = bytearray() if upstream.status_code == 429 else None
+            done = ended = False
             try:
                 async for chunk in upstream.aiter_bytes():
                     if error_body is not None:
@@ -5960,9 +6000,18 @@ async def proxy(request: Request, path: str):
                             storage_error("usage_meter", exc)
                             meter = None
                     yield chunk
+                    if meter is not None:
+                        ended = meter.ended  # set only once the client has been handed it
+                done = True
                 if error_body is not None:
                     rate_limit_error(rec["rate_limits"][-1], error_body, upstream.headers)
+            except httpx.HTTPError as exc:
+                if not ended:  # as provider_proxy's relay: the client sees the stream break
+                    rec["interrupted"] = f"upstream {type(exc).__name__}"
+                    raise StreamBroken() from exc
             finally:
+                if not done and not ended and "interrupted" not in rec:
+                    rec["interrupted"] = "client"
                 await upstream.aclose()
                 rec["usage"] = meter.usage if meter is not None else None
                 audit(rec)

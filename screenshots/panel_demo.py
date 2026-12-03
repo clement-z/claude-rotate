@@ -99,6 +99,8 @@ def demo(now: float) -> dict:
         "grantable_providers": ["anthropic", "openai", "openrouter"], "restart_available": True,
         "api_key_sets": {"router-paid": {"provider": "openrouter", "upstream": "https://openrouter.ai/api",
                                          "keys": ["router-1", "router-2"], "state": "ok", "unavailable": [], "rejected": []}},
+        "api_key_providers": {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com",
+                              "openrouter": "https://openrouter.ai/api"},
     }
     stats = {
         "devices": {"laptop": {"online": True, "last_seen_min": 1, "key_suffix": "9f3a", "last_model": "claude-opus-5-5", "providers": ["anthropic"],
