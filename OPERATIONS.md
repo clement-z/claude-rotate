@@ -507,11 +507,12 @@ same refresh token once more; if OpenAI had rotated it, that try is refused as
 reused and the provider goes down.
 
 `weight` sizes the provider's band in the panel's weekly chart: its weekly
-capacity relative to a Claude Max week, where Ultra is 2. It is a positive
-number, default 1. OpenAI and Anthropic publish no common unit, so the value for
-a ChatGPT plan is an estimate: for ChatGPT Pro $100 against Claude Ultra, public
-measurements in December 2026 suggest 0.6-0.9 (Max units);
-`claude-rotate-admin quota-rate` gives your own ratio. The panel demo uses 0.9:
+capacity in Max units (a Claude Max account is 1, an Ultra account 2). It is a
+positive number, default 1. OpenAI and Anthropic publish no common unit, so the
+value for a ChatGPT plan is an estimate. For ChatGPT Pro $100, public
+measurements in December 2026 put a full week at roughly 0.3-0.45 of an Ultra
+week, so 0.6-0.9; start at 0.8. `claude-rotate-admin quota-rate` gives your own
+ratio. The panel demo uses 0.9:
 
 ```json
 "providers": {"openai": {"kind": "openai-siwc", "weight": 0.9}}
