@@ -743,7 +743,9 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 
 The upstream is the URL before `/v1`: a client on `https://HOST/NAME/v1/chat/completions`
 reaches `UPSTREAM/v1/chat/completions`. A URL given with a new set loses a trailing
-`/v1`; a stored one is used as it is. A set on `anthropic`, `openai` or `openrouter`
+`/v1`; a stored one is used as it is. Sets on one provider path share an upstream: a
+new set there without `--upstream`, or with the same URL, takes the one stored there
+as it is. `add-api-key` prints the provider and URL of a set it creates. A set on `anthropic`, `openai` or `openrouter`
 needs no `--upstream` and stores none; that provider's URL given anyway is accepted
 and not stored. `anthropic` and `openai` take no other URL: for another endpoint,
 such as a proxy, give the set a provider name of its own (for example

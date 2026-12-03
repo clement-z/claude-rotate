@@ -194,9 +194,9 @@ def test_live():
     check("a proxied API key request adds nothing to the device and model totals or the billing ledgers",
           R.ROLLUP["days"] == days and R.ROLLUP["total"] == total
           and {k: R.ROLLUP[k] for k in ("accounts", "providers")} == ledgers)
-    today = time.strftime("%Y-%m-%d")
-    check("and goes to the API key ledger", requests(R.ROLLUP["api_keys"][today]["by_key"], "primary") == 2
-          and requests(R.ROLLUP["api_keys"][today]["by_key"], "gpt-key") == 2)
+    # Summed over the ledger's days: the fixture's recent request is yesterday in the hour after midnight.
+    ledger = lambda key: sum(requests(day["by_key"], key) for day in R.ROLLUP["api_keys"].values())  # noqa: E731
+    check("and goes to the API key ledger", ledger("primary") == 3 and ledger("gpt-key") == 3)
     check("its plan quota headers reach no account or provider quota, so the weekly chart is unchanged",
           R.STATE["accounts"] == accounts and R.weekly_outlook(t) == weekly
           and getattr(R.PROVIDERS["openai"], "quotas", None) == quotas, R.STATE["accounts"])

@@ -736,9 +736,11 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(elements['key-error'].textContent.includes('base URL')&&accessBodies().length===sent,'Other without a URL sends nothing');
   field('key-upstream').value=' https://lan.example/base/v1/ ';
   elements['key-add'].onclick();
-  assert(elements['cf-text'].innerHTML.endsWith('to a new set <b>lan</b> (lan at https://lan.example/base), last?'),elements['cf-text'].innerHTML);
+  assert(elements['cf-text'].innerHTML.endsWith('to a new set <b>lan</b> (lan at https://lan.example/base/v1/), last?'),elements['cf-text'].innerHTML);
+  replies['/rotate/access']=[answer(200,{message:"API key 'k2' in new set 'lan' (lan at https://lan.example/base)",upstream:'https://lan.example/base'})];
   await elements['cf-yes'].onclick();
-  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'lan',api_key:'k2',secret:'fake-secret',provider:'lan',upstream:'https://lan.example/base'}],'the URL before /v1 is shown and sent');
+  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'lan',api_key:'k2',secret:'fake-secret',provider:'lan',upstream:'https://lan.example/base/v1/'}],'the URL goes as typed: the server drops /v1');
+  assert.equal(elements['key-done'].textContent,"API key 'k2' in new set 'lan' (lan at https://lan.example/base)",'the panel shows what the server stored');
   field('key-set').value=''; elements['key-set'].onchange();
   field('key-set-name').value=value; field('key-name').value='k3'; field('key-secret').value='fake-secret';
   sent=accessBodies().length;
@@ -750,6 +752,12 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(elements['key-sets'].innerHTML.includes('<span class="sub">https://eu.openrouter.ai/api</span>'),'a stored URL other than the default is listed');
   field('key-set').value='eu'; elements['key-set'].onchange();
   assert(elements['key-provider'].value==='openrouter'&&elements['key-upstream'].value==='https://eu.openrouter.ai/api'&&elements['key-upstream'].disabled);
+  field('key-set').value=''; elements['key-set'].onchange(); field('key-provider').value='openrouter'; elements['key-provider'].onchange();
+  assert.equal(elements['key-upstream'].value,'https://eu.openrouter.ai/api','a new set beside it shows the URL it will share');
+  field('key-set-name').value='eu2'; field('key-name').value='e2'; field('key-secret').value='fake-secret'; field('key-position').value='';
+  elements['key-add'].onclick();
+  assert(elements['cf-text'].innerHTML.includes('(openrouter at https://eu.openrouter.ai/api'),elements['cf-text'].innerHTML);
+  elements['cf-no'].onclick();
   delete status.api_key_sets.eu;
   // Restart: hidden without a service manager; otherwise confirm, then wait until the gateway answers again.
   status.restart_available=false;

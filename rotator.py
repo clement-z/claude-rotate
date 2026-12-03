@@ -2950,7 +2950,7 @@ async def rotate_device_pin(request: Request):
 # Live device and API key administration: one read-modify-write of access.json at a time.
 ACCESS_LOCK = asyncio.Lock()
 ACCESS_AUDIT_FIELDS = ("device", "providers", "account_pin", "api_key_pins", "set", "api_key", "replacing",
-                       "provider", "upstream", "position", "set_removed", "removed_placeholders")
+                       "provider", "upstream", "position", "set_created", "set_removed", "removed_placeholders")
 
 
 def stored_access() -> dict:
@@ -4046,7 +4046,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   <input id="key-secret" type="password" autocomplete="off" placeholder="Secret" aria-label="Secret">
   <input id="key-position" type="number" min="1" step="1" placeholder="Order (blank: last)" aria-label="Order in the set, 1 first">
   <button class="linkbtn primary" id="key-add">Add key</button></div>
- <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div>
+ <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div><div class="small muted" id="key-done" role="status"></div>
 </section>
 <section class="card"><h2>Gateway <button class="info" id="i-gateway" aria-expanded="false" aria-controls="h-gateway" aria-label="About restarting the gateway">i</button></h2>
  <div class="help muted small" id="h-gateway" hidden>Device, grant, pin and API key changes apply at once, without a restart. A restart lets requests in flight finish for up to 30 s, then the gateway is down for 10 s plus its startup while systemd starts it again. It needs the panel PIN code.</div>
@@ -4621,8 +4621,6 @@ let refreshSent=0, refreshShown=0;  // an answer older than the one on screen is
 // Devices, grants, pins and API keys: /rotate/access, applied at once and saved in access.json.
 let ROSTER={}, accessDevice=null, DEVICE_GRANTS=[], ACCESS_GRANTS=[], ACCESS_KEY_PROVIDERS=[];
 const KEY_LABELS={anthropic:'Anthropic',openai:'OpenAI',openrouter:'OpenRouter'};
-// An upstream is the URL before /v1: clients use https://HOST/NAME/v1. The server drops it too.
-const keyBase=url=>{url=url.replace(/[/]+$/,''); return url.endsWith('/v1')?url.slice(0,-3).replace(/[/]+$/,''):url};
 let KEY_ORIGINS={}, KEY_SET_OPTIONS=null, KEY_PROVIDER_OPTIONS=null, KEY_SET_WANTED=null, KEY_FILLED={url:false,name:false};
 const checkedOf=(prefix,names)=>names.filter((n,i)=>$(prefix+i).checked);
 const ACCOUNT_PIN=p=>p?p.account+'|'+p.mode:'';
@@ -4661,9 +4659,11 @@ function keyForm(){
   const other=prov.value==='';
   name.hidden=!other; name.disabled=!!set; url.disabled=!!set||!other;
   if(set){name.value=other?set.provider:''; url.value=set.upstream||KEY_ORIGINS[set.provider]||''; KEY_FILLED={url:true,name:other}}
-  else if(!other){url.value=KEY_ORIGINS[prov.value]; KEY_FILLED.url=true}
+  else if(!other){url.value=keyPeerURL(prov.value); KEY_FILLED.url=true}
   else{if(KEY_FILLED.url)url.value=''; if(KEY_FILLED.name)name.value=''; KEY_FILLED={url:false,name:false}}
 }
+// Sets on one provider path share an upstream: a new set takes the one already stored there.
+function keyPeerURL(provider){const peer=Object.values(ST.api_key_sets||{}).find(s=>s.provider===provider); return peer?.upstream||KEY_ORIGINS[provider]}
 $('key-set').onchange=keyForm; $('key-provider').onchange=keyForm;
 $('device-add').onclick=async()=>{
   const device=$('device-name').value.trim(), providers=checkedOf('device-grant-',DEVICE_GRANTS);
@@ -4722,21 +4722,21 @@ $('key-add').onclick=()=>{
   const chosen=$('key-set').value, sets=ST.api_key_sets||{}, set=sets[chosen], other=!set&&$('key-provider').value==='';
   const body={action:'add_api_key',set:set?chosen:$('key-set-name').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
   const provider=set?set.provider:other?$('key-provider-name').value.trim():$('key-provider').value;
-  const url=set?set.upstream||KEY_ORIGINS[provider]||'':other?keyBase($('key-upstream').value.trim()):KEY_ORIGINS[provider];
+  const url=set?set.upstream||KEY_ORIGINS[provider]||'':other?$('key-upstream').value.trim():keyPeerURL(provider);
   const position=$('key-position').value, fail=text=>{$('key-error').textContent=text};
   if(!body.set||!body.api_key||!body.secret)return fail('Give the set, the key name and its secret.');
   if(!set&&Object.hasOwn(sets,body.set))return fail(`Set ${body.set} exists: choose it in the Set list.`);
   if(other&&(!provider||!url))return fail('Name the provider and give its OpenAI-compatible base URL.');
   if(!set){body.provider=provider; if(other)body.upstream=url}
   if(position)body.position=Number(position)-1;
-  $('key-error').textContent='';
+  $('key-error').textContent=''; $('key-done').textContent='';
   const replacing=!!set&&set.keys.includes(body.api_key);
   if(replacing)body.confirm=true;
   confirmWrite('/rotate/access',body,replacing?'Replace':'Add key',replacing
     ?`Replace the secret of API key <b>${esc(body.api_key)}</b> in <b>${esc(body.set)}</b>?`
     :`Add API key <b>${esc(body.api_key)}</b> to ${set?'':'a new '}set <b>${esc(body.set)}</b>`
       +` (${esc(provider)} at ${esc(url)}${other?'':set?'':', its fixed URL'})`
-      +(position?`, position ${esc(position)}`:', last')+'?',()=>{KEY_SET_WANTED=set?null:body.set; clearKeyForm(); refresh()})};
+      +(position?`, position ${esc(position)}`:', last')+'?',data=>{KEY_SET_WANTED=set?null:body.set; clearKeyForm(); $('key-done').textContent=data?.message||''; refresh()})};
 // Restart: the gateway answers, shuts down cleanly and systemd (or launchd) starts it again.
 async function waitForGateway(){
   const started=Date.now(), sleep=ms=>new Promise(r=>setTimeout(r,ms)); let down=false;

@@ -457,14 +457,24 @@ def add_api_key(cfg: dict, body: dict) -> dict:
     spec = table.get(set_name)
     provider, upstream = body.get("provider"), body.get("upstream")
     label = f"API key set '{set_name}'"
-    if spec is None:
+    created = spec is None
+    if (other := next((n for n, s in table.items() if n != set_name and name in s["keys"]), None)) is not None:
+        raise ConfigError(f"API key '{name}' is already in set '{other}'; key names are unique across sets")
+    if created:
         if provider is None:
             raise ConfigError(f"{label} is new: give its provider (--provider)")
         if not PROVIDER.fullmatch(provider) or provider in RESERVED:
             raise ConfigError(f"{label}: the provider name must be 1-32 lowercase ASCII letters, digits, '_' or '-', "
                               f"starting with a letter or digit, and not one of {', '.join(sorted(RESERVED))}")
-        url = set_upstream(label, provider, upstream, given=True)
-        spec = {"provider": provider, "keys": []} | ({} if url == API_ORIGINS.get(provider) else {"upstream": url})
+        # Sets on one provider path share an upstream: a new one beside them takes theirs as stored.
+        peer = next((s for s in table.values() if s["provider"] == provider), None)
+        if peer is not None and (upstream is None or isinstance(peer.get("upstream"), str)
+                                 and upstream.rstrip("/") == peer["upstream"].rstrip("/")):
+            url = set_upstream(label, provider, peer.get("upstream"))
+            spec = {"provider": provider, "keys": []} | ({"upstream": peer["upstream"]} if "upstream" in peer else {})
+        else:
+            url = set_upstream(label, provider, upstream, given=True)
+            spec = {"provider": provider, "keys": []} | ({} if url == API_ORIGINS.get(provider) else {"upstream": url})
     else:
         url = set_upstream(label, spec["provider"], spec.get("upstream"))
         if (provider is not None and provider != spec["provider"]) or (
@@ -489,9 +499,11 @@ def add_api_key(cfg: dict, body: dict) -> dict:
             raise
         raise ConfigError(f"API key set '{names[int(entry[1]) - 1]}'" + str(exc)[entry.end():]) from None
     stored = cfg["api_key_sets"][set_name]
-    return done(f"API key '{name}' in '{set_name}'", set=set_name, api_key=name, replacing=replacing,
-                keys=stored["keys"], provider=stored["provider"], upstream=url,
-                position=stored["keys"].index(name))
+    message = (f"API key '{name}' in new set '{set_name}' ({stored['provider']} at {url})" if created
+               else f"API key '{name}' in '{set_name}'")
+    return done(message, set=set_name, api_key=name, replacing=replacing, keys=stored["keys"],
+                provider=stored["provider"], upstream=url, position=stored["keys"].index(name),
+                **({"set_created": True} if created else {}))
 
 
 def remove_api_key(cfg: dict, body: dict) -> dict:

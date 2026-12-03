@@ -167,9 +167,12 @@ def test_migration():
         assert f.run("remove-user", "codex", "--no-restart").returncode == 0
         r = f.run("add-api-key", "router-new", "route-new", "--provider", "openrouter", "--no-restart",
                   input="fake-secret-route-new\n")
-        check("a new openrouter set needs no --upstream and stores none",
+        check("a new openrouter set needs no --upstream, takes the URL the set beside it stores, and the CLI names it",
               r.returncode == 0 and json.loads(f.access.read_text())["api_key_sets"]["router-new"]
-              == {"provider": "openrouter", "keys": ["route-new"]}, r)
+              == {"provider": "openrouter", "keys": ["route-new"], "upstream": "https://openrouter.ai/api"}
+              and "new API key set 'router-new': openrouter at https://openrouter.ai/api" in r.stdout, r)
+        r = f.run("add-api-key", "--help")
+        check("--upstream is described as the URL before /v1", r.returncode == 0 and "the URL before /v1" in r.stdout, r)
         f.set_active(True)
         r = f.run("migrate-access", "--revert")
         check("--revert refuses while the service runs", r.returncode == 1 and "stop the service" in r.stderr

@@ -1178,7 +1178,10 @@ def cmd_add_api_key(args) -> int:
     body = {"action": "add_api_key", "set": args.set_name, "api_key": args.name}
     body |= {k: v for k, v in (("provider", args.provider), ("upstream", args.upstream)) if v is not None}
     what = f"API key '{args.name}' in '{args.set_name}'"
-    return finish_access(args, *change_access(args, body, what, lambda: read_token(args, api_key=True)), what)
+    result, code = change_access(args, body, what, lambda: read_token(args, api_key=True))
+    if result.get("set_created"):
+        out(f"new API key set '{args.set_name}': {result.get('provider')} at {result.get('upstream')}")
+    return finish_access(args, result, code, what)
 
 
 def cmd_remove_api_key(args) -> int:
@@ -2613,8 +2616,9 @@ def build_parser():
     p.add_argument("set_name", metavar="SET")
     p.add_argument("name", metavar="KEY")
     p.add_argument("--provider", help="provider path name for a new set")
-    p.add_argument("--upstream", help="HTTP(S) base URL for a new set on an OpenAI-compatible provider; "
-                   "anthropic and openai have a fixed one, openrouter a default")
+    p.add_argument("--upstream", help="for a new set on an OpenAI-compatible provider, its HTTP(S) URL: "
+                   "the URL before /v1, as clients use https://HOST/NAME/v1; anthropic and openai have a "
+                   "fixed one, openrouter a default")
     p.add_argument("--token-file", help="read the key from this file instead of stdin")
     p.add_argument("--no-restart", action="store_true")
     p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")

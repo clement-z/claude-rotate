@@ -143,12 +143,39 @@ def test_add_api_key():
     add(stored, set="lan", api_key="b", upstream="https://lan.test/v1")
     check("an existing custom set stored with /v1 keeps it and takes its own URL again",
           stored["api_key_sets"]["lan"] == {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["a", "b"]})
+    # A second set on a provider path takes the stored upstream of the sets already there, as on 298cde8.
+    for provider, stored_url in (("lan", "https://lan.test/v1"), ("openrouter", "https://openrouter.ai/api/v1"),
+                                 ("openrouter", "https://eu.openrouter.ai/api")):
+        for given in (stored_url, stored_url + "/", None):
+            cfg = cfg_with({"first": {"provider": provider, "upstream": stored_url, "keys": ["a"]}})
+            body = {"set": "second", "api_key": "b", "provider": provider} | ({"upstream": given} if given else {})
+            try:
+                result, message = add_body(cfg, body), None
+            except ValueError as exc:
+                result, message = None, str(exc)
+            check(f"a second {provider} set given {given} beside one on {stored_url} takes it as stored",
+                  message is None and cfg["api_key_sets"]["second"]
+                  == {"provider": provider, "keys": ["b"], "upstream": stored_url}
+                  and result["upstream"] == stored_url and result["set_created"] is True, message or result)
+    cfg = cfg_with({"first": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["a"]}})
+    message = refusal(add_body, cfg, {"set": "second", "api_key": "b", "provider": "lan", "upstream": "https://lan.test"})
+    check("another URL beside them is still refused, by name",
+          message is not None and message.startswith("API key set 'second': sets on the same provider path"), message)
+    result = add(cfg_with({}), set="new", api_key="n", provider="lan", upstream="https://x.test/v1/v1")
+    check("a new set's result says it was created, with the URL as stored, and the message gives both",
+          result["set_created"] is True and result["upstream"] == "https://x.test/v1"
+          and result["message"] == "API key 'n' in new set 'new' (lan at https://x.test/v1)", result)
+    result = add(cfg_with({"new": {"provider": "lan", "upstream": "https://x.test", "keys": ["n"]}}), set="new", api_key="m")
+    check("an existing set's result does not", not result.get("set_created")
+          and result["message"] == "API key 'm' in 'new'", result)
     # Refusals of the closing check name the set they are about, not an entry number.
     for sets, body, expected in (
-            ({"a": {"provider": "openai", "keys": ["k"]}}, {"set": "b", "api_key": "k", "provider": "openai"},
-             "API key set 'b': a key name must be unique"),
+            ({"B": {"provider": "openai", "keys": ["main"]}, "C": {"provider": "openai", "keys": ["c"]}},
+             {"set": "A", "api_key": "main", "provider": "openai"}, "API key 'main' is already in set 'B'"),
+            ({"B": {"provider": "openai", "keys": ["main"]}, "C": {"provider": "openai", "keys": ["c"]}},
+             {"set": "C", "api_key": "main"}, "API key 'main' is already in set 'B'"),
             ({"eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["e"]}},
-             {"set": "Test", "api_key": "t", "provider": "openrouter"},
+             {"set": "Test", "api_key": "t", "provider": "openrouter", "upstream": "https://openrouter.ai/api"},
              "API key set 'Test': sets on the same provider path must use the same upstream"),
             ({}, {"set": "Static", "api_key": "s", "provider": "openrouter"},
              "API key set 'Static' conflicts with an existing provider name or prefix")):
