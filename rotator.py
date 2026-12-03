@@ -3991,7 +3991,8 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  <div id="device-new" hidden><p class="small"><b>Shown once.</b> Copy these settings to the device now; the key is not shown again.</p>
   <pre id="device-new-lines"></pre><button class="linkbtn" id="device-new-done">Done</button></div>
 </section>
-<section class="card"><h2>API keys <span class="muted" style="font-weight:400">ordered key sets &middot; secrets are never shown</span></h2>
+<section class="card"><h2>API keys <button class="info" id="i-keys" aria-expanded="false" aria-controls="h-keys" aria-label="About API keys">i</button></h2>
+ <div class="help muted small" id="h-keys" hidden>Ordered sets of paid API keys; a device pinned to a set uses its keys in order. Secrets are never shown. Changes apply at once and need the panel PIN code.</div>
  <table id="key-sets" class="cards"></table>
  <div class="admin-form"><input id="key-set" maxlength="64" placeholder="Set" list="key-set-names" aria-label="Key set"><datalist id="key-set-names"></datalist>
   <input id="key-provider" maxlength="32" placeholder="Provider (new set)" aria-label="Provider, for a new set">
@@ -4002,8 +4003,9 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   <button class="linkbtn primary" id="key-add">Add key</button></div>
  <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div>
 </section>
-<section class="card"><h2>Gateway</h2><button class="linkbtn" id="restart">Restart gateway</button> <span class="muted small" id="restart-state"></span>
- <p class="muted small">Device, grant, pin and API key changes apply at once without a restart. Changes need the panel PIN code.</p></section>
+<section class="card"><h2>Gateway <button class="info" id="i-gateway" aria-expanded="false" aria-controls="h-gateway" aria-label="About restarting the gateway">i</button></h2>
+ <div class="help muted small" id="h-gateway" hidden>Device, grant, pin and API key changes apply at once, without a restart. A restart lets requests in flight finish for up to 30 s, then the gateway is down for 10 s plus its startup while systemd starts it again. It needs the panel PIN code.</div>
+ <button class="linkbtn" id="restart">Restart gateway</button> <span class="muted small" id="restart-state"></span></section>
 <section class="split" id="api-key-costs" hidden>
  <div class="card"><h2>By API key, 24 h</h2><table id="api-keys" class="cards"></table></div>
  <div class="card"><h2>API key use by device, 24 h</h2><table id="api-key-devices" class="cards"></table></div>
@@ -4474,7 +4476,7 @@ $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){peri
 $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
   if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly(); refresh(); refreshQuotaHistory()}};
 // (i) buttons: each shows or hides its section's explanation, which is also its hover title.
-for(const k of ['weekly','rates','billing','costs','resets']){let open=false; const b=$('i-'+k);
+for(const k of ['weekly','rates','billing','costs','resets','keys','gateway']){let open=false; const b=$('i-'+k);
   b.title=$('h-'+k).textContent;
   b.onclick=()=>{open=!open; $('h-'+k).hidden=!open; b.setAttribute('aria-expanded',String(open))}}
 const eligible=a=>Object.entries(a.eligible_by_family||{}).filter(([,ok])=>ok).map(([f])=>f);
