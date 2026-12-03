@@ -4175,16 +4175,16 @@ function weekly(){
   s+='</g>';
   // The latest value next to each line's end dot, bottom-right so it clears the line coming in from the left
   // (left of the dot at the plot's right edge). Labels that would overlap stack in the order of their dots; one
-  // that would leave the plot goes top-right. The legend names the lines. A weekly window that passed since its
+  // that would fall below its band goes top-right. The legend names the lines. A weekly window that passed since its
   // last reading shows no stale value.
   const ends=[];
   for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
     const x=X(q[0]), y=Y(q[1],l), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
-    if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16})}
+    if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16,floor:l.bottom})}
   const byY=[...ends].sort((a,b)=>a.y-b.y), overlapX=(a,b)=>a.lx<b.lx+b.w&&b.lx<a.lx+a.w;
   byY.forEach((e,i)=>{for(const k of byY.slice(0,i)) if(overlapX(e,k)) e.ly=Math.max(e.ly,k.ly+14)});
-  for(let i=byY.length-1;i>=0;i--){const e=byY[i], cap=Math.min(Hh-B,...byY.slice(i+1).filter(k=>overlapX(e,k)).map(k=>k.ly-14));
+  for(let i=byY.length-1;i>=0;i--){const e=byY[i], cap=Math.min(e.floor,...byY.slice(i+1).filter(k=>overlapX(e,k)).map(k=>k.ly-14));
     if(e.ly>cap) e.ly=Math.min(cap,e.y-8)}
   for(const e of ends) s+=`<text class="lbl" x="${f(e.right?e.lx:e.x-6)}" y="${f(e.ly)}" text-anchor="${e.right?'start':'end'}">${e.label}</text>`;
   s+=`<line class="crosshair" x1="0" x2="0" y1="${T}" y2="${Hh-B}" stroke="var(--ink)" opacity="0"/></svg>`;

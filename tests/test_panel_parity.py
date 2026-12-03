@@ -149,6 +149,16 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   for(const w of [1100,360]){p.elements.weekly.clientWidth=w; await p.timers.get(10000)(); plotChecks('7 bands at '+w)}
   for(const k of extra){delete status.providers['openai-'+k]; delete quotaHistory.providers['openai-'+k]}
   p.elements.weekly.clientWidth=1100; await p.timers.get(10000)();
+  // An end label that would fall below its band's bottom goes above its dot, in every band.
+  const lastA=series.at(-1)[1], lastO=codex.at(-1)[1];
+  series.at(-1)[1]=status.weekly.projection[0][1]=4; codex.at(-1)[1]=2; quotaHistory.as_of+=1;
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+  const dots=[...svg().matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="4"/g)].map(m=>+m[2]);
+  const lbls=[...svg().matchAll(/<text class="lbl" x="[\d.]+" y="([\d.]+)"/g)].map(m=>+m[1]);
+  const [ba,bo]=[band('anthropic'),band('openai')];
+  assert(lbls.length===2&&lbls.every((y,i)=>y<dots[i]&&y<=[ba,bo][i].bottom),'labels above dots at the bottom of their bands: '+lbls+' '+dots);
+  series.at(-1)[1]=status.weekly.projection[0][1]=lastA; codex.at(-1)[1]=lastO; quotaHistory.as_of+=1;
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
   // Range switch: 7 d by default on a wide chart, 3 d on a narrow one; a choice persists.
   const range=()=>p.elements['wk-range'].innerHTML;
   assert(['3 d','7 d','14 d','30 d'].every(r=>range().includes('data-r="'+r+'"'))&&/class="on"[^>]*>7 d</.test(range()),range());

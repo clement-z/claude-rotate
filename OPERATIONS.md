@@ -240,7 +240,7 @@ the address bar and polls with headers, so a reload needs the original link.
   The legend names the lines ("Anthropic", and "OpenAI" or the provider names when
   more than one is configured), the projection and the hatching; no names are
   written inside the plot. Each line ends in a dot with its percentage at the
-  bottom right, or the top right at the bottom of the plot, or to the left of the
+  bottom right, or the top right at the bottom of its band, or to the left of the
   dot when the dot is at the plot's right edge (no projection on a narrow chart);
   labels that would overlap stack in the order of their dots. An OpenAI dot shows no percentage
   once its weekly window has reset. Red hatching (45°) fills the Anthropic band
