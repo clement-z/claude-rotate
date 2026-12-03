@@ -169,7 +169,10 @@ class Access(unittest.IsolatedAsyncioTestCase):
         r = await laptop.post("/openrouter/v1/chat/completions", content=b"{}", headers=JSON)
         self.assertEqual(r.status_code, 403)
         # An account pin is stored and shows as the configured pin.
+        router = R.API_KEY_SETS["router"]
         await self.act(admin, {"action": "pin_account", "device": "laptop", "account": "sub", "mode": "fallback"})
+        self.assertIs(R.API_KEY_SETS["router"], router, "an unchanged set keeps its object and connections")
+        self.assertFalse(router.client.is_closed)
         status = (await admin.get("/rotate/status")).json()
         self.assertEqual(status["device_pins"]["laptop"],
                          {"account_pin": {"account": "sub", "mode": "fallback"}, "source": "config"})

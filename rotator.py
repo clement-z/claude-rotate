@@ -2977,15 +2977,18 @@ def access_tables(doc: dict, keys_dir: Path) -> tuple[dict, dict]:
     except SystemExit as exc:
         raise api_key_config.ConfigError(str(exc)) from None
     check_device_grants([*PROVIDERS, *(route.name for route in sets.values())], cfg)
+    unused = []
     for name, route in sets.items():
         old = API_KEY_SETS.get(name)
         if old is not None and (old.name, old.upstream, old.keys) == (route.name, route.upstream, route.keys):
             sets[name] = old  # keeps its rejected keys and its connections
-    # shortcut: a replaced set's client is left to the garbage collector, not closed; close it if sets churn.
-    return cfg, sets
+            unused.append(route.client)
+    # shortcut: a replaced set's own client is left to the garbage collector, since a stream may
+    # still use it for longer than any grace period; close it after streams end if sets churn.
+    return cfg, sets, unused
 
 
-def use_access(cfg: dict, sets: dict) -> None:
+def use_access(cfg: dict, sets: dict, unused=()) -> None:
     global DEVICE_BY_KEY, DEVICE_GRANTS, API_KEY_SETS, API_KEY_PREFIXES
     for field in ("devices", "device_grants", "account_pins", "api_key_pins", "shared_api_keys", "access_doc",
                   "api_key_sets", "api_keys_dir"):
@@ -3077,6 +3080,8 @@ async def rotate_access(request: Request):
                                   "be on disk and a removed one already deleted; check the data disk and send the "
                                   "change again", 500, "storage")
         use_access(*tables)
+        for unused in tables[2]:  # built for the comparison, never used
+            await unused.aclose()
     audit_admin({"admin": "access_" + action, "identity": panel_identity(request)}
                 | {field: result[field] for field in ACCESS_AUDIT_FIELDS if field in result})
     answer = {field: result[field] for field in ("message", "changed", *ACCESS_AUDIT_FIELDS, "keys") if field in result}
