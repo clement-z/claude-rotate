@@ -2510,7 +2510,9 @@ async def rotate_status(request: Request):
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
         "weekly": weekly,
-        "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
+        "api_key_sets": {name: route.status() | {"upstream": route.upstream if route.name not in api_key_config.API_ORIGINS
+                                                 else None} for name, route in API_KEY_SETS.items()},
+        "grantable_providers": sorted(api_key_config.known_providers(CFG)),
         "runway": runway_report(now),
         "usage_resets": usage_resets_view(now),
         "panel_pin_configured": PANEL_PIN is not None,
@@ -3520,6 +3522,7 @@ def aggregate_audit() -> dict:
             "last_provider": meta.get("last_provider"),
             "providers": sorted(DEVICE_GRANTS.get(name, (ANTHROPIC,))),
             "api_key_pins": CFG["api_key_pins"].get(name, {}),
+            "account_pin": CFG["account_pins"].get(name),
             "req_1h": device_hour_reqs.get(name, 0),
             "tokens_1h": device_hour_tokens.get(name, 0),
         }
@@ -3941,6 +3944,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #pin-form{width:360px} #pin-title{font-weight:600;overflow-wrap:anywhere}
  #pin-form label:not([hidden]){display:grid;gap:4px;margin-top:12px}
  #pin-form select{width:100%;font:inherit;padding:4px}
+ .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
  #unlock-pin,#reset-form :is(input,select){font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px}
  #unlock-pin{width:100%;margin-top:8px} #reset-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
  #reset-note{flex:1;min-width:140px} #resets td{white-space:normal;overflow-wrap:anywhere} #resets td:last-child{white-space:nowrap}
@@ -3978,7 +3982,27 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="card"><h2>Subscriptions <button class="info" id="i-billing" aria-expanded="false" aria-controls="h-billing" aria-label="About subscriptions">i</button></h2>
  <div class="help muted small" id="h-billing" hidden>Billing periods at USD list prices. Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</div><div id="billing"></div></section>
-<section class="card"><h2>Devices</h2><table id="devices" class="cards"></table></section>
+<section class="card"><h2>Devices</h2><table id="devices" class="cards"></table>
+ <div class="admin-form"><input id="device-name" maxlength="64" placeholder="New device name" aria-label="New device name">
+  <span id="device-grants" role="group" aria-label="Providers the new key may reach"></span>
+  <button class="linkbtn primary" id="device-add">Add device</button></div>
+ <div class="small" id="device-error" role="alert" style="color:var(--crit)"></div>
+ <div id="device-new" hidden><p class="small"><b>Shown once.</b> Copy these settings to the device now; the key is not shown again.</p>
+  <pre id="device-new-lines"></pre><button class="linkbtn" id="device-new-done">Done</button></div>
+</section>
+<section class="card"><h2>API keys <span class="muted" style="font-weight:400">ordered key sets &middot; secrets are never shown</span></h2>
+ <table id="key-sets" class="cards"></table>
+ <div class="admin-form"><input id="key-set" maxlength="64" placeholder="Set" list="key-set-names" aria-label="Key set"><datalist id="key-set-names"></datalist>
+  <input id="key-provider" maxlength="32" placeholder="Provider (new set)" aria-label="Provider, for a new set">
+  <input id="key-upstream" maxlength="2048" placeholder="Upstream URL (OpenAI-compatible)" aria-label="Upstream URL, for a new OpenAI-compatible set">
+  <input id="key-name" maxlength="64" placeholder="Key name" aria-label="Key name">
+  <input id="key-secret" type="password" autocomplete="off" placeholder="Secret" aria-label="Secret">
+  <input id="key-position" type="number" min="1" step="1" placeholder="Order (blank: last)" aria-label="Order in the set, 1 first">
+  <button class="linkbtn primary" id="key-add">Add key</button></div>
+ <div class="small" id="key-error" role="alert" style="color:var(--crit)"></div>
+</section>
+<section class="card"><h2>Gateway</h2><button class="linkbtn" id="restart">Restart gateway</button> <span class="muted small" id="restart-state"></span>
+ <p class="muted small">Device, grant, pin and API key changes apply at once without a restart. Changes need the panel PIN code.</p></section>
 <section class="split" id="api-key-costs" hidden>
  <div class="card"><h2>By API key, 24 h</h2><table id="api-keys" class="cards"></table></div>
  <div class="card"><h2>API key use by device, 24 h</h2><table id="api-key-devices" class="cards"></table></div>
@@ -4006,6 +4030,13 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  <input id="unlock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="64" aria-label="Panel PIN code">
  <div class="small" id="unlock-error" role="alert" style="color:var(--crit)"></div>
  <div class="acts"><button class="linkbtn" id="unlock-cancel">Cancel</button><button class="linkbtn primary" id="unlock-ok">Unlock</button></div></dialog>
+<dialog id="access-form" aria-labelledby="access-title"><div id="access-title" style="font-weight:600"></div>
+ <p class="small muted">Saved and applied at once.</p>
+ <fieldset><legend class="small">Providers</legend><div id="access-grants"></div></fieldset>
+ <label id="access-pin-label">Saved Claude account pin<select id="access-pin"></select></label>
+ <div id="access-key-pins"></div>
+ <div class="small" id="access-error" role="alert" style="color:var(--crit)"></div>
+ <div class="acts"><button class="linkbtn" id="access-cancel">Cancel</button><button class="linkbtn primary" id="access-save">Save</button></div></dialog>
 <dialog id="pin-form" aria-labelledby="pin-title"><div id="pin-title"></div>
  <p class="small muted">This choice lasts until restart.</p>
  <label>Routing<select id="pin-mode">
@@ -4446,8 +4477,8 @@ for(const k of ['weekly','rates','billing','costs','resets']){let open=false; co
   b.title=$('h-'+k).textContent;
   b.onclick=()=>{open=!open; $('h-'+k).hidden=!open; b.setAttribute('aria-expanded',String(open))}}
 const eligible=a=>Object.entries(a.eligible_by_family||{}).filter(([,ok])=>ok).map(([f])=>f);
-function confirmWrite(path,body,yes,text){
-  PENDING={path,body}; $('cf-yes').textContent=yes; $('cf-text').innerHTML=text;
+function confirmWrite(path,body,yes,text,then){
+  PENDING={path,body,then}; $('cf-yes').textContent=yes; $('cf-text').innerHTML=text;
   $('cf-err').textContent=''; $('confirm').showModal()}
 $('pills').onclick=$('accounts').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-sw],button[data-auto]'); if(!b||b.disabled) return;
   const body=b.dataset.auto?{auto:true}:{account:b.dataset.sw};
@@ -4456,7 +4487,7 @@ $('pills').onclick=$('accounts').onclick=e=>{const b=e.target.closest&&e.target.
 $('cf-no').onclick=()=>$('confirm').close();
 $('cf-yes').onclick=async()=>{$('cf-yes').disabled=true;
   try{const r=await panelWrite(PENDING.path,PENDING.body);
-    if(r.ok){$('confirm').close(); refresh()} else $('cf-err').textContent=r.data.error??'error '+r.status}
+    if(r.ok){$('confirm').close(); (PENDING.then||refresh)(r.data)} else $('cf-err').textContent=r.data.error??'error '+r.status}
   catch(err){$('cf-err').textContent='request failed'} finally{$('cf-yes').disabled=false}};
 const RESET_TYPES={'5h':'5h','weekly':'weekly','fable':'Fable'};
 function expiry(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
@@ -4506,8 +4537,11 @@ const pinMode=()=>$('pin-mode').value;
 const wantsPin=()=>['strict','fallback'].includes(pinMode());
 $('pin-mode').onchange=()=>{$('pin-target').hidden=!wantsPin()};
 $('devices').onclick=e=>{
-  const b=e.target.closest&&e.target.closest('button[data-pin]');
+  const b=e.target.closest&&e.target.closest('button[data-pin],button[data-access],button[data-revoke]');
   if(!b)return;
+  if(b.dataset.access!=null)return openAccess(b.dataset.access);
+  if(b.dataset.revoke!=null)return confirmWrite('/rotate/access',{action:'remove_device',device:b.dataset.revoke,confirm:true},
+    'Revoke',`Revoke the key of <b>${esc(b.dataset.revoke)}</b>? Its next request is refused.`);
   pinDevice=b.dataset.pin;
   const {account_pin:pin,source}=ST.device_pins[pinDevice];
   $('pin-title').textContent='Claude routing for '+pinDevice;
@@ -4532,6 +4566,94 @@ $('pin-save').onclick=async()=>{
   }catch(err){$('pin-error').textContent='request failed'}finally{$('pin-save').disabled=false}
 };
 let refreshSent=0, refreshShown=0;  // an answer older than the one on screen is dropped (it may hold another range)
+// Devices, grants, pins and API keys: /rotate/access, applied at once and saved in access.json.
+let ROSTER={}, accessDevice=null, DEVICE_GRANTS=[], ACCESS_GRANTS=[], ACCESS_KEY_PROVIDERS=[];
+const checkedOf=(prefix,names)=>names.filter((n,i)=>$(prefix+i).checked);
+const ACCOUNT_PIN=p=>p?p.account+'|'+p.mode:'';
+function renderAdmin(st,roster){
+  ROSTER=roster;
+  const names=st.grantable_providers||['anthropic'];
+  if(DEVICE_GRANTS.join()!==names.join()){DEVICE_GRANTS=names;
+    $('device-grants').innerHTML=names.map((n,i)=>`<label class="small"><input type="checkbox" id="device-grant-${i}"${n==='anthropic'?' checked':''}> ${esc(n)}</label>`).join(' ')}
+  const sets=Object.entries(st.api_key_sets||{});
+  $('key-sets').innerHTML=sets.length?'<tr><th>Set</th><th class="l">Provider</th><th class="l">Keys, in order</th></tr>'
+    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
+      +s.keys.map((k,i)=>`<span class="sub">${i+1}. ${esc(k)}${s.unavailable.includes(k)?' (unavailable)':s.rejected.includes(k)?' (rejected)':''} <button class="linkbtn" data-key-set="${esc(set)}" data-key="${esc(k)}" aria-label="Remove ${esc(k)} from ${esc(set)}">Remove</button></span>`).join('')+'</td></tr>').join('')
+    :'<tr><td class="muted">No API key sets</td></tr>';
+  const options=sets.map(([n])=>`<option value="${esc(n)}">`).join('');
+  if($('key-set-names').innerHTML!==options)$('key-set-names').innerHTML=options;
+}
+$('device-add').onclick=async()=>{
+  const device=$('device-name').value.trim(), providers=checkedOf('device-grant-',DEVICE_GRANTS);
+  if(!device||!providers.length){$('device-error').textContent='Name the device and pick at least one provider.'; return}
+  $('device-add').disabled=true;
+  try{const r=await panelWrite('/rotate/access',{action:'add_device',device,providers});
+    if(r.ok){$('device-error').textContent=''; $('device-name').value=''; $('device-new-lines').textContent=r.data.lines.join('\\n'); $('device-new').hidden=false; refresh()}
+    else $('device-error').textContent=r.data.error??'error '+r.status}
+  catch(err){$('device-error').textContent='request failed'} finally{$('device-add').disabled=false}};
+$('device-new-done').onclick=()=>{$('device-new-lines').textContent=''; $('device-new').hidden=true};
+function openAccess(name){
+  const d=ROSTER[name]; if(!d)return;
+  accessDevice=name;
+  $('access-title').textContent='Access of '+name; $('access-error').textContent='';
+  ACCESS_GRANTS=ST.grantable_providers||[];
+  $('access-grants').innerHTML=ACCESS_GRANTS.map((n,i)=>`<label class="small" style="display:inline;margin:0 8px 0 0"><input type="checkbox" id="access-grant-${i}"${d.providers.includes(n)?' checked':''}> ${esc(n)}</label>`).join('');
+  $('access-pin').innerHTML='<option value="">Automatic</option>'+Object.keys(ST.pin_targets||{}).flatMap(a=>['strict','fallback'].map(m=>`<option value="${esc(a+'|'+m)}">${esc(a)} &middot; ${m}</option>`)).join('');
+  $('access-pin').value=ACCOUNT_PIN(d.account_pin);
+  const byProvider={};
+  for(const [set,s] of Object.entries(ST.api_key_sets||{}))(byProvider[s.provider]=byProvider[s.provider]||[]).push(set);
+  ACCESS_KEY_PROVIDERS=Object.keys(byProvider);
+  $('access-key-pins').innerHTML=ACCESS_KEY_PROVIDERS.map((p,i)=>`<label>API key set for ${esc(p)}<select id="access-key-pin-${i}"><option value="">None</option>${byProvider[p].map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select></label>`).join('');
+  ACCESS_KEY_PROVIDERS.forEach((p,i)=>{$('access-key-pin-'+i).value=(d.api_key_pins||{})[p]||''});
+  $('access-form').showModal();
+}
+$('access-cancel').onclick=()=>$('access-form').close();
+$('access-save').onclick=async()=>{
+  const name=accessDevice, d=ROSTER[name]; if(!d)return;
+  const want=checkedOf('access-grant-',ACCESS_GRANTS), keyPins={};
+  ACCESS_KEY_PROVIDERS.forEach((p,i)=>{const v=$('access-key-pin-'+i).value; if(v)keyPins[p]=v});
+  const old=d.api_key_pins||{}, pin=$('access-pin').value, device=name, steps=[];
+  const added=want.filter(n=>!d.providers.includes(n)), removed=d.providers.filter(n=>!want.includes(n));
+  if(added.length)steps.push({action:'grant',device,providers:added});
+  for(const p of Object.keys(old))if(old[p]!==keyPins[p])steps.push({action:'unpin_key_set',device,provider:p});
+  if(d.account_pin&&ACCOUNT_PIN(d.account_pin)!==pin)steps.push({action:'unpin_account',device});
+  for(const [p,set] of Object.entries(keyPins))if(old[p]!==set)steps.push({action:'pin_key_set',device,set});
+  if(pin&&ACCOUNT_PIN(d.account_pin)!==pin){const [account,mode]=pin.split('|'); steps.push({action:'pin_account',device,account,mode})}
+  if(removed.length)steps.push({action:'ungrant',device,providers:removed,confirm:true});
+  $('access-save').disabled=true;
+  try{for(const step of steps){const r=await panelWrite('/rotate/access',step);
+      if(!r.ok){$('access-error').textContent=(r.data.error??'error '+r.status)+(steps.indexOf(step)?' (earlier changes were saved)':''); refresh(); return}}
+    $('access-form').close(); refresh()}
+  catch(err){$('access-error').textContent='request failed'} finally{$('access-save').disabled=false}};
+$('key-sets').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-key]'); if(!b)return;
+  confirmWrite('/rotate/access',{action:'remove_api_key',set:b.dataset.keySet,api_key:b.dataset.key,confirm:true},'Remove',
+    `Remove API key <b>${esc(b.dataset.key)}</b> from <b>${esc(b.dataset.keySet)}</b> and delete its secret?`)};
+function clearKeyForm(){for(const id of ['key-name','key-secret','key-position'])$(id).value=''}
+$('key-add').onclick=async()=>{
+  const body={action:'add_api_key',set:$('key-set').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
+  const provider=$('key-provider').value.trim(), upstream=$('key-upstream').value.trim(), position=$('key-position').value;
+  if(provider)body.provider=provider; if(upstream)body.upstream=upstream; if(position)body.position=Number(position)-1;
+  $('key-add').disabled=true;
+  try{const r=await panelWrite('/rotate/access',body);
+    if(r.ok){$('key-error').textContent=''; clearKeyForm(); refresh()}
+    else if(r.data.reason==='confirm')confirmWrite('/rotate/access',{...body,confirm:true},'Replace',
+      `Replace the secret of API key <b>${esc(body.api_key)}</b> in <b>${esc(body.set)}</b>?`,()=>{clearKeyForm(); refresh()});
+    else $('key-error').textContent=r.data.error??'error '+r.status}
+  catch(err){$('key-error').textContent='request failed'} finally{$('key-add').disabled=false}};
+// Restart: the gateway answers, shuts down cleanly and systemd starts it again about 10 s later.
+async function waitForGateway(){
+  const started=Date.now(), sleep=ms=>new Promise(r=>setTimeout(r,ms)); let down=false;
+  $('restart').disabled=true;
+  while(Date.now()-started<120000){
+    $('restart-state').textContent='Restarting… '+Math.round((Date.now()-started)/1000)+' s';
+    await sleep(2000);
+    try{const r=await panelFetch('/rotate/status'); if(r.ok&&(down||Date.now()-started>15000)){$('restart-state').textContent='Back at '+new Date().toLocaleTimeString(); $('restart').disabled=false; refresh(); return}}
+    catch(err){down=true}
+  }
+  $('restart-state').textContent='No answer after 2 min: check journalctl -u claude-rotate'; $('restart').disabled=false;
+}
+$('restart').onclick=()=>confirmWrite('/rotate/restart',{confirm:true},'Restart',
+  'Restart the gateway? Requests in flight finish first; new ones fail for about 10 s. The panel PIN code unlock ends.',waitForGateway);
 async function refresh(){
   updateQuotaRateAge();
   const sent=++refreshSent;
@@ -4591,10 +4713,11 @@ async function refresh(){
     const route=pin?.account_pin, source=pin?.source;
     const routing=route?route.account+' · '+route.mode+' ('+source+')':source==='runtime'?'Auto until restart':'Automatic';
     const apiPins=Object.entries(d?.api_key_pins||{}).map(([provider,set])=>`<span class="sub">API key: ${esc(provider)} · ${esc(set)}</span>`).join('');
-    dh+=`<tr class="${removed?'removed':''}"><td><b>${esc(name)}</b>${d?'<span class="sub">key '+esc(d.key_suffix)+((d.providers||[]).join()!=='anthropic'?' &middot; '+esc((d.providers||[]).join(', ')):'')+'</span>':''}${pin?`<span class="sub">${esc(routing)} <button class="linkbtn" data-pin="${esc(name)}" aria-label="Edit Claude routing for ${esc(name)}">Edit</button></span>`:''}${apiPins}</td><td class="l">${status}${d?'<span class="sub">'+ago(d.last_seen_min)+'</span>':''}</td><td class="l" data-l="Last model">${d&&d.last_provider?esc(d.last_provider)+' &middot; ':''}${esc(d&&d.last_model||'–')}</td>`
+    dh+=`<tr class="${removed?'removed':''}"><td><b>${esc(name)}</b>${d?'<span class="sub">key '+esc(d.key_suffix)+((d.providers||[]).join()!=='anthropic'?' &middot; '+esc((d.providers||[]).join(', ')):'')+'</span>':''}${pin?`<span class="sub">${esc(routing)} <button class="linkbtn" data-pin="${esc(name)}" aria-label="Edit Claude routing for ${esc(name)}">Edit</button></span>`:''}${apiPins}${d?`<span class="sub"><button class="linkbtn" data-access="${esc(name)}" aria-label="Providers and pins of ${esc(name)}">Access</button> <button class="linkbtn" data-revoke="${esc(name)}" aria-label="Revoke the key of ${esc(name)}">Revoke</button></span>`:''}</td><td class="l">${status}${d?'<span class="sub">'+ago(d.last_seen_min)+'</span>':''}</td><td class="l" data-l="Last model">${d&&d.last_provider?esc(d.last_provider)+' &middot; ':''}${esc(d&&d.last_model||'–')}</td>`
       +cell((stats.by_device||{})[name],'24 h')+cell(((per['7d']||{}).device||{})[name],'7 d')+cell(((per['30d']||{}).device||{})[name],'30 d')
       +cell(((per.all||{}).device||{})[name],'All time'+(per.since?' since '+esc(per.since):''))+`<td data-l="30-day trend">${spark((per.trend||{})[name])}</td></tr>`}
   $('devices').innerHTML=dh;
+  renderAdmin(st,roster);
   // models over the chosen period; accounts over 24 h
   $('period').innerHTML=Object.keys(PERIODS).map(p=>`<button data-p="${p}" class="${p===period?'on':''}">${p}</button>`).join('');
   const rows=o=>Object.entries(o||{}).sort((a,b)=>(b[1].cost_usd||0)-(a[1].cost_usd||0)).map(([n,b])=>{const prompt=(b.input_tokens||0)+(b.cache_read||0)+(b.cache_write||0);
