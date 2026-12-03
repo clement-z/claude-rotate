@@ -8,7 +8,8 @@ non-streamed /v1/images/generations answer just under max_response_bytes, altern
 between a provider with "images": true (relayed from the ChatGPT backend) and one
 without (buffered by the gateway). Each request carries the client's earlier images
 as input_image data URLs, so bodies grow until --max-body-mib, then start over. A
-503 is sent again after its Retry-After, as Codex retries.
+503 is sent again after its Retry-After, as Codex retries; after 4 retries (Codex's
+request_max_retries) the turn counts as failed.
 Optional --claude clients send large streamed /v1/messages requests.
 
 The gateway runs deploy/systemd_runner.py with the Debian unit's environment, pinned
@@ -22,9 +23,11 @@ other CPUs. A bootstrap in the gateway process rewrites every outgoing httpx req
 to the fake upstream: nothing can reach a real endpoint. Config, tokens and
 credentials are fake files in a temporary directory, left there with the audit log.
 
-Reported: the event loop's lag (an in-process sampler, enabled only by this script,
+Reported: completed and failed turns and when the last large body (over 1 MiB) was
+admitted, so refusals that never end show; the event loop's lag (an in-process sampler, enabled only by this script,
 and a probe request every 0.5 s), the gap between watchdog pings, peak RSS, the
-cgroup's memory.peak, memory.events and memory.pressure, CPU time, the stall dumps
+cgroup's memory.peak, memory.events and memory.pressure, memory and glibc's heap
+(mallinfo2) 5 s after the clients stop, CPU time, the stall dumps
 in the gateway's stderr, and every answer's status by kind.
 
   python3 tests/load_images.py --clients 4 --duration 300
@@ -225,6 +228,27 @@ def gateway_main(args):
     spec.loader.exec_module(runner)
     startup = runner.SystemdServer.startup
 
+    import ctypes
+
+    class MallInfo2(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_size_t) for name in (
+            "arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks", "uordblks", "fordblks",
+            "keepcost")]
+
+    try:
+        mallinfo2 = ctypes.CDLL(None).mallinfo2
+        mallinfo2.restype = MallInfo2
+    except (OSError, AttributeError):
+        mallinfo2 = None
+
+    def heap():
+        """glibc's heap in MiB: in use, free but kept, and mmapped blocks."""
+        if mallinfo2 is None:
+            return None
+        info = mallinfo2()
+        return {"in_use_mib": round(info.uordblks / 2**20, 1), "free_kept_mib": round(info.fordblks / 2**20, 1),
+                "mmapped_mib": round(info.hblkhd / 2**20, 1)}
+
     async def sample(path: Path):
         """The loop's lag: how late a 50 ms sleep wakes, as the max per second, every
         second a stall covers getting its length."""
@@ -243,7 +267,8 @@ def gateway_main(args):
             if lag > worst or samples % 20 == 0:
                 worst = max(worst, lag)
                 tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"max_lag_s": worst, "samples": samples, "per_second": seconds}))
+                tmp.write_text(json.dumps({"max_lag_s": worst, "samples": samples, "per_second": seconds,
+                                           "heap": heap()}))
                 tmp.replace(path)
 
     async def startup_with_sampler(self, sockets=None):
@@ -287,12 +312,20 @@ def free_port():
         return sock.getsockname()[1]
 
 
+# Codex's request_max_retries: after this many retries of a request its turn fails.
+MAX_RETRIES = 4
+LARGE_BODY = 2**20  # the gateway's SHED_BODY_BYTES
+
+
 class Stats:
     def __init__(self):
         self.answers = collections.Counter()
         self.durations = collections.defaultdict(list)
         self.errors = collections.Counter()
         self.bytes_in = self.bytes_out = 0
+        self.turns_done = self.turns_failed = 0
+        self.started = time.monotonic()
+        self.last_large_admitted = None  # seconds into the run
 
     def add(self, kind, status, seconds):
         self.answers[f"{kind} {status}"] += 1
@@ -320,16 +353,15 @@ async def retry_wait(response, stop) -> bool:
 
 
 async def codex_client(n, client, base, args, stats, stop):
+    """Turns of a streamed /v1/responses then an images request; each request is retried
+    on 503 up to MAX_RETRIES times, after which the turn counts as failed."""
     images, image, turn = [], b64(args.image_mib), 0
     headers = {"authorization": f"Bearer {DESK}", "content-type": "application/json"}
-    while not stop.is_set():
-        if (len(images) + 1) * args.image_mib > args.max_body_mib:  # image_mib is base64 already
-            images = []  # a new session
-        body = responses_body(images)
-        started, r = time.monotonic(), None
+
+    async def responses(body):
+        started, r, done = time.monotonic(), None, False
         try:
             async with client.stream("POST", f"{base}/openai/v1/responses", content=body, headers=headers) as r:
-                done = False
                 async for chunk in r.aiter_bytes():
                     stats.bytes_in += len(chunk)
                     done = done or b"response.completed" in chunk
@@ -338,21 +370,40 @@ async def codex_client(n, client, base, args, stats, stop):
         except Exception as exc:
             stats.errors[f"responses {type(exc).__name__}"] += 1
         stats.bytes_out += len(body)
-        if await retry_wait(r, stop):
-            continue  # the same turn again
-        provider = "openai" if turn % 2 == 0 else "plain"
-        while not stop.is_set():
-            started, r = time.monotonic(), None
-            try:
-                r = await client.post(f"{base}/{provider}/v1/images/generations", headers=headers,
-                                      content=json.dumps({"model": "gpt-image-1", "prompt": "a fox", "n": 1}))
-                stats.bytes_in += len(r.content)
-                stats.add(f"images/{provider}", r.status_code, time.monotonic() - started)
-            except Exception as exc:
-                stats.errors[f"images/{provider} {type(exc).__name__}"] += 1
+        if r is not None and r.status_code == 200 and len(body) > LARGE_BODY:
+            stats.last_large_admitted = round(started - stats.started, 1)
+        return r, r is not None and r.status_code == 200 and done
+
+    async def generate(provider):
+        started, r = time.monotonic(), None
+        try:
+            r = await client.post(f"{base}/{provider}/v1/images/generations", headers=headers,
+                                  content=json.dumps({"model": "gpt-image-1", "prompt": "a fox", "n": 1}))
+            stats.bytes_in += len(r.content)
+            stats.add(f"images/{provider}", r.status_code, time.monotonic() - started)
+        except Exception as exc:
+            stats.errors[f"images/{provider} {type(exc).__name__}"] += 1
+        return r, r is not None and r.status_code == 200
+
+    async def attempt(send):
+        for _ in range(MAX_RETRIES + 1):
+            r, ok = await send()
+            if ok:
+                return True
             if not await retry_wait(r, stop):
-                break
-        images.append(image)
+                return False
+        return False
+
+    while not stop.is_set():
+        if (len(images) + 1) * args.image_mib > args.max_body_mib:  # image_mib is base64 already
+            images = []  # a new session
+        body = responses_body(images)
+        provider = "openai" if turn % 2 == 0 else "plain"
+        if await attempt(lambda: responses(body)) and await attempt(lambda: generate(provider)):
+            stats.turns_done += 1
+            images.append(image)
+        elif not stop.is_set():
+            stats.turns_failed += 1
         turn += 1
 
 
@@ -539,6 +590,13 @@ async def harness(args):
             for task in tasks:
                 task.cancel()
         elapsed = time.monotonic() - started
+        await asyncio.sleep(5)  # idle: what the gateway still holds once every client has stopped
+        idle = {"rss_mib": round(proc_stats(gateway.pid)["rss_mib"]), "heap": (
+            json.loads(lag_file.read_text()).get("heap") if lag_file.exists() else None)}
+        if cgroup is not None:
+            stat = dict(line.split() for line in (cgroup / "memory.stat").read_text().splitlines())
+            idle |= {"memory_current_mb": round(int((cgroup / "memory.current").read_text()) / 1e6),
+                     "anon_mb": round(int(stat["anon"]) / 1e6), "file_mb": round(int(stat["file"]) / 1e6)}
         final = proc_stats(gateway.pid)
         for watcher in watchers:
             watcher.cancel()
@@ -573,6 +631,9 @@ async def harness(args):
             "cpu_share": round((final["cpu_s"] - cpu_before) / elapsed, 2),
             "scope_check": scope_check(cgroup, limits) if scoped else "no scope",
             "cgroup": cgroup_stats(cgroup),
+            "turns": {"done": stats.turns_done, "failed": stats.turns_failed,
+                      "last_large_admitted_s": stats.last_large_admitted},
+            "idle_after": idle,
             "answers": dict(sorted(stats.answers.items())),
             "client_errors": dict(stats.errors),
             "duration_s": {k: {"n": len(v), "max": round(max(v), 1), "mean": round(sum(v) / len(v), 1)}
