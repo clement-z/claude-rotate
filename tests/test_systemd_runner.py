@@ -274,6 +274,29 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admission, 48)
         self.assertGreaterEqual(runner.LIMIT_CONCURRENCY, 64 + 32)
 
+    async def test_runner_tells_the_app_systemd_will_restart_it(self):
+        seen = {}
+
+        class FakeServer:
+            ready = True
+
+            def __init__(self, config, notifier):
+                pass
+
+            async def serve(self):
+                pass
+
+        class Rotator(type(sys)):
+            def __getattr__(self, name):  # read at import, as rotator.restart_available() would
+                seen['supervisor'] = os.environ.get('CLAUDE_ROTATE_SUPERVISOR')
+                return {} if name == 'CFG' else object()
+
+        with patch.dict(os.environ), patch.dict(sys.modules, {'rotator': Rotator('rotator')}), \
+                patch.object(runner, 'SystemdServer', FakeServer):
+            os.environ.pop('CLAUDE_ROTATE_SUPERVISOR', None)
+            await runner.run()
+        self.assertEqual(seen['supervisor'], 'systemd')
+
 
 if __name__ == '__main__':
     unittest.main()

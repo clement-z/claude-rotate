@@ -95,6 +95,8 @@ async def run():
     sys.path.insert(0, str(root))
     server = None
     try:
+        # Restart=always brings the process back, so the panel may offer a restart.
+        os.environ["CLAUDE_ROTATE_SUPERVISOR"] = "systemd"
         from rotator import CFG, app
 
         config = uvicorn.Config(

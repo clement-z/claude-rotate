@@ -320,10 +320,14 @@ the address bar and polls with headers, so a reload needs the original link.
 - Gateway: **Restart gateway**, after a confirmation. The gateway answers, lets
   requests in flight finish for up to 30 s, saves its state and exits; systemd
   starts it again after `RestartSec` (10 s) plus its startup, and the panel waits
-  until it answers. The button shows only under systemd (`INVOCATION_ID`) or
-  launchd (`XPC_SERVICE_NAME`; the example plist has `KeepAlive`): otherwise
-  nothing would start the gateway again, `/rotate/status` has `restart_available:
-  false` and `POST /rotate/restart` answers 409 `"reason": "no_supervisor"`.
+  until it answers. The button shows only when something will start the gateway
+  again: under `deploy/systemd_runner.py`, which sets
+  `CLAUDE_ROTATE_SUPERVISOR=systemd`, or under launchd with the example plist's
+  label (`XPC_SERVICE_NAME` equal to `com.example.claude-rotate`, `KeepAlive`
+  true; keep that label if you copy the plist). A shell's `INVOCATION_ID` or
+  `XPC_SERVICE_NAME` alone does not count. Otherwise `/rotate/status` has
+  `restart_available: false` and `POST /rotate/restart` answers 409 `"reason":
+  "no_supervisor"`.
 - By model, by account (24 h), by API key and API key use by device (24 h), and
   recent switches.
 - Usage resets, the last card.

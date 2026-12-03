@@ -281,13 +281,24 @@ class Access(unittest.IsolatedAsyncioTestCase):
                 raise OSError(28, "No space left on device")
             return original(path, text, **kwargs)
 
-        with patch.object(R.providers, "write_private", failing), redirect_stderr(io.StringIO()):
+        built, tables = [], R.access_tables
+
+        def recording(*args):
+            result = tables(*args)
+            built.extend(result[2])
+            return result
+
+        with patch.object(R.providers, "write_private", failing), patch.object(R, "access_tables", recording), \
+                redirect_stderr(io.StringIO()):
             answer = await self.act(admin, {"action": "add_api_key", "set": "router", "api_key": "router-one",
                                             "secret": "fake-secret-router-new", "confirm": True}, 500)
         self.assertEqual(answer["reason"], "storage")
+        self.assertTrue(all(c.is_closed for c in built if c is not R.API_KEY_SETS["router"].client),
+                        "the comparison clients are closed")
         self.assertNotIn("nothing changed", answer["error"])
         self.assertIn("may already", answer["error"])
         self.assertNotIn("fake-secret", json.dumps(answer))
+        self.assertTrue(built)
 
     async def test_no_lockout_from_the_panel(self):
         admin = await self.admin()
@@ -312,14 +323,18 @@ class Access(unittest.IsolatedAsyncioTestCase):
     async def test_restart_answers_then_shuts_down(self):
         admin = await self.admin()
         shutdown = Mock()
-        with patch.dict(os.environ, {"INVOCATION_ID": ""}), patch.object(R, "request_shutdown", shutdown):
-            os.environ.pop("INVOCATION_ID")
-            os.environ.pop("XPC_SERVICE_NAME", None)
-            self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], False)
-            r = await admin.post("/rotate/restart", content=b'{"confirm": true}', headers=JSON)
-            self.assertEqual((r.status_code, r.json()["reason"]), (409, "no_supervisor"))
+        # An ordinary shell: a terminal run as a systemd user unit, or macOS Terminal's XPC_SERVICE_NAME.
+        for shell in ({"INVOCATION_ID": "fake-terminal-unit"}, {"XPC_SERVICE_NAME": "0"},
+                      {"XPC_SERVICE_NAME": "application.com.apple.Terminal.fake"}):
+            with patch.dict(os.environ, shell), patch.object(R, "request_shutdown", shutdown):
+                os.environ.pop("CLAUDE_ROTATE_SUPERVISOR", None)
+                self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], False, shell)
+                r = await admin.post("/rotate/restart", content=b'{"confirm": true}', headers=JSON)
+                self.assertEqual((r.status_code, r.json()["reason"]), (409, "no_supervisor"))
         shutdown.assert_not_called()
-        with patch.dict(os.environ, {"INVOCATION_ID": "fake-invocation"}), patch.object(R, "request_shutdown", shutdown):
+        with patch.dict(os.environ, {"XPC_SERVICE_NAME": "com.example.claude-rotate"}):
+            self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], True, "launchd, our label")
+        with patch.dict(os.environ, {"CLAUDE_ROTATE_SUPERVISOR": "systemd"}), patch.object(R, "request_shutdown", shutdown):
             self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], True)
             locked = self.client()
             r = await locked.post("/rotate/restart", content=b'{"confirm": true}', headers=JSON)
@@ -362,7 +377,7 @@ class RealRestart(unittest.TestCase):
             "anthropic": "claude-paid"}, "providers": ["anthropic"]}},
                "api_key_sets": {"claude-paid": {"provider": "anthropic", "keys": ["primary"]}}}
         (base / "access.json").write_text(json.dumps(doc))
-        env = dict(os.environ, INVOCATION_ID="fake-systemd-invocation", CLAUDE_ROTATE_CONFIG=str(base / "config.json"),
+        env = dict(os.environ, CLAUDE_ROTATE_SUPERVISOR="systemd", CLAUDE_ROTATE_CONFIG=str(base / "config.json"),
                    CLAUDE_ROTATE_STATE=str(base / "state.json"), CLAUDE_ROTATE_AUDIT=str(base / "audit.jsonl"))
         # rotator's own uvicorn.run, with flush_state marking that the lifespan shutdown ran.
         runner = ("import sys, uvicorn; sys.path.insert(0, sys.argv[1]); import rotator as R\n"

@@ -3043,6 +3043,7 @@ async def rotate_access(request: Request):
         return access_refusal("confirm the action with \"confirm\": true", reason="confirm")
     keys_dir = STATE_PATH.parent / api_key_config.KEYS_DIR_NAME
     async with ACCESS_LOCK:
+        tables = None
         try:
             cfg = stored_access()
             cfg = {"providers": CFG.get("providers", {}), "accounts": CFG["account_entries"],
@@ -3074,6 +3075,8 @@ async def rotate_access(request: Request):
         except ValueError as exc:
             return access_refusal(str(exc))
         except OSError as exc:
+            for unused in (tables or ((), (), ()))[2]:  # built for the comparison, never used
+                await unused.aclose()
             storage_error("access_write", exc)
             return access_refusal(f"writing {ACCESS_PATH.name} failed ({type(exc).__name__}): the gateway still runs "
                                   "on the previous devices and keys, but a new or replaced API key secret may already "
@@ -3091,9 +3094,14 @@ async def rotate_access(request: Request):
     return answer
 
 
+LAUNCHD_LABEL = "com.example.claude-rotate"  # deploy/com.example.claude-rotate.plist, KeepAlive true
+
+
 def restart_available() -> bool:
-    """Only under a supervisor that starts the process again: systemd, or launchd with KeepAlive."""
-    return bool(os.environ.get("INVOCATION_ID") or os.environ.get("XPC_SERVICE_NAME"))
+    """Only under a supervisor that starts the process again: deploy/systemd_runner.py says so, or
+    launchd runs our plist. INVOCATION_ID and XPC_SERVICE_NAME alone are set in ordinary shells too."""
+    return (os.environ.get("CLAUDE_ROTATE_SUPERVISOR") == "systemd"
+            or os.environ.get("XPC_SERVICE_NAME") == LAUNCHD_LABEL)
 
 
 def request_shutdown() -> None:
