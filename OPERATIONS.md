@@ -509,8 +509,9 @@ reused and the provider goes down.
 `weight` sizes the provider's band in the panel's weekly chart: its weekly
 capacity relative to a Claude Max week, where Ultra is 2. It is a positive
 number, default 1. OpenAI and Anthropic publish no common unit, so the value for
-a ChatGPT plan such as Pro is an estimate (see the research note); the panel
-demo uses 0.9:
+a ChatGPT plan is an estimate: for ChatGPT Pro $100 against Claude Ultra, public
+measurements in December 2026 suggest 0.6-0.9 (Max units);
+`claude-rotate-admin quota-rate` gives your own ratio. The panel demo uses 0.9:
 
 ```json
 "providers": {"openai": {"kind": "openai-siwc", "weight": 0.9}}
@@ -728,8 +729,12 @@ charges are not covered.
 
 `claude-rotate-admin quota-rate [--days N] [--min-step POINTS] [--json]`
 estimates the API-equivalent dollars and tokens behind one quota percentage
-point, per limit. It scans the newest 32 MiB of audit logs and up to 14 days of
-weekly and OpenAI history; defaults are 14 days and a 5-point step. Readings form
+point, per limit. It scans the newest 32 MiB of audit logs and the last N days
+of weekly and OpenAI history; defaults are 14 days and a 5-point step. `--days`
+accepts 1 to 365, but the gateway keeps 31 days of history, so more reads nothing
+older. `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
+past 14 days); intervals that start before the oldest scanned audit record have
+no requests to price and are skipped. Readings form
 intervals that end once usage rose by the step; a drop or reported reset starts
 a new segment.
 
