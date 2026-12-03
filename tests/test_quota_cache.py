@@ -431,19 +431,30 @@ with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
     audit = root / "audit.jsonl"
     max_week, ultra_week = NOW - 3.5 * DAY, NOW - 8 * 3600  # 2026-09-18 and 2026-09-21, UTC
 
-    def request(at, used, dollars, reset):
+    def request(at, used, dollars, reset, short_reset=None, account="gmail"):
         # claude-opus-5-5 output costs $20 per MTok
-        return {"ts": iso(at), "util_at": at - 1, "account": "gmail", "path": "/v1/messages", "method": "POST",
-                "model": "claude-opus-5-5", "usage": {"output_tokens": int(dollars * 50_000)},
-                "util": {"7d": used}, "ratelimit": {"unified-7d-reset": str(reset)}}
+        row = {"ts": iso(at), "util_at": at - 1, "account": account, "path": "/v1/messages", "method": "POST",
+               "model": "claude-opus-5-5", "usage": {"output_tokens": int(dollars * 50_000)},
+               "util": {"7d": used}, "ratelimit": {"unified-7d-reset": str(reset)}}
+        if short_reset:  # the 5-hour limit rises alike
+            row["util"]["5h"] = used
+            row["ratelimit"]["unified-5h-reset"] = str(short_reset)
+        return row
 
     rows = [{"ts": iso(max_week - 3600), "account": "gmail", "path": "/v1/models", "method": "GET"}]
-    rows += [request(max_week + h * 3600, .1 * (h + 1), 10 * bool(h), NOW + 3 * DAY) for h in range(4)]
-    rows += [request(ultra_week + h * 3600, .1 * (h + 5), 15 * bool(h), NOW + 6 * DAY) for h in range(4)]
+    rows += [request(max_week + h * 3600, .1 * (h + 1), 10 * bool(h), NOW + 3 * DAY, max_week + 4.5 * 3600)
+             for h in range(4)]
+    rows += [request(ultra_week + h * 3600, .1 * (h + 5), 15 * bool(h), NOW + 6 * DAY, ultra_week + 4.5 * 3600)
+             for h in range(4)]
+    # One stretch from Max into Ultra: valued at Ultra, its plan at the end.
+    rows += [request(max_week, .1, 0, NOW + 3 * DAY, account="span"), request(ultra_week, .2, 10, NOW + 3 * DAY,
+                                                                               account="span")]
+    rows.sort(key=lambda row: row["ts"])
     audit.write_text("".join(json.dumps(row) + "\n" for row in rows))
     plans, timelines, errors = load_billing(None, [{"name": "gmail", "billing": [
-        {"from": "2026-09-01", "plan": "max"}, {"from": "2026-09-20", "plan": "ultra", "renews": True}]}])
-    accounts = {"gmail", "plain"}
+        {"from": "2026-09-01", "plan": "max"}, {"from": "2026-09-20", "plan": "ultra", "renews": True}]},
+        {"name": "span", "billing": [{"from": "2026-09-01", "plan": "max"}, {"from": "2026-09-20", "plan": "ultra"}]}])
+    accounts = {"gmail", "plain", "span"}
     cache = Q.build(Q.Sources(audit, root / "none.json", root / "none.json"), accounts, set(), PRICES, NOW,
                     horizon=NOW - 14 * DAY)
     week = keyed(cache.report(NOW, billing=(plans, timelines))["series"])["claude", "gmail", "7d", None]
@@ -458,7 +469,18 @@ with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
           week["usd_per_percent"] == {"median": 1.75, "q1": 1.5, "q3": 2.0}
           and week["tokens_per_percent"]["output_tokens"] == 87_500
           and week["remaining"]["usd"] == 20 * 1.75)
-    rows = [dict(row, account="plain") for row in rows]
+    report = keyed(cache.report(NOW, billing=(plans, timelines))["series"])
+    short = report["claude", "gmail", "5h", None]
+    max_short, ultra_short = (Q.subscription_window_price(price, 300) for price in (100, 200))
+    check("5-hour figures are not scaled by the weekly weight; their value still uses each stretch's plan",
+          short["intervals"] == 6 and short["usd_per_percent"]["median"] == 1.25
+          and short["tokens_per_percent"]["output_tokens"] == 62_500
+          and math.isclose(short["value_multiple"]["median"], (100 / max_short + 150 / ultra_short) / 2))
+    span = report["claude", "span", "7d", None]
+    check("a stretch from Max into Ultra is valued at Ultra, the plan at its end",
+          span["intervals"] == 1 and span["plans"] == {"ultra": 1} and span["usd_per_percent"]["median"] == 1.0
+          and math.isclose(span["value_multiple"]["median"], 100 / ultra_price))
+    rows = [dict(row, account="plain") for row in rows if row["account"] == "gmail"]
     audit.write_text("".join(json.dumps(row) + "\n" for row in rows))
     cache = Q.build(Q.Sources(audit, root / "none.json", root / "none.json"), accounts, set(), PRICES, NOW,
                     horizon=NOW - 14 * DAY)

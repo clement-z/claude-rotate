@@ -1017,8 +1017,8 @@ class QuotaCache:
             latest = (open_ or committed).latest if (open_ or committed) else None
             general_week = kind == "claude" and limit == "7d"
             row = series_figures(stretches, sampled, recent, latest, families, now, general_week,
-                                 plan_lookup(billing, kind, name),
-                                 minutes or CLAUDE_WINDOW_MINUTES.get(limit))
+                                 plan_lookup(billing, kind, name), minutes or CLAUDE_WINDOW_MINUTES.get(limit),
+                                 weekly=limit in ("7d", "7d_oi") if kind == "claude" else minutes == 10080)
             row["completion_time_readings"] = hour_counts_from(committed.completion_hours, start) if committed else 0
             row["legacy_history_samples"] = (hour_counts_from(self.legacy_hours.get(name, {}), start)
                                              if general_week else 0)
@@ -1330,11 +1330,12 @@ def plan_lookup(billing, kind, name):
     return plan
 
 
-def series_figures(stretches, sampled, recent, latest, families, now, general_week, plan, minutes):
+def series_figures(stretches, sampled, recent, latest, families, now, general_week, plan, minutes, weekly=True):
     """A series' figures. Each stretch is valued against the plan in force at its end (a plan change
-    inside a stretch counts from the stretch's end): its value multiple uses that plan's price, and its
-    cost and tokens per point are scaled by current weight / weight then, so they are in points of the
-    current plan."""
+    inside a stretch counts from the stretch's end; one before the first billing entry uses the first
+    plan): its value multiple uses that plan's price. On a weekly limit its cost and tokens per point
+    are also scaled by current weight / weight then, so they are in points of the current plan; weight
+    is weekly quota, so other limits are not scaled."""
     current = plan(now) if plan else None
     window_price = subscription_window_price(current[1], minutes) if current else None
     dollar_rates, values, token_rates, fit_rows = [], [], [], []
@@ -1343,7 +1344,7 @@ def series_figures(stretches, sampled, recent, latest, families, now, general_we
         if facts is None or not sum(facts[FAMILY * f] for f in families):
             continue
         then = plan(end) if plan else None
-        scale = current[2] / then[2] if then and current[2] and then[2] else 1
+        scale = current[2] / then[2] if weekly and then and current[2] and then[2] else 1
         if not sum(facts[FAMILY * f + 1] for f in families):
             token_rates.append(tuple(sum(facts[FAMILY * f + 4 + i] for f in families) / rise * scale
                                      for i in range(4)))
