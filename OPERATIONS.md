@@ -897,14 +897,21 @@ ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` a
 - Clients get 502 from Tailscale Serve and the journal shows `Watchdog timeout`
   then a restart: the event loop stalled for 45 seconds and systemd killed the
   gateway. After 20 seconds of stall the gateway writes every thread's stack to
-  the journal: a `Timeout (0:00:20)!` line followed by one `Thread 0x...
-  (most recent call first):` block per thread, innermost call first. The stacks
+  the journal: a `Timeout (0:00:20)!` line followed by one
+  `Thread 0x... (most recent call first):` block per thread, innermost call
+  first. The stacks
   hold file names, line numbers and function names, no request data or
   credentials. Send the maintainer the journal from a minute before the timeout
   to the restart, for example
   `journalctl -u claude-rotate --since 23:41 --until 23:43`.
   `CLAUDE_ROTATE_STALL_DUMP_S` in a drop-in changes the 20 seconds; 0 turns the
-  dump off. Outside systemd's watchdog nothing is armed.
+  dump off. Outside systemd's watchdog nothing is armed. Send as well, before
+  any restart,
+  `cat /sys/fs/cgroup/system.slice/claude-rotate.service/memory.{peak,events,pressure}`:
+  a growing `high` count in `memory.events` and a large `full` total in
+  `memory.pressure` mean the service sat above `MemoryHigh` and the kernel held
+  it back. The stack then shows wherever the gateway happened to allocate (a
+  socket read, a body being collected), not a code path that loops.
 
 ## Development
 
@@ -916,3 +923,13 @@ Keep these working: forward client headers untouched except `Authorization`;
 force `accept-encoding: identity` and drop `content-encoding`; read quota from
 `anthropic-ratelimit-unified-<claim>-*`; parse SSE `usage` while streaming chunks
 through untouched.
+
+`tests/load_images.py` is a load test outside the suite: Codex clients (4 by
+default) generating images back to back through a gateway run with the Debian
+unit's environment, pinned to CPU 0, in a user scope with the unit's memory
+limits when `systemd-run --user --scope` works, against a fake TLS upstream on
+127.0.0.1 (no real endpoint is reachable from the gateway it starts). It runs for
+`--duration` seconds (300 by default) and prints the event loop's worst lag,
+probe latencies, the longest gap between watchdog pings, peak RSS, the cgroup's
+memory counters, CPU time and every answer's status; `--root` runs another
+checkout, `--help` lists the load settings. Run it with the venv's python.
