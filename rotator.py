@@ -3987,6 +3987,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #pin-form{width:360px} #pin-title{font-weight:600;overflow-wrap:anywhere}
  #pin-form label:not([hidden]){display:grid;gap:4px;margin-top:12px}
  #pin-form select{width:100%;font:inherit;padding:4px}
+ [hidden]{display:none!important}
  .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
  #unlock-pin,#reset-form :is(input,select){font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px}
  #unlock-pin{width:100%;margin-top:8px} #reset-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}

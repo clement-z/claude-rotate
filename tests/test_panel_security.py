@@ -33,6 +33,8 @@ def main():
             raise SystemExit("FAIL panel JavaScript execution: Node.js is required but not installed")
         print("SKIP panel JavaScript execution: Node.js is not installed")
         return
+    # Layout rules such as .split{display:grid} must not undo the hidden attribute (the empty API key cards).
+    assert "[hidden]{display:none!important}" in panel.split("<style>", 1)[1].split("</style>", 1)[0]
     script = panel.split("<script>", 1)[1].split("</script>", 1)[0]
     harness = r'''
 const vm = require('node:vm');
