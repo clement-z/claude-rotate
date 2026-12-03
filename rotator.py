@@ -2994,7 +2994,8 @@ def use_access(cfg: dict, sets: dict) -> None:
     DEVICE_GRANTS = {d: frozenset(n) for d, n in CFG["device_grants"].items()}
     API_KEY_SETS = sets
     API_KEY_PREFIXES = {p.name for p in sets.values()} - {ANTHROPIC}
-    for device in [d for d in DEVICE_PIN_OVERRIDES if not granted(d, ANTHROPIC) or api_key_pin(d, ANTHROPIC)]:
+    for device in [d for d in DEVICE_PIN_OVERRIDES
+                   if d not in CFG["devices"] or not granted(d, ANTHROPIC) or api_key_pin(d, ANTHROPIC)]:
         del DEVICE_PIN_OVERRIDES[device]
 
 

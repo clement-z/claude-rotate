@@ -139,8 +139,10 @@ class Access(unittest.IsolatedAsyncioTestCase):
         refused = await self.act(admin, {"action": "remove_device", "device": "phone"}, 400)
         self.assertEqual(refused["reason"], "confirm")
         self.assertEqual(await self.claude(key), 200)
+        R.DEVICE_PIN_OVERRIDES["phone"] = None  # "Auto until restart" from the panel
         await self.act(admin, {"action": "remove_device", "device": "phone", "confirm": True})
         self.assertEqual(await self.claude(key), 401)
+        self.assertNotIn("phone", R.DEVICE_PIN_OVERRIDES, "a device added again later starts without it")
         rows = [json.loads(line) for line in R.AUDIT_PATH.read_text().splitlines()]
         self.assertEqual([r["admin"] for r in rows if r.get("admin", "").startswith("access_")],
                          ["access_add_device", "access_remove_device"])
