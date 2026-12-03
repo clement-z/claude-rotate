@@ -210,17 +210,29 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         check("the worker builds the cache once and saves it owner-only",
               write_error is None and path.exists() and stat.S_IMODE(path.stat().st_mode) == 0o600
               and json.loads(payload)["status"] == "ready" and first.built_at == clock[0])
+        saved = path.read_bytes()
         clock[0] += 600
         gateway.at(clock[0])
         R.compute_quota_rate(stop)
-        check("the next run extends the cache in memory instead of rebuilding it",
-              R.QUOTA_CACHE[1] is first and first.updated_at == clock[0] and first.built_at == NOW - DAY)
+        check("the next run extends the cache in memory and saves it only hourly",
+              R.QUOTA_CACHE[1] is first and first.updated_at == clock[0] and first.built_at == NOW - DAY
+              and path.read_bytes() == saved)
+        clock[0] += 3000
+        gateway.at(clock[0])
+        R.compute_quota_rate(stop)
+        check("an hour after the last save the cache is saved again",
+              path.read_bytes() != saved and R.QUOTA_CACHE[2] == clock[0])
+        clock[0] += 600
+        gateway.at(clock[0])
+        R.compute_quota_rate(stop)
         R.QUOTA_CACHE = None
         clock[0] += 600
         gateway.at(clock[0])
         R.compute_quota_rate(stop)
-        check("after a restart the saved cache is loaded and extended, not rebuilt",
-              R.QUOTA_CACHE[1].built_at == NOW - DAY and R.QUOTA_CACHE[1].updated_at == clock[0])
+        check("after a restart the saved cache is loaded and extended, not rebuilt, with the same report",
+              R.QUOTA_CACHE[1].built_at == NOW - DAY and R.QUOTA_CACHE[1].updated_at == clock[0]
+              and R.QUOTA_CACHE[1].report(clock[0]) == Q.build(sources(gateway), {"acct-1", "acct-2"}, {"work"},
+                                                                R.PRICES, clock[0]).report(clock[0]))
         path.write_bytes(path.read_bytes()[:50])
         R.QUOTA_CACHE = None
         clock[0] += 600

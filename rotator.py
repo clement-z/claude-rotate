@@ -3501,29 +3501,33 @@ QUOTA_RATE_REPORT = QUOTA_RATE_PENDING
 
 
 QUOTA_CACHE_PATH = STATE_PATH.with_name(quota_rate.CACHE_NAME)
-QUOTA_CACHE = None  # (sources, quota_rate.QuotaCache), used by the quota-rate worker thread only
+QUOTA_CACHE = None  # (sources, quota_rate.QuotaCache, saved at), used by the quota-rate worker thread only
+QUOTA_CACHE_SAVE_S = 3600  # a restart then reads at most an hour of audit again
 
 
 def compute_quota_rate(stop):
     """The panel's quota-rate report. The stretch cache is loaded from QUOTA_CACHE_PATH on the first run
     (built from the audit and history archives when it is missing or out of date), extended with what
-    was written since, saved, and reported over 14 days."""
+    was written since, saved after a build and then hourly, and reported over 14 days."""
     global QUOTA_CACHE
     accounts = {account["name"] for account in CFG["accounts"]}
     provider_names = set(quota_histories())
     now = time.time()
     sources = quota_rate.Sources(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, ARCHIVE_DIR)
-    known, cache = QUOTA_CACHE or (None, None)
+    known, cache, saved_at = QUOTA_CACHE or (None, None, None)
     QUOTA_CACHE = None  # until this update completes: one stopped part way is not reused
     if cache is None or known != sources:
         cache = quota_rate.load_cache(QUOTA_CACHE_PATH, accounts, provider_names, PRICES)
-    cache, _ = quota_rate.refresh(cache, sources, accounts, provider_names, PRICES, now, stop=stop)
-    QUOTA_CACHE = sources, cache
+        saved_at = cache and cache.updated_at
+    cache, rebuilt = quota_rate.refresh(cache, sources, accounts, provider_names, PRICES, now, stop=stop)
     write_error = None
-    try:
-        providers.write_private(QUOTA_CACHE_PATH, cache.dumps(), backup=False)
-    except OSError as exc:
-        write_error = exc
+    if rebuilt or saved_at is None or not now - QUOTA_CACHE_SAVE_S < saved_at <= now:
+        try:
+            providers.write_private(QUOTA_CACHE_PATH, cache.dumps(), backup=False)
+            saved_at = now
+        except OSError as exc:
+            write_error = exc
+    QUOTA_CACHE = sources, cache, saved_at
     plans, timelines, _ = pricing.load_billing(CFG.get("plans"), CFG["accounts"], providers=CFG.get("providers"))
     report = cache.report(now, billing=(plans, timelines), stop=stop)
     fits = [dict(row["fable_fit"], account=row["name"]) for row in report["series"]

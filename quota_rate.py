@@ -943,7 +943,7 @@ class QuotaCache:
             "buffer": [item(entry) for entry in self.buffer],
         }
         data = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
-        return gzip.compress(data, compresslevel=6, mtime=0)
+        return gzip.compress(data, compresslevel=1, mtime=0)
 
     @classmethod
     def loads(cls, data, accounts, providers, prices, min_step, fingerprint):

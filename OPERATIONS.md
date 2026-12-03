@@ -889,7 +889,8 @@ The gateway keeps the stretches in `quota_rate_cache.json.gz` in the state
 directory (`0600`) and reads each audit line once. Its worker thread runs 2
 seconds after start (after the service reports ready), then every 10 minutes: it reads only the audit lines and
 history samples written since the last run, folds those over 2 hours old into
-the stretches, saves the file and reports 14 days to the panel. The last 2 hours
+the stretches and reports 14 days to the panel. It saves the file after a build
+and then hourly, so a restart reads at most an hour of audit again. The last 2 hours
 stay unfolded because a request is written when it completes, with the time its
 headers arrived; a line written over 2 hours after its time (a stream that long)
 is left out and counted (`audit.late` in `--json`). The first run builds the
