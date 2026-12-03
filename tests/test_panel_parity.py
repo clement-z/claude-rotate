@@ -82,6 +82,7 @@ class Element {
   getBoundingClientRect(){return {left:0,top:0,width:this.clientWidth,right:this.clientWidth}}
   querySelector(k){return this.nodes[k]}
   addEventListener(type,f){(this.listeners??={})[type]=f}
+  focus(options){this.focused=options||{}}
   setAttribute(k,v){this[k]=v}
   append(...c){this.children.push(...c)}
   prepend(...c){this.children.unshift(...c)}
@@ -93,16 +94,19 @@ const asked=[];  // every URL the panel fetched
 let hold=false, release=null;  // hold the next status answer until release(body)
 const store=new Map(), localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
 function load(width){
-  const elements={}, timers=new Map();
+  const elements={}, timers=new Map(), timerIds=new Map();  // timers: ms -> the pending callback, as cancelled by clearTimeout
+  let timerSeq=0;
   const document={getElementById:id=>id==='wk-plot'?elements.weekly?.querySelector('#wk-plot'):elements[id]??=new Element(),
                   createElement:()=>new Element()};
   elements.weekly=new Element(); elements.weekly.clientWidth=width;
   elements.tip=new Element(); elements.tip.parentNode=new Element();
   for(const [,target,text] of pairs) (elements[target]=new Element()).textContent=text;  // the page's static text
   const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
-    history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),clearTimeout:()=>{},
+    history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),
+    setTimeout:(f,ms)=>{timers.set(ms,f); timerIds.set(ms,++timerSeq); return timerSeq},
+    clearTimeout:id=>{for(const [ms,t] of timerIds) if(t===id){timers.delete(ms); timerIds.delete(ms)}},
     fetch:async full=>{const url=full.split('?')[0]; asked.push(full);
-      if(url==='/rotate/status'&&hold){hold=false; return new Promise(r=>{release=body=>r({ok:true,json:async()=>body})})}
+      if(hold&&url===(hold===true?'/rotate/status':hold)){hold=false; return new Promise(r=>{release=body=>r({ok:true,json:async()=>body})})}
       return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}}}});
   vm.runInContext(script,context,{timeout:1000});
   return {elements,timers,context,run:code=>vm.runInContext(code,context)};
@@ -241,6 +245,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}}); await reload();
   assert.equal(p.run('WK.x0'),now-12*D,'30 d with 12 days of history starts at the first reading');
   assert.equal(p.elements['wk-range'].title,'History since '+p.context.day(now-12*D));
+  assert.equal(p.elements['wk-since'].textContent,'since '+p.context.day(now-12*D),'shown by the buttons too, for touch');
   status.weekly.history_from=now-90*D; await reload();
   assert(p.run('WK.x0')===now-30*D&&p.elements['wk-range'].title==='History since '+p.context.day(now-90*D),
     'history_from: older history exists, so 30 d shows 30 days');
@@ -264,7 +269,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   p.elements['wk-range'].onclick({target:{dataset:{r:'7 d'}}}); await reload();
   const box=p.elements.weekly.listeners, pw=1100-40-12, win=()=>[p.run('WK.x0'),p.run('WK.x1')];
   const ev=(x,o={})=>({target:{closest:s=>s==='#wk-plot'?p.elements.weekly.querySelector('#wk-plot'):null,id:o.id||''},
-    pointerId:1,pointerType:'mouse',button:0,clientX:x,clientY:100,timeStamp:0,preventDefault(){},...o});
+    pointerId:1,pointerType:'mouse',button:0,buttons:1,clientX:x,clientY:100,timeStamp:0,preventDefault(){},...o});
   const [a0,a1]=win();
   assert.deepEqual([a0,a1],[now-7*D,now+4*D]);
   box.pointerdown(ev(500)); box.pointermove(ev(505)); 
@@ -302,13 +307,46 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   key('-'); eq(win(),w3,'- zooms out');
   // Archived readings thinned to 6 h steps still draw a line: the gap that breaks it is 1.5 archive steps.
   const archived=[]; for(let t=now-60*D;t<now-30*D;t+=6*H) archived.push([t,200,400]);
-  status.weekly.series=archived.concat(seriesAll); status.weekly.archive_step=6*H;
+  // A 4 h outage in the live part still breaks the line.
+  const outage=seriesAll.filter(q=>q[0]<now-20*D||q[0]>now-20*D+4*H);
+  status.weekly.series=archived.concat(outage); Object.assign(status.weekly,{archive_step:6*H,archive_until:now-30*D});
   p.run(`view=[${now-60*D},${now-40*D}]`); await reload();
   const anthPath=()=>svg().match(/class="line anthropic" d="([^"]+)"/)[1];
   assert(anthPath().split('M').length===2&&!/r="3"/.test(svg()),'one line through the archived part');
-  delete status.weekly.archive_step; await reload();
+  p.run(`view=[${now-22*D},${now-18*D}]`); await reload();
+  assert.equal(anthPath().split('M').length,3,'a live 4 h outage breaks the line all the same');
+  p.run(`view=[${now-60*D},${now-40*D}]`); delete status.weekly.archive_step; delete status.weekly.archive_until; await reload();
   assert(/r="3"/.test(svg()),'without the step those readings are isolated dots');
   status.weekly.series=seriesAll;
+  // A redraw keeps the keyboard focus on the chart without scrolling the page to it.
+  p.context.document.activeElement={id:'wk-plot'}; p.run('refreshWeekly()');
+  assert.equal(JSON.stringify(p.elements.weekly.querySelector('#wk-plot').focused),'{"preventScroll":true}');
+  delete p.context.document.activeElement;
+  // A mouse released outside the page sends no pointerup: the next move without a button ends the drag.
+  const w5=win();
+  box.pointerdown(ev(500)); box.pointermove(ev(600,{buttons:0})); box.pointermove(ev(700));
+  eq(win(),w5,'no phantom drag after a release outside');
+  // A window clamped at the end of the projection stays where it was clamped when the projection grows.
+  p.run(`view=[${now},${now+20*D}]`); await reload();
+  const clamped=win(), projection=status.weekly.projection;
+  status.weekly.projection=projection.concat([[now+6*D,400,400]]); await reload();
+  eq(win(),clamped,'a clamped window does not jump back when the projection grows: '+clamped);
+  status.weekly.projection=projection; await reload();
+  // The fetch waits until the window has been still for 400 ms: every move starts the wait again.
+  p.elements['wk-range'].onclick({target:{dataset:{r:'7 d'}}}); await reload();
+  box.pointerdown(ev(500)); box.pointermove(ev(500+pw/2));
+  const firstWait=p.timers.get(400);
+  box.pointermove(ev(500+pw)); box.pointerup(ev(500+pw));
+  assert(firstWait&&p.timers.get(400)&&p.timers.get(400)!==firstWait,'a move restarts the wait');
+  const fetchesBefore=asked.length;
+  // An answer for fewer days that arrives after the larger one is dropped.
+  hold='/rotate/quota-history'; const slowQuota=p.timers.get(60000)(); await tick();
+  await p.timers.get(400)(); await tick(); await tick();
+  const statusAsks=asked.slice(fetchesBefore).filter(u=>u.startsWith('/rotate/status'));
+  assert(statusAsks.length===1&&+statusAsks[0].split('=')[1]>8
+    &&lastAsk('/rotate/quota-history')===statusAsks[0].replace('status','quota-history'),'one fetch for the window: '+asked.slice(fetchesBefore));
+  release({...quotaHistory,stale:true}); await slowQuota; await tick();
+  assert(!p.run('quotaHistory.stale'),'the older, shorter quota history answer does not replace the newer one');
   // The table follows the window.
   p.run(`view=[${now-20*D},${now-10*D}]`); p.run('showTable=true'); p.run('refreshWeekly()');
   const tableRows=rows();

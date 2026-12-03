@@ -274,7 +274,8 @@ the address bar and polls with headers, so a reload needs the original link.
   OpenAI band for time when that provider's weekly window is at 100%, past or
   projected. The switch in the title picks the range: 3, 7, 14 or 30 days back,
   from the first reading at the earliest, and the projection up to that many
-  days ahead (at most 7.5); its hover title says since when there is history.
+  days ahead (at most 7.5); its hover title says since when there is history,
+  and so does a note by the buttons when the history is shorter than the range.
   The default is 7 days, 3 when the chart is under 600 px wide; a choice is
   remembered in the browser's local storage. Tap or hover for values. Drag the
   chart (mouse or one finger) to move through time; the wheel or a two-finger

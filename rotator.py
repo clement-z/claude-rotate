@@ -4337,6 +4337,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .info[aria-expanded="true"]{background:var(--grid);color:var(--ink)} .info:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
  .help{margin:-4px 0 12px;max-width:80ch}
  .seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-left:auto}
+ #wk-since{margin-left:auto;font-weight:400} #wk-since:not(:empty)+.seg{margin-left:0}
  .seg button{background:none;border:0;color:var(--ink2);padding:4px 12px;font:inherit;font-size:12px;cursor:pointer} .seg button.on{background:var(--grid);color:var(--ink);font-weight:600}
  .split{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
  .timeline div{display:flex;gap:12px;padding:6px 0;border-bottom:1px solid var(--grid);color:var(--ink2)} .timeline div:last-child{border-bottom:0}
@@ -4377,7 +4378,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
 <section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart">i</button>
- <span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
+ <span class="muted small" id="wk-since"></span><span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
  <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%. Drag to move back in time, scroll or pinch to zoom, double-click or double-tap to return to the range; with the chart focused, the arrow keys move and + and - zoom.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
 <section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
@@ -4466,7 +4467,7 @@ try{const stored=localStorage.getItem('claude-rotate.weekly-range'); range=Objec
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
 // The weekly chart's window after a pan or zoom, [from, to]; null shows the range. wantDays: history asked for beyond it.
 let view=null, wantDays=0, moreTimer=null, moreDays=0;
-let quotaHistory=null, quotaHistoryFailed=false;
+let quotaHistory=null, quotaHistoryFailed=false, quotaSent=0, quotaShown=0;  // as refreshSent and refreshShown
 let quotaRateComputedAt=null;
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmt(n){n=n||0;return n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+'M':n>=1e3?(n/1e3).toFixed(n>=1e4?0:1)+'k':''+Math.round(n)}
@@ -4574,12 +4575,12 @@ $('unlock-ok').onclick=async()=>{
 $('unlock-pin').onkeydown=e=>{if(e.key==='Enter'&&!e.repeat)$('unlock-ok').onclick()};
 async function refreshQuotaHistory(){
   try{
-    const response=await panelFetch('/rotate/quota-history'+daysQuery());
+    const sent=++quotaSent, response=await panelFetch('/rotate/quota-history'+daysQuery());
     if(!response.ok) throw new Error('history request failed');
     const data=await response.json();
     if(!Number.isFinite(data.as_of)||!data.providers||typeof data.providers!=='object') return;
-    if(quotaHistory&&data.as_of<quotaHistory.as_of) return;
-    quotaHistory=data;
+    if(sent<quotaShown||quotaHistory&&data.as_of<quotaHistory.as_of) return;  // an older answer, maybe for fewer days
+    quotaShown=sent; quotaHistory=data;
   }catch(err){
     if(quotaHistory) return;
     quotaHistoryFailed=true;
@@ -4666,7 +4667,8 @@ function billing(b, providers){
         +`<td data-l="$ equiv">${money(u.cost_usd)}<span class="sub">${p.price?((u.cost_usd||0)/p.price).toFixed(1)+'&times; the price':''}</span></td>`
         +(openai?'':`<td data-l="All accounts">${p.pool_used==null?'&ndash;':pct(p.pool_used)+(p.pool_used>100?' &#9888;':'')+' &middot; busiest week '+pct(p.pool_peak)+(p.whatif||[]).map(w=>`<span class="sub">on ${esc(w.plan)} (${w.price<0?'&minus;':'+'}$${esc(Math.abs(w.price))}/mo): ${pct(w.pool_used)} &middot; ${pct(w.pool_peak)}${w.pool_used>100?' &#9888;':''}</span>`).join('')}</td>`)+'</tr>'}
     return h+'</table>'}).join('')}
-const GAP=2*H;  // a sample farther than this from a time does not stand for it, or more than 1.5 archive steps
+const GAP=2*H;  // a sample farther than this from a time does not stand for it; for archived ones, 1.5 archive steps
+const gapAt=(l,t)=>t<l.archiveUntil?l.gap:GAP;
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
 function oaiSentence(name,p,line){
@@ -4692,10 +4694,10 @@ function weeklyLines(){
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length){const projection=(wk.projection||[]).filter(q=>q[2]>0).map(pct);
-    lines.push({key:'anthropic',label:'Anthropic',gap:Math.max(GAP,1.5*(wk.archive_step||0)),cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
+    lines.push({key:'anthropic',label:'Anthropic',gap:Math.max(GAP,1.5*(wk.archive_step||0)),archiveUntil:wk.archive_until??-Infinity,cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
   for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]), w=ST.providers[n].weight;
-    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',gap:Math.max(GAP,1.5*(quotaHistory.archive_step||0)),cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',gap:Math.max(GAP,1.5*(quotaHistory.archive_step||0)),archiveUntil:s.archive_until??-Infinity,cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
       limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
@@ -4706,7 +4708,7 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
     return null}
   if(t>now) return null;  // only a projection speaks for times after now
   let best=null;
-  for(const q of l.points) if(Math.abs(q[0]-t)<=l.gap&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
+  for(const q of l.points) if(Math.abs(q[0]-t)<=gapAt(l,q[0])&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
   return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
@@ -4760,6 +4762,9 @@ function weekly(){
   const lo=Math.min(now-H,Math.max(from,now-(MAX_DAYS-1)*D)), hi=Math.max(now+1,Math.min(end,now+7.5*D));
   $('wk-range').title='History since '+day(from);
   const [x0,x1]=view?clampWindow(view,lo,hi):[Math.max(now-days*D,lo),Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D))];
+  if(view) view=[x0,x1];  // clamped stays clamped: a later, longer projection does not move it back
+  // Shown, not only as a hover title, when the history is shorter than the range.
+  $('wk-since').textContent=!view&&from>now-days*D+H?'since '+day(from):'';
   // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
   // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
   // Too many bands for 24 px each and the gaps: floors and gaps shrink together.
@@ -4806,13 +4811,13 @@ function weekly(){
   if(now>=x0&&now<=x1) s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
     +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`;
   if(X(x1)-Math.max(L,X(now))>90) s+=`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`;
-  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=l.gap)?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
+  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=gapAt(l,pts[i-1][0]))?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
   s+='<g clip-path="url(#wk-clip)">'+bands;
   for(const l of lines){
     const pts=l.points.filter(q=>q[0]>=x0-l.gap&&q[0]<=x1+l.gap), c=`var(--${l.key})`;
     s+=`<path class="line ${l.key}" d="${path(pts,l)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
     // a reading with no neighbour within its gap draws no line: give it a dot
-    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=l.gap)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=l.gap)))
+    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=gapAt(l,pts[i-1][0]))&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=gapAt(l,q[0]))))
       s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1],l))}" r="3" fill="${c}"/>`;
     if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,l,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
@@ -4899,7 +4904,7 @@ function refreshWeekly(){
   $('weekly').innerHTML=weekly();
   const plot=$('wk-plot');
   if(!plot||!WK){tip.style.display='none'; weeklySelection=null; return}
-  if(focused) plot.focus();
+  if(focused) plot.focus({preventScroll:true});  // the redraw replaced it: keep the keys working, not the scroll
   askMore();
   const {W,L,R,X,x0,x1,now,lines,times}=WK;
   weeklySelection=bindTooltip(plot,plot.querySelector('.crosshair'),tip,(x,y,t)=>{
@@ -4916,8 +4921,8 @@ $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
 // what it has.
 function askMore(){
   const need=daysNeeded(WK.x0,WK.now,loadedDays(),WK.from);
-  if(!need||need===moreDays) return;
-  moreDays=need; clearTimeout(moreTimer);
+  if(!need) return;
+  moreDays=need; clearTimeout(moreTimer);  // each move starts the 400 ms again
   moreTimer=setTimeout(()=>{wantDays=Math.max(wantDays,moreDays); moreDays=0; refresh(); refreshQuotaHistory()},400)}
 // Pan and zoom, no inertia: a drag (mouse or one finger) pans, the wheel or a pinch zooms around the pointer, a double
 // click or tap returns to the range; with the chart focused the arrow keys pan and + and - zoom. Bound once on the
@@ -4940,6 +4945,7 @@ $('weekly').addEventListener('pointerdown',e=>{
   pinch=null});
 $('weekly').addEventListener('pointermove',e=>{
   if(!touches.has(e.pointerId)) return;
+  if(e.pointerType==='mouse'&&!e.buttons){touches.delete(e.pointerId); drag=null; return}  // released outside the page
   touches.set(e.pointerId,e.clientX);
   if(touches.size>=2){  // the time under the fingers' midpoint stays under it; their spread sets the zoom
     const [a,b]=[...touches.values()], mid=(a+b)/2, spread=Math.max(20,Math.abs(a-b));
