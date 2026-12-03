@@ -249,6 +249,23 @@ def gateway_main(args):
         return {"in_use_mib": round(info.uordblks / 2**20, 1), "free_kept_mib": round(info.fordblks / 2**20, 1),
                 "mmapped_mib": round(info.hblkhd / 2**20, 1)}
 
+    if args.tracemalloc:
+        import tracemalloc
+        tracemalloc.start(8)
+
+    def trace_peak(best=[0]):
+        """At a new high of traced memory, the top allocation sites to tracemalloc.txt."""
+        current = tracemalloc.get_traced_memory()[0]
+        if current <= best[0] * 1.05:
+            return
+        best[0] = current
+        stats = tracemalloc.take_snapshot().statistics("traceback")[:15]
+        lines = [f"traced {current / 2**20:.0f} MiB at {time.strftime('%H:%M:%S')}"]
+        for stat in stats:
+            lines.append(f"\n{stat.size / 2**20:.1f} MiB in {stat.count} blocks")
+            lines += [f"  {frame.filename.rsplit('/', 2)[-1]}:{frame.lineno}" for frame in stat.traceback]
+        Path(args.lag_file).with_name("tracemalloc.txt").write_text("\n".join(lines) + "\n")
+
     async def sample(path: Path):
         """The loop's lag: how late a 50 ms sleep wakes, as the max per second, every
         second a stall covers getting its length."""
@@ -264,6 +281,8 @@ def gateway_main(args):
                 seconds.append(0.0)
             for covered in range(int(before - start), second + 1):
                 seconds[covered] = max(seconds[covered], lag)
+            if args.tracemalloc and samples % 20 == 0:
+                trace_peak()
             if lag > worst or samples % 20 == 0:
                 worst = max(worst, lag)
                 tmp = path.with_suffix(".tmp")
@@ -528,8 +547,9 @@ async def harness(args):
     if tls:
         env["SSL_CERT_FILE"] = str(tmp / "cert.pem")
     env.update(assignment.split("=", 1) for assignment in args.env)
-    command = ["taskset", "-c", "0", py, str(HERE), "--role", "gateway", "--root", str(Path(args.root).resolve()),
-               "--upstream-port", str(up_port), "--lag-file", str(lag_file)]
+    command = ["taskset", "-c", str(args.gateway_cpu), py, str(HERE), "--role", "gateway",
+               "--root", str(Path(args.root).resolve()), "--upstream-port", str(up_port), "--lag-file", str(lag_file)]
+    command += ["--tracemalloc"] if args.tracemalloc else []
     scoped = False
     if not args.no_scope and shutil.which("systemd-run"):
         probe_scope = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "true"], capture_output=True)
@@ -693,6 +713,10 @@ def main():
                              "(repeatable); the unit file is not changed")
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
                         help="extra environment for the gateway, e.g. MALLOC_ARENA_MAX=2 (repeatable)")
+    parser.add_argument("--tracemalloc", action="store_true",
+                        help="trace the gateway's allocations (slower) and write the top sites at each peak "
+                             "to tracemalloc.txt")
+    parser.add_argument("--gateway-cpu", type=int, default=0, help="CPU the gateway is pinned to (default 0)")
     parser.add_argument("--tls-dir", help=argparse.SUPPRESS)
     parser.add_argument("--out", help="directory for the report and logs (default: the temporary directory)")
     parser.add_argument("--upstream-port", type=int, help=argparse.SUPPRESS)
