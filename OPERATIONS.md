@@ -83,6 +83,7 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
 | `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
 | `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 64 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
+| `memory_shed_percent` | `90` | Under a memory limit, refuse large bodies above this percent of it; 0 is off. See below. |
 | `audit_max_bytes`, `audit_backups` | 16 MiB, 4 | Audit log rotation; `audit_max_bytes` is at least 4096. |
 | `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
 
@@ -93,20 +94,25 @@ with a `CLAUDE_ROTATE_` prefix, for example `CLAUDE_ROTATE_MAX_REQUEST_BYTES`,
 `CLAUDE_ROTATE_MAX_IMAGE_REQUEST_BYTES`, `CLAUDE_ROTATE_MAX_IMAGE_BYTES_IN_FLIGHT`,
 `CLAUDE_ROTATE_MAX_CONCURRENT_IMAGES`, `CLAUDE_ROTATE_AUDIT_MAX_BYTES`,
 `CLAUDE_ROTATE_AUDIT_BACKUPS`, `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
-`CLAUDE_ROTATE_AUDIT_CACHE_BYTES` and `CLAUDE_ROTATE_REFRESH_IDLE_S`. The
+`CLAUDE_ROTATE_AUDIT_CACHE_BYTES`, `CLAUDE_ROTATE_MEMORY_SHED_PERCENT` and
+`CLAUDE_ROTATE_REFRESH_IDLE_S`. The
 Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults)).
 `CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
 config, state and audit paths. Invalid values fail startup.
 
-Under a memory limit (systemd's `MemoryHigh`), the gateway reads its own
-cgroup's `memory.current` and `memory.high` at most once a second. Above 90% of
-`memory.high`, a request whose body is over 1 MiB, or of undeclared length, gets
-503 with `Retry-After: 5` before its body is read, audited with
-`refused: "memory pressure"`; smaller requests and the panel keep working. Past
-`MemoryHigh` the kernel slows every allocation of the process and the event loop
-can stall until the watchdog kills it, cutting every stream. Where the cgroup
-files cannot be read (no cgroup v2, macOS) this is off, and the journal says so
-once at start.
+Under a memory limit (systemd's `MemoryHigh`, else `MemoryMax`), the gateway
+reads its own cgroup's `memory.current`, less the page cache in `memory.stat`,
+at most once a second. Above `memory_shed_percent` (90) of the limit, while
+another large body is in flight, it first returns the heap's free blocks to the
+system (glibc's `malloc_trim`) and reads again; if still above, a request whose
+body is over 1 MiB, or of undeclared length, gets 503 with `Retry-After: 5`
+before its body is read, audited with `refused: "memory pressure"`. Smaller
+requests and the panel keep working, and with no large body in flight nothing
+is refused, since refusing would free nothing. The heap is also trimmed after
+each large request (at most once a second). Past `MemoryHigh` the kernel slows
+every allocation of the process and the event loop can stall until the watchdog
+kills it, cutting every stream. Where the cgroup files cannot be read (no cgroup
+v2, macOS) this is off, and the journal says so once at start.
 
 ## Accounts and devices
 

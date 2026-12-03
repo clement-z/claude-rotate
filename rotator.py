@@ -38,11 +38,13 @@ import base64
 import binascii
 import codecs
 import copy
+import ctypes
 import gzip
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -295,27 +297,67 @@ AUDIT_MAX_BYTES = resource_limit("audit_max_bytes", 16 * 1024 * 1024, minimum=40
 AUDIT_BACKUPS = resource_limit("audit_backups", 4)
 
 
-# Above this share of the service's memory.high, request bodies over SHED_BODY_BYTES (or of
-# undeclared length) are refused before they are read.
-SHED_AT = 0.9
+# Above this percent of the service's memory.high (memory.max without one), request bodies
+# over SHED_BODY_BYTES, or of undeclared length, are refused before they are read while
+# another large one is in flight. 0 turns it off.
+MEMORY_SHED_PERCENT = resource_limit("memory_shed_percent", 90, allow_zero=True)
+if MEMORY_SHED_PERCENT > 99:
+    raise SystemExit("memory_shed_percent must be an integer from 0 (off) to 99")
 SHED_BODY_BYTES = 1 << 20
 
 
-class MemoryPressure:
-    """Whether the service's own cgroup (v2) is near its memory.high, from
-    /proc/self/cgroup and /sys/fs/cgroup, read-only and at most once an interval. Above
-    MemoryHigh the kernel throttles every allocation of the process and the event loop
-    can stall until systemd's watchdog kills it. Unreadable files turn this off, said once."""
+class HeapTrim:
+    """glibc's malloc_trim(0), in a thread and at most once an interval: freed blocks of
+    large bodies otherwise stay in the heap, and in the cgroup's count, after the
+    requests end. Absent outside glibc."""
 
-    def __init__(self, proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"), interval=1.0):
-        self.interval, self.path, self.near = interval, None, False
+    def __init__(self, interval=1.0):
+        self.interval, self.last, self.task = interval, -math.inf, None
+        try:
+            self.trim = ctypes.CDLL(None).malloc_trim
+        except (OSError, AttributeError):
+            self.trim = None
+
+    def soon(self):
+        """Start a trim unless one is running or ran within the interval; the task, or None."""
+        if self.trim is None:
+            return None
+        if self.task is None or self.task.done():
+            if time.monotonic() - self.last < self.interval:
+                return None
+            self.last = time.monotonic()
+            self.task = asyncio.ensure_future(asyncio.to_thread(self.trim, 0))
+        return self.task
+
+    async def now(self) -> None:
+        task = self.soon() or self.task
+        if task is not None:
+            await asyncio.shield(task)
+
+
+TRIM = HeapTrim()
+
+
+class MemoryPressure:
+    """Whether the service's own cgroup (v2) is near its memory.high (memory.max without
+    one), from /proc/self/cgroup and /sys/fs/cgroup, read-only and at most once an
+    interval. memory.current counts page cache too, which the kernel reclaims first:
+    memory.stat's file pages are left out. Above MemoryHigh the kernel throttles every
+    allocation of the process and the event loop can stall until systemd's watchdog
+    kills it. Unreadable files turn this off, said once."""
+
+    def __init__(self, proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"), interval=1.0,
+                 percent=MEMORY_SHED_PERCENT):
+        self.interval, self.percent, self.path, self.near = interval, percent, None, False
+        self.checked = time.monotonic()
+        if not percent:
+            return
         try:
             line = next(line for line in proc.read_text().splitlines() if line.startswith("0::"))
             self.path = root / line[3:].strip().lstrip("/")
             self.near = self.read()
         except (OSError, StopIteration, ValueError) as error:
             self.off(error)
-        self.checked = time.monotonic()
 
     def off(self, error) -> None:
         self.path, self.near = None, False
@@ -323,19 +365,28 @@ class MemoryPressure:
               f"({type(error).__name__})", file=sys.stderr)
 
     def read(self) -> bool:
-        high = (self.path / "memory.high").read_text().strip()
-        if high == "max":
-            return False
-        return int((self.path / "memory.current").read_text()) > SHED_AT * int(high)
+        limit = (self.path / "memory.high").read_text().strip()
+        if limit == "max":
+            limit = (self.path / "memory.max").read_text().strip()
+            if limit == "max":
+                return False
+        stat = dict(line.split() for line in (self.path / "memory.stat").read_text().splitlines() if line.strip())
+        used = int((self.path / "memory.current").read_text()) - int(stat.get("file", 0))
+        return used * 100 > self.percent * int(limit)
 
-    def near_high(self) -> bool:
-        if self.path is not None and time.monotonic() - self.checked >= self.interval:
+    def near_high(self, fresh=False) -> bool:
+        if self.path is not None and (fresh or time.monotonic() - self.checked >= self.interval):
             self.checked = time.monotonic()
             try:
                 self.near = self.read()
             except (OSError, ValueError) as error:
                 self.off(error)
         return self.near
+
+    async def confirmed(self) -> bool:
+        """Still near the limit once glibc's free heap is returned."""
+        await TRIM.now()
+        return self.near_high(fresh=True)
 
 
 MEMORY = MemoryPressure()
@@ -360,7 +411,7 @@ class RequestAdmission:
     """Reject overload before body buffering; retain slots through SSE/holds."""
 
     def __init__(self, app, limit: int):
-        self.app, self.limit, self.active = app, limit, 0
+        self.app, self.limit, self.active, self.large = app, limit, 0, 0
 
     async def __call__(self, scope, receive, send):
         admin = (scope.get("method"), scope.get("path")) in {
@@ -370,24 +421,29 @@ class RequestAdmission:
             ("POST", "/rotate/resets"), ("POST", "/rotate/resets/applied"), ("POST", "/rotate/resets/delete")}
         if scope["type"] != "http" or admin:
             return await self.app(scope, receive, send)
-        # One event loop, with no await between the check and increment.
-        if self.limit and self.active >= self.limit:
-            response = JSONResponse({"error": "proxy at capacity; retry later"},
-                                    status_code=503, headers={"Retry-After": "5"})
-            return await response(scope, receive, send)
-        if MEMORY.near_high() and ((size := declared_body(scope)) is None or size > SHED_BODY_BYTES):
+        size = declared_body(scope)
+        large = size is None or size > SHED_BODY_BYTES
+        # With no large body in flight, refusing frees nothing: what is held is not theirs.
+        if large and self.large and MEMORY.near_high() and await MEMORY.confirmed():
             # Reading the body would add to what the kernel is already holding back.
             shed_audit(scope, size)
             response = JSONResponse({"error": "gateway memory nearly full; retry later"},
                                     status_code=503, headers={"Retry-After": "5"})
             return await response(scope, receive, send)
-        if not self.limit:
-            return await self.app(scope, receive, send)
+        # One event loop, with no await between the check and increment.
+        if self.limit and self.active >= self.limit:
+            response = JSONResponse({"error": "proxy at capacity; retry later"},
+                                    status_code=503, headers={"Retry-After": "5"})
+            return await response(scope, receive, send)
         self.active += 1
+        self.large += large
         try:
             await self.app(scope, receive, send)
         finally:
             self.active -= 1
+            if large:
+                self.large -= 1
+                TRIM.soon()  # its body's blocks back to the system
 
 
 app.add_middleware(RequestAdmission, limit=MAX_CONCURRENT_REQUESTS)

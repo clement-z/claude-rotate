@@ -108,7 +108,7 @@ CX_PATH.write_text(json.dumps(codex_record(1)))
                   "draw": {"kind": "openai-siwc", "images": True, "model_variants": [
                       {"slug": "astra-team", "base": "gpt-6.2-astra", "context_window": 700000,
                        "display_suffix": " (Team)"}]}},
-    "max_concurrent_requests": 32, "refresh_idle_s": 0, "hold_max_s": 0}))
+    "max_concurrent_requests": 32, "refresh_idle_s": 0, "hold_max_s": 0, "memory_shed_percent": 0}))
 for _var in list(os.environ):
     if _var.startswith("CLAUDE_ROTATE_") or _var.lower().endswith("_proxy"):
         del os.environ[_var]
@@ -1716,29 +1716,60 @@ async def main():
          R.MAX_CONCURRENT_IMAGES, R.IMAGE_LINE_MAX) = saved
         backend.answer = image_ok
 
-    # 4b. Memory-pressure shedding, against a fake cgroup
+    # 4b. Memory-pressure shedding, against a fake cgroup and a fake malloc_trim
     cgroup = tmp / "cgroup-root"
     (cgroup / "system.slice" / "fake.service").mkdir(parents=True)
     service = cgroup / "system.slice" / "fake.service"
     (tmp / "proc-cgroup").write_text("0::/system.slice/fake.service\n")
-    (service / "memory.high").write_text("1000000\n")
-    (service / "memory.current").write_text("500000\n")
-    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0)
+
+    def memory(current, high="1000000", file=0, limit="max"):
+        (service / "memory.current").write_text(f"{current}\n")
+        (service / "memory.high").write_text(f"{high}\n")
+        (service / "memory.max").write_text(f"{limit}\n")
+        (service / "memory.stat").write_text(f"anon {current - file}\nfile {file}\nkernel 0\n")
+
+    trims = []
+
+    def fake_trim(pad):  # what glibc would return to the system
+        trims.append(pad)
+        if trims_free[0]:
+            memory(500000)
+        return 1
+    trims_free = [False]
+    memory(500000)
+    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=90)
     large = js({"model": "gpt-5.1-codex", "input": "x" * R.SHED_BODY_BYTES})
-    with patch.object(R, "MEMORY", pressure):
+    with patch.object(R, "MEMORY", pressure), patch.object(R.TRIM, "trim", fake_trim), \
+            patch.object(R.TRIM, "interval", 0):
         r, new = await call("POST", "/openai/v1/responses", content=large)
         check("below 90% of memory.high a large body goes", r.status_code == 200 and "refused" not in one(new))
-        (service / "memory.current").write_text("900001\n")
+        check("and once it ends the heap is trimmed, so the cgroup's count follows live memory",
+              await until(lambda: len(trims) == 1) and trims == [0])
+        memory(950000)
+        r, new = await call("POST", "/openai/v1/responses", content=large)
+        check("above 90% with no large body in flight a large body still goes: refusing it would free nothing",
+              r.status_code == 200 and "refused" not in one(new))
+        release, entered = asyncio.Event(), []
+
+        async def held(request):  # the first request stays in flight; later ones answer at once
+            entered.append(request)
+            if len(entered) == 1:
+                await release.wait()
+            return httpx.Response(200, json={"ok": True})
+        siwc["openai"].answer = held
+        first = asyncio.create_task(call("POST", "/openai/v1/responses", content=large))
+        await until(lambda: len(entered) == 1)
+        trims.clear()
         for path, provider in (("/openai/v1/responses", {"provider": "openai"}), ("/v1/messages", {})):
             reads, before = [], len(rows())
             start, _ = await direct("POST", path, large, reads=reads)
-            check(f"above 90% a body over SHED_BODY_BYTES on {path} gets 503 with Retry-After before it is read, "
-                  "audited with the reason",
+            check(f"with one in flight, above 90% after a trim, a body over SHED_BODY_BYTES on {path} gets 503 "
+                  "with Retry-After before it is read, audited with the reason",
                   start.get("status") == 503 and (b"retry-after", b"5") in start.get("headers", []) and reads == []
-                  and one(rows()[before:]) == {"device": "desk", "path": path, "method": "POST", "status": 503,
-                                               "refused": "memory pressure", "request_bytes": len(large),
-                                               "ts": one(rows()[before:]).get("ts")} | provider)
-        reads, before = [], len(rows())
+                  and trims and one(rows()[before:]) == {
+                      "device": "desk", "path": path, "method": "POST", "status": 503, "refused": "memory pressure",
+                      "request_bytes": len(large), "ts": one(rows()[before:]).get("ts")} | provider)
+        reads = []
         start, _ = await direct("POST", "/openai/v1/responses", b"{}", reads=reads,
                                 headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
         check("and so does a body of undeclared length", start.get("status") == 503 and reads == [])
@@ -1749,21 +1780,40 @@ async def main():
         before = len(rows())
         start, _ = await direct("POST", "/openai/v1/responses", large, key="unknown-key")
         check("an unknown device is refused too but not audited", start.get("status") == 503 and rows()[before:] == [])
-        (service / "memory.high").write_text("max\n")
-        r, _ = await call("POST", "/openai/v1/responses", content=large)
-        check("without a memory.high nothing is shed", r.status_code == 200)
+        memory(950000, file=100000)
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("page cache does not count: memory.current less memory.stat's file pages is judged",
+              start.get("status") == 200)
+        memory(950000)
+        trims_free[0] = True
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("when the trim brings the heap back under 90%, the request goes", start.get("status") == 200)
+        trims_free[0] = False
+        memory(950000, high="max", limit="1000000")
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("without memory.high, memory.max is the limit", start.get("status") == 503)
+        memory(950000, high="max")
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("with neither, nothing is shed", start.get("status") == 200)
+        release.set()
+        await first
+        siwc["openai"].answer = ok
+    check("the shedding counters are back to 0", gate().active == 0 and gate().large == 0)
     (tmp / "proc-cgroup").write_text("0::/system.slice/missing.service\n")
     with patch("sys.stderr", new=io.StringIO()) as err:
-        off = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0)
+        off = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=90)
         states = [off.near_high() for _ in range(3)]
     check("unreadable cgroup files turn shedding off and say so once",
           states == [False] * 3 and err.getvalue().count("shedding is off") == 1)
-    (service / "memory.high").write_text("1000000\n")
+    with patch("sys.stderr", new=io.StringIO()) as err:
+        off = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=0)
+    check("memory_shed_percent 0 turns it off without a warning", off.near_high() is False and not err.getvalue())
     (tmp / "proc-cgroup").write_text("0::/system.slice/fake.service\n")
-    (service / "memory.current").write_text("500000\n")
-    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=3600)
-    (service / "memory.current").write_text("999999\n")
+    memory(500000)
+    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=3600, percent=90)
+    memory(999999)
     check("a reading is kept for its interval", pressure.near_high() is False)
+    check("the suite runs with shedding off unless a test turns it on", R.MEMORY_SHED_PERCENT == 0)
 
     # 5. Quotas
     OAI.quotas.clear()
