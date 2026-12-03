@@ -198,6 +198,14 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   p=load(360);
   await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
   assert.equal(p.run('WK.x0'),now-3*D,'a narrow chart defaults to 3 d');
+  // The server keeps the newest reading before the range: a provider silent for 4 days keeps its band and projection.
+  const pointsBefore=quotaHistory.providers.openai[0].points;
+  quotaHistory.providers.openai[0].points=[[now-4*D,100,now+D,'usage']]; quotaHistory.as_of+=1;
+  await p.timers.get(60000)(); await tick();
+  assert(rule('limit','openai').length===1&&/class="proj openai"/.test(svg())&&!chart().includes('No OpenAI weekly history yet'),
+    'an anchor before the range keeps the OpenAI band');
+  quotaHistory.providers.openai[0].points=pointsBefore; quotaHistory.as_of+=1;
+  await p.timers.get(60000)(); await tick();
   for(const junk of ['constructor','toString','__proto__','90 d']){
     store.set('claude-rotate.weekly-range',junk);
     p=load(360);

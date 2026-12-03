@@ -410,22 +410,30 @@ async def history_checks():
               == served["codex", 10080] and "projection" in served["codex", 10080]
               and all("projection" not in e for key, e in served.items() if key != ("codex", 10080)))
         day = 86400
-        synthetic = [[now - 3 * day, 10, now + day, "usage"], [now - day / 2, 20, now + day, "usage"],
-                     [now - 600, 30, now + day, "usage"]]
-        outlook = {"series": [[now - 3 * day, 5, 100], [now - day / 2, 6, 100], [now, 7, 100]],
+        synthetic = [[now - 4 * day, 5, now + day, "usage"], [now - 3 * day, 10, now + day, "usage"],
+                     [now - day / 2, 20, now + day, "usage"], [now - 600, 30, now + day, "usage"]]
+        silent = [[now - 5 * day, 40, now + day, "usage"], [now - 4 * day, 100, now + day, "usage"]]  # at its limit, no reading for 4 days
+        outlook = {"series": [[now - 3 * day, 5, 100], [now - 2 * day, 5, 100], [now - day / 2, 6, 100], [now, 7, 100]],
                    "projection": [[now, 7, 100], [now + day, 9, 100]]}
-        with patch.object(R, "quota_history_snapshot", lambda t: {"openai": [
-                {"limit": "codex", "minutes": 10080, "points": [list(p) for p in synthetic]}]}), \
+        with patch.object(R, "quota_history_snapshot", lambda t: {
+                "openai": [{"limit": "codex", "minutes": 10080, "points": [list(p) for p in synthetic]}],
+                "quiet": [{"limit": "codex", "minutes": 10080, "points": [list(p) for p in silent]}]}), \
                 patch.object(R, "weekly_outlook", lambda t: {k: list(v) for k, v in outlook.items()}):
             get = lambda path: C.get(path, headers={"authorization": f"Bearer {DESK}"})
             full, trimmed = (await get("/rotate/quota-history")).json(), (await get("/rotate/quota-history?days=1")).json()
             entry = trimmed["providers"]["openai"][0]
-            check("?days=N serves only the last N days of quota history, the projection still from all of it",
+            check("?days=N serves the last N days of quota history and the newest reading before them, "
+                  "the projection still from all of it",
                   full["providers"]["openai"][0]["points"] == synthetic and entry["points"] == synthetic[1:]
                   and entry["projection"] == R.codex_projection(synthetic, now, 10080)["projection"])
+            quiet = trimmed["providers"]["quiet"][0]
+            check("a series with no reading in the range keeps its last one and its projection",
+                  quiet["points"] == silent[1:] and quiet["projection"]
+                  and quiet["projection"] == R.codex_projection(silent, now, 10080)["projection"])
             status_full, status_day = (await get("/rotate/status")).json(), (await get("/rotate/status?days=1")).json()
             check("?days=N trims the weekly series in status and keeps the projection",
                   status_full["weekly"] == outlook and status_day["weekly"]["series"] == outlook["series"][1:]
+                  and (await get("/rotate/status?days=365")).json()["weekly"] == outlook
                   and status_day["weekly"]["projection"] == outlook["projection"])
             for bad in ("0", "366", "x", "1.5", "-1", "", "\u0661", "9" * 5000):
                 replies = [await get(f"/rotate/{path}?days={bad}") for path in ("status", "quota-history")]

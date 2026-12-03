@@ -2432,6 +2432,13 @@ def history_days(request: Request) -> int | None:
     return int(raw)
 
 
+def since(points: list, cutoff: float) -> list:
+    """Time-sorted points from cutoff on, plus the newest one before it: a line with no reading in
+    the range keeps its last one, and with it its band and projection on the panel."""
+    first = next((i for i, p in enumerate(points) if p[0] >= cutoff), len(points))
+    return points[max(first - 1, 0):]
+
+
 @app.get("/rotate/status")
 async def rotate_status(request: Request):
     if not panel_allowed(request):
@@ -2443,7 +2450,7 @@ async def rotate_status(request: Request):
     now = time.time()
     weekly = weekly_outlook(now)
     if days:
-        weekly["series"] = [p for p in weekly["series"] if p[0] >= now - days * 86400]
+        weekly["series"] = since(weekly["series"], now - days * 86400)
     accounts = {}
     for name in ACCOUNTS:
         info = dict(STATE["accounts"].get(name, {}))
@@ -2527,7 +2534,7 @@ async def rotate_quota_history(request: Request):
             if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
                 entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
             if days:  # after the projection, which needs the whole window
-                entry["points"] = [p for p in entry["points"] if p[0] >= now - days * 86400]
+                entry["points"] = since(entry["points"], now - days * 86400)
     return {"as_of": now, "providers": snapshot}
 
 
