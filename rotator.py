@@ -3994,8 +3994,8 @@ async function refreshQuotaRate(){
     const multiple=n=>n.toFixed(1)+'x';
     const value=(n,format)=>Number.isFinite(n)?esc(format(n)):'&ndash;';
     const none='<span class="muted small">Not enough data</span>';
-    // The images row only above 5% used, as on the OpenAI card.
-    const rows=data.summary.filter(row=>!/^images( |$)/.test(row.limit)||row.used_percent>5).map(row=>{
+    // The images row only above 5% used in a window that has not reset (time_left is null after it), as on the OpenAI card.
+    const rows=data.summary.filter(row=>!/^images( |$)/.test(row.limit)||row.used_percent>5&&row.time_left!=null).map(row=>{
       const c=row.value_multiple;
       const iqr=Number.isFinite(c?.q1)&&Number.isFinite(c?.q3)?
         '<span class="sub">IQR '+esc(c.q1.toFixed(1)+'–'+multiple(c.q3))+'</span>':'';

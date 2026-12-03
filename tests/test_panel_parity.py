@@ -47,14 +47,15 @@ const H=3600, D=86400, now=Math.floor(Date.now()/1000/1800)*1800;
 // Two Ultra accounts (capacity 400% of a Max week) and one OpenAI provider of weight 0.9, 30 days of history.
 const series=[], codex=[];
 for(let t=now-30*D;t<=now;t+=1800){series.push([t,100+50*Math.sin(t/D),400]); codex.push([t,40,now+2*D,'usage'])}
-let img=0;
+let img=0, imgPassed=false;
 const status={accounts:{u1:{priority:100,claims:{}},u2:{priority:100,claims:{}}},active_by_family:{},strategy:'drain',
   weekly:{series,projection:[[now,series.at(-1)[1],400],[now+3*D,400,400],[now+4*D,400,400]],rate_per_day:50,capacity:400},
   providers:{openai:{kind:'openai-siwc',state:'ok',weight:0.9,images:{state:'ok'},quotas:{}}}};
-const setImages=u=>{img=u; status.providers.openai.quotas={codex:{secondary:{used_percent:40,window_minutes:10080,resets_at:now+2*D},seen_at:now},
-  ...(u==null?{}:{imagegen_premium:{primary:{used_percent:u,window_minutes:1440,resets_at:now+10*H},seen_at:now}})}};
+const setImages=(u,passed=false)=>{img=u; imgPassed=passed; status.providers.openai.quotas={codex:{secondary:{used_percent:40,window_minutes:10080,resets_at:now+2*D},seen_at:now},
+  ...(u==null?{}:{imagegen_premium:{primary:{used_percent:u,window_minutes:1440,resets_at:passed?now-H:now+10*H},seen_at:now-2*H}})}};
 const quotaHistory={as_of:now,providers:{openai:[{limit:'codex',minutes:10080,points:codex,projection:[[now,40],[now+D,60]]}]}};
-const quotaRate=()=>({computed_at:now,summary:[{account:'openai',limit:'images 24h',used_percent:img},
+// quota_rate.py gives time_left null once the latest reading's reset has passed.
+const quotaRate=()=>({computed_at:now,summary:[{account:'openai',limit:'images 24h',used_percent:img,time_left:imgPassed?null:{hours:5}},
   {account:'u1',limit:'7d',used_percent:20}],fits:[]});
 class Element {
   constructor(){this._html='';this.children=[];this.style={};this.clientWidth=1100;this.offsetWidth=190;this.textContent='';this.nodes={};}
@@ -142,12 +143,12 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
   assert.equal(p.run('WK.x0'),now-3*D,'a narrow chart defaults to 3 d');
   // Images: the meter and the quota-rate row show only above 5%; the badge stays.
-  for(const [u,shown] of [[0,false],[5,false],[6,true],[null,false]]){
-    setImages(u);
+  for(const [u,shown,passed] of [[0,false],[5,false],[6,true],[null,false],[40,false,true]]){
+    setImages(u,passed);
     await p.timers.get(10000)(); await p.timers.get(30000)?.(); await p.timers.get(300000)?.(); await tick();
     const card=p.elements.oai.innerHTML, rates=p.elements['quota-rates'].innerHTML;
-    assert.equal(card.includes('images · '),shown,'images meter at '+u);
-    assert.equal(rates.includes('images 24h'),shown,'images quota-rate row at '+u);
+    assert.equal(card.includes('images · '),shown,'images meter at '+u+(passed?' after its reset':''));
+    assert.equal(rates.includes('images 24h'),shown,'images quota-rate row at '+u+(passed?' after its reset':''));
     assert(card.includes('images ok')&&rates.includes('>u1<'),'the images badge and other rows stay');
   }
   // Every (i) button toggles its text.
