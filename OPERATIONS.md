@@ -272,7 +272,8 @@ the address bar and polls with headers, so a reload needs the original link.
   for time when every Anthropic account is at its limit, blue hatching (135°) an
   OpenAI band for time when that provider's weekly window is at 100%, past or
   projected. The switch in the title picks the range: 3, 7, 14 or 30 days back,
-  and the projection up to that many days ahead (at most 7.5). The default is
+  from the first reading at the earliest, and the projection up to that many
+  days ahead (at most 7.5); its hover title says since when there is history. The default is
   7 days, 3 when the chart is under 600 px wide; a choice is remembered in the
   browser's local storage. Tap or hover for values. **Table** covers the same
   range with a row every 3, 6, 12 or 24 hours: a % column per provider, and an

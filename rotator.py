@@ -4454,11 +4454,14 @@ function weekly(){
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
-  // Fit the container: the chosen range back, and the projection up to that range or 7.5 days ahead.
+  // Fit the container: the chosen range back from the first reading on, and the projection up to that range or 7.5
+  // days ahead.
   const Hh=narrow?240:320, L=40, R=narrow?8:12, T=24, B=26, SEP=14;
   const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, projected=lines.filter(l=>l.projection.length>1),
     end=Math.max(now,...projected.map(l=>l.projection.at(-1)[0]));
-  const x0=now-days*D, x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
+  const from=Math.min(...[wk.history_from,quotaHistory?.history_from,...lines.map(l=>l.points[0][0])].filter(Number.isFinite));
+  $('wk-range').title='History since '+day(from);
+  const x0=Math.max(now-days*D,Math.min(from,now-H)), x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
   // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
   // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
   // Too many bands for 24 px each and the gaps: floors and gaps shrink together.

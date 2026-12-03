@@ -230,6 +230,22 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
     assert.equal(p.run('WK.x0'),now-3*D,'a stored '+junk+' falls back to the default');
   }
   store.clear();
+  // A range longer than the history starts at the first reading; the range group says since when.
+  p=load(1100);
+  await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+  const seriesAll=status.weekly.series, codexAll=quotaHistory.providers.openai[0].points;
+  status.weekly.series=seriesAll.filter(q=>q[0]>=now-10*D);
+  quotaHistory.providers.openai[0].points=codexAll.filter(q=>q[0]>=now-12*D); quotaHistory.as_of+=1;
+  const reload=async()=>{await p.timers.get(10000)(); await p.timers.get(60000)(); await tick()};
+  p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}}); await reload();
+  assert.equal(p.run('WK.x0'),now-12*D,'30 d with 12 days of history starts at the first reading');
+  assert.equal(p.elements['wk-range'].title,'History since '+p.context.day(now-12*D));
+  status.weekly.history_from=now-90*D; await reload();
+  assert(p.run('WK.x0')===now-30*D&&p.elements['wk-range'].title==='History since '+p.context.day(now-90*D),
+    'history_from: older history exists, so 30 d shows 30 days');
+  status.weekly.series=seriesAll; quotaHistory.providers.openai[0].points=codexAll; quotaHistory.as_of+=1;
+  delete status.weekly.history_from;
+  store.clear();
   // Images: the meter and the quota-rate row show only above 5%; the badge stays.
   for(const [u,shown,passed] of [[0,false],[5,false],[6,true],[null,false],[40,false,true]]){
     setImages(u,passed);

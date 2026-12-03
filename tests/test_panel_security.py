@@ -333,8 +333,8 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   const bands=key=>[...svg().matchAll(new RegExp('class="limit-band '+key+'" x="([\\d.]+)" y="[\\d.]+" width="([\\d.]+)"[^>]*fill="url\\(#wk-hatch-'+key+'\\)"','g'))].map(m=>[+m[1],+m[1]+ +m[2]]);
   assert(bands('anthropic').some(([a])=>a>nowX()),'red hatch in projected time while every Claude account is at its limit');
   assert(bands('openai').some(([a,b])=>a>nowX()&&b>a),'blue hatch in projected time while OpenAI is at 100%');
-  // At 336 px the plot runs 40 to 328 px over now-3 d to now+3 d: 48 px a day.
-  const at=(t)=>40+288*(t-(now-3*D))/(6*D), same=(got,want)=>got.length===want.length&&got.every((r,i)=>r.every((x,j)=>Math.abs(x-want[i][j])<0.2));
+  // At 336 px the plot runs 40 to 328 px over the window: now-3 d, or the first reading if later, to now+3 d.
+  const at=t=>{const {x0,x1}=vm.runInContext('WK',context); assert.equal(x1,now+3*D); return 40+288*(t-x0)/(x1-x0)}, same=(got,want)=>got.length===want.length&&got.every((r,i)=>r.every((x,j)=>Math.abs(x-want[i][j])<0.2));
   assert(same(bands('openai'),[[at(now+D),at(now+2*D)]]),'blue hatch from the projected run-out to the reset: '+bands('openai'));
   assert(same(bands('anthropic'),[[at(now+D),at(now+2*D)]]),'red hatch from the projected run-out to the end of the projection: '+bands('anthropic'));
   const texts=[...svg().matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m=>m[1]);
