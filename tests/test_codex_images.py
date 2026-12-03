@@ -1089,6 +1089,14 @@ async def variant_request_bytes():
     r, _ = await call("POST", "/openai/v1/responses", content=deep)
     check("a deeply nested request without a variant still reaches upstream unchanged",
           r.status_code == 200 and siwc["openai"].calls[-1].content == deep)
+    wide = b'{"model":' + alias + b',' + b'"":0,' * 200000 + b'"input":"x"}'
+    r, _ = await call("POST", "/openai/v1/responses", content=wide)
+    check("a variant request with too many members to map is refused, not sent with the variant slug",
+          r.status_code == 413 and "too many members" in r.text and siwc["openai"].calls[-1].content != wide)
+    wide = b'{"model":' + base + b',' + b'"":0,' * 200000 + b'"input":"x"}'
+    r, new = await call("POST", "/openai/v1/responses", content=wide)
+    check("a request with too many members and no variant still reaches upstream unchanged",
+          r.status_code == 200 and siwc["openai"].calls[-1].content == wide)
 
 
 async def variant_catalog_head():

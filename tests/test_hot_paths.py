@@ -234,6 +234,41 @@ for name, fn in (("request_model", lambda: R.request_model(POST, big)),
     check(f"{name}: one emoji in a 28 MiB body no longer quadruples the text (peak under 2.3x the body)",
           peak < 2.3 * len(big) and (answer == "sol-big" or answer[1] == "sol-big"))
 
+# A body of many top-level members: each would cost a Python tuple and a loop turn,
+# 1.1 s and ~100 MB for 4 MiB. Past JSON_MEMBERS_MAX members request_model costs what
+# json.loads does, and the variant rewrite stops.
+wide = b'{"model":"m",' + b'"":0,' * (4 * 2**20 // 5) + b'"x":1}'
+old_answer, old_s, old_peak = measure(loads_model, wide)
+new_answer, new_s, new_peak = measure(R.request_model, wide)
+print(f"     4 MiB of tiny members: json.loads {old_s * 1000:.0f} ms, peak {old_peak / 2**20:.1f} MiB; "
+      f"request_model {new_s * 1000:.0f} ms, peak {new_peak / 2**20:.1f} MiB")
+check("4 MiB of tiny top-level members: request_model gives json.loads' answer at most 3x its time and "
+      "1.5x its memory plus 1 MiB",
+      new_answer == old_answer == "m" and new_s < 3 * old_s + 0.02 and new_peak < 1.5 * old_peak + 2**20)
+edge = b"{" + b",".join(b'"k%d":0' % i for i in range(R.JSON_MEMBERS_MAX - 1)) + b',"model":"edge"}'
+check("a body of exactly JSON_MEMBERS_MAX members is still scanned, one more falls back, same answer",
+      R.request_model(POST, edge) == "edge"
+      and R.request_model(POST, edge.replace(b'"model"', b'"z":0,"model"')) == "edge")
+wide = wide.replace(b'"m"', b'"sol-big"')
+tracemalloc.start()
+started = time.perf_counter()
+try:
+    R.rewrite_variant_models(wide, "/v1/responses", VARIANTS, set())
+    refused = False
+except R.JsonTooWide:
+    refused = True
+elapsed, peak = time.perf_counter() - started, tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+check("rewrite_variant_models stops at JSON_MEMBERS_MAX members, faster than json.loads and in bounded memory",
+      refused and elapsed < old_s and peak < 2 * len(wide))
+tools = b'{"model":"sol-big","tools":[' + b"{}," * 100000 + b'{"type":"image_generation","model":"sol-big"}]}'
+try:
+    R.rewrite_variant_models(tools, "/v1/responses", VARIANTS, set())
+    refused = False
+except R.JsonTooWide:
+    refused = True
+check("and stops on an array of too many tools", refused)
+
 # --- the usage meters ---
 P = R.providers
 
@@ -355,22 +390,43 @@ def feed_time(meter, data: bytes, size: int) -> float:
     return time.perf_counter() - started
 
 
-line = (b'event: response.image_generation_call.partial_image\ndata: {"type":"response.image_generation_call'
-        b'.partial_image","partial_image_b64":"' + b"QUJD" * (6 * 2**18) + b'"}\n\n')
-meter = P.SseUsage()
-elapsed = feed_time(meter, line + b'data: {"type":"response.completed","response":{"usage":{"input_tokens":3,'
-                                   b'"output_tokens":4}}}\n\n', 4096)
-print(f"     SseUsage: a 6 MiB SSE line in 4 KiB chunks takes {elapsed * 1000:.0f} ms")
-check("a 6 MiB SSE line in 4 KiB chunks is read in linear time (under 0.3 s; quadratic took 1.9-3.1 s)",
-      elapsed < 0.3 and meter.ended and meter.usage["output_tokens"] == 4)
+def sse_line(mib: int) -> bytes:
+    return (b'event: response.image_generation_call.partial_image\ndata: {"type":"response.image_generation_call'
+            b'.partial_image","partial_image_b64":"' + b"QUJD" * (mib * 2**18) + b'"}\n\n'
+            b'data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":4}}}\n\n')
 
-doc = (b'{"object":"response","data":[{"b64_json":"' + b"QUJD" * (int(7.5 * 2**18)) + b'"}],'
-       b'"usage":{"input_tokens":5,"output_tokens":7}}')
+
+def json_doc(mib: int) -> bytes:
+    return (b'{"object":"response","data":[{"b64_json":"' + b"QUJD" * (mib * 2**18) + b'"}],'
+            b'"usage":{"input_tokens":5,"output_tokens":7}}')
+
+
+def growth(make_meter, make_data) -> tuple[float, float, object]:
+    """Best of three times for 2 and 8 MiB in 4 KiB chunks, and the last meter: a ratio
+    holds on a loaded machine where a wall-clock bound would not. Linear is about 4x,
+    the old quadratic buffers 16x."""
+    times = {}
+    for mib in (2, 8):
+        data, best = make_data(mib), None
+        for _ in range(3):
+            meter = make_meter()
+            elapsed = feed_time(meter, data, 4096)
+            best = elapsed if best is None else min(best, elapsed)
+        times[mib] = best
+    return times[2], times[8], meter
+
+
+small, large, meter = growth(P.SseUsage, sse_line)
+print(f"     SseUsage: an SSE line in 4 KiB chunks: 2 MiB {small * 1000:.0f} ms, 8 MiB {large * 1000:.0f} ms")
+check("an SSE line is read in linear time: 4x the line takes under 8x the time (quadratic: 16x; a 6 MiB "
+      "line took 1.9-3.1 s)", large < 8 * small + 0.005 and meter.ended and meter.usage["output_tokens"] == 4)
+small, large, meter = growth(P.StreamUsage, json_doc)
+print(f"     StreamUsage: a JSON answer in 4 KiB chunks: 2 MiB {small * 1000:.0f} ms, 8 MiB {large * 1000:.0f} ms")
+check("a JSON answer is kept in linear time: 4x the answer takes under 8x the time (a 7.5 MiB answer took "
+      "0.6 s)", large < 8 * small + 0.005 and meter.usage is None)
 meter = P.StreamUsage()
-elapsed = feed_time(meter, doc, 4096)
-print(f"     StreamUsage: a 7.5 MiB JSON answer in 4 KiB chunks takes {elapsed * 1000:.0f} ms")
-check("a 7.5 MiB JSON answer in 4 KiB chunks is kept in linear time (under 0.1 s; quadratic took 0.6 s) "
-      "and its usage read", elapsed < 0.1 and meter.usage and meter.usage["output_tokens"] == 7)
+feed_time(meter, json_doc(7), 4096)
+check("and a 7 MiB answer's usage is read", meter.usage and meter.usage["output_tokens"] == 7)
 meter = P.StreamUsage()
 feed_time(meter, b"{" + b" " * P.SSE_LINE_MAX + b"}", 2**20)
 check("a JSON answer past SSE_LINE_MAX is dropped for usage", meter.doc is None and meter.usage is None)

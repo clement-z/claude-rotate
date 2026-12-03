@@ -5276,6 +5276,16 @@ JSON_OBJECT, JSON_ARRAY, JSON_NUMBER = JsonShape("object"), JsonShape("array"), 
 # digit limit.
 REQUEST_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
                                 parse_float=lambda _: JSON_NUMBER, parse_constant=invalid_json_constant)
+# Members of one object or elements of one array the shape scans walk in Python; a
+# legitimate request has a few dozen. Past this, a turn and a tuple each would cost more
+# than json.loads.
+JSON_MEMBERS_MAX = 4096
+
+
+class JsonTooWide(ValueError):
+    """An object or array with more than JSON_MEMBERS_MAX entries."""
+
+
 # NaN and Infinity too, as json.loads takes them: request_model only reads the model.
 LENIENT_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
                                 parse_float=lambda _: JSON_NUMBER, parse_constant=lambda _: JSON_NUMBER)
@@ -5289,13 +5299,25 @@ def request_model(request: Request, body: bytes) -> str | None:
     objects: the peak is the decoded text plus the largest value."""
     if not body or request.method != "POST":
         return None
+    wide = False
     try:
         text, bytewise = json_text(body)
         members, end = json_members(text, JSON_SPACE(text, 0).end(), LENIENT_JSON)
         if JSON_SPACE(text, end).end() != len(text):
             return None
+    except JsonTooWide:
+        wide = True  # handled below, once the traceback no longer holds the text
     except (ValueError, RecursionError):
         return None
+    if wide:
+        # A Python turn per member would cost more than json.loads, which keeps one
+        # entry per distinct key.
+        del text
+        try:
+            model = json.loads(body).get("model")
+        except (ValueError, RecursionError, AttributeError):
+            return None
+        return model if isinstance(model, str) else None
     model, start, end = next(((shape, start, end) for key, shape, start, end in reversed(members)
                               if key == "model"), (None, 0, 0))
     if bytewise and isinstance(model, str) and not model.isascii():
@@ -5348,6 +5370,8 @@ def json_members(text: str, idx: int, decoder=REQUEST_JSON) -> tuple[list[tuple[
         value, end = decoder.raw_decode(text, start)
         members.append((key, json_shape(key, value), start, end))
         del value
+        if len(members) > JSON_MEMBERS_MAX:
+            raise JsonTooWide(f"more than {JSON_MEMBERS_MAX} members in a JSON object")
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "}":
             return members, idx + 1
@@ -5358,7 +5382,7 @@ def json_members(text: str, idx: int, decoder=REQUEST_JSON) -> tuple[list[tuple[
 
 def json_object_starts(text: str, idx: int) -> list[int]:
     """Where the objects among the elements of the JSON array at text[idx] start."""
-    starts, idx = [], JSON_SPACE(text, idx + 1).end()
+    starts, idx, count = [], JSON_SPACE(text, idx + 1).end(), 0
     if text[idx:idx + 1] == "]":
         return starts
     while True:
@@ -5366,6 +5390,9 @@ def json_object_starts(text: str, idx: int) -> list[int]:
         if value is JSON_OBJECT:
             starts.append(idx)
         del value
+        count += 1
+        if count > JSON_MEMBERS_MAX:
+            raise JsonTooWide(f"more than {JSON_MEMBERS_MAX} elements in a JSON array")
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "]":
             return starts
@@ -5461,7 +5488,7 @@ def variant_slug_named(body: bytes, aliases) -> bool:
     """Whether a body that could not be parsed may name a variant; any Unicode escape
     counts, since it could spell one."""
     try:
-        text = body.decode(json.detect_encoding(body), "surrogatepass")
+        text, _ = json_text(body)
     except ValueError:
         return False
     return any(json.encoder.encode_basestring(slug) in text for slug in aliases) or b"\\u" in body
@@ -5502,6 +5529,9 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
         except RecursionError:
             if aliases and variant_slug_named(body, aliases):
                 raise HTTPException(status_code=413, detail="request JSON is nested too deeply to map its model")
+        except JsonTooWide:
+            if aliases and variant_slug_named(body, aliases):
+                raise HTTPException(status_code=413, detail="request JSON has too many members to map its model")
         except ValueError:
             pass
     return body, {"model": model if isinstance(model, str) and (not codex or not large) else None}
