@@ -751,7 +751,10 @@ service, such as a proxy, give the set a provider name of its own (for example
 `add-api-key` reads the key from a hidden prompt, stdin or `--token-file` (through
 the running gateway, the panel PIN code comes first, then the key); the same set
 and key name replaces it, a new name is appended. The panel's API keys card does
-the same and can place a key at any position. `access.json` holds only the ordered
+the same and can place a key at any position: pick a set, or New set with its name
+and provider (Anthropic, OpenAI, OpenRouter, or Other with a provider name and an
+OpenAI-compatible base URL). The URL field shows the fixed URL of a known provider
+and an existing set's provider and URL, read-only. `access.json` holds only the ordered
 names in `api_key_sets.SET.keys` and each device's `api_key_pins`. Key names are
 unique across sets, and sets for one provider path share an upstream. Each key is
 `/var/lib/claude-rotate/api-keys/api-key.KEY.token` (before migration
