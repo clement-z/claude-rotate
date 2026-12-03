@@ -89,6 +89,7 @@ class Element {
   close(){this.open=false}
 }
 const asked=[];  // every URL the panel fetched
+let hold=false, release=null;  // hold the next status answer until release(body)
 const store=new Map(), localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
 function load(width){
   const elements={}, timers=new Map();
@@ -100,6 +101,7 @@ function load(width){
   const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
     history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),
     fetch:async full=>{const url=full.split('?')[0]; asked.push(full);
+      if(url==='/rotate/status'&&hold){hold=false; return new Promise(r=>{release=body=>r({ok:true,json:async()=>body})})}
       return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}}}});
   vm.runInContext(script,context,{timeout:1000});
   return {elements,timers,context,run:code=>vm.runInContext(code,context)};
@@ -190,6 +192,13 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   assert.equal(month[0],p.context.dayHour(Math.ceil((now-30*D)/D)*D),'30 d table: daily rows from the range start');
   assert(month.length<week.length&&month.length>=30,'coarser rows for 30 d: '+month.length+' vs '+week.length);
   assert.equal(localStorage.getItem('claude-rotate.weekly-range'),'30 d');
+  // A status answer that arrives after a newer one is dropped.
+  hold=true;
+  const slow=p.timers.get(10000)();
+  p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}});
+  await tick();
+  release({...status,strategy:'stale'}); await slow;
+  assert.equal(p.run('ST.strategy'),'drain','a stale status answer does not replace a newer one');
   p.run('showTable=false');
   p=load(360);
   await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();

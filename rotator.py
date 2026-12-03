@@ -4392,10 +4392,14 @@ $('pin-save').onclick=async()=>{
     else $('pin-error').textContent=r.data.error??'error '+r.status;
   }catch(err){$('pin-error').textContent='request failed'}finally{$('pin-save').disabled=false}
 };
+let refreshSent=0, refreshShown=0;  // an answer older than the one on screen is dropped (it may hold another range)
 async function refresh(){
   updateQuotaRateAge();
+  const sent=++refreshSent;
   const [st, stats] = await Promise.all([
     panelFetch('/rotate/status'+daysQuery()).then(r=>r.json()), panelFetch('/rotate/stats').then(r=>r.json())]);
+  if(sent<refreshShown) return;
+  refreshShown=sent;
   const per=stats.periods||{}, wk=st.weekly||{}, accts=Object.entries(st.accounts||{}); ST=st;
   const active=st.active_by_family||{}, manual=st.manual_by_family||{};
   const canRotate=(name,a)=>eligible(a).some(f=>active[f]!==name);
