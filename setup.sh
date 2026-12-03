@@ -46,6 +46,10 @@ if [ ! -f config.json ]; then
 fi
 # Also protect configurations copied or restored with broader permissions.
 chmod 600 config.json
+# After the gateway's first live change from the panel, devices live in access.json
+# (next to state.json, here by default); config.json's copy is then ignored.
+devices_file=config.json
+if [ -f access.json ]; then devices_file=access.json; fi
 
 case "${1:-init}" in
 init)
@@ -56,13 +60,14 @@ init)
     ;;
 add-device)
     key="dev-${name}-$(openssl rand -hex 16)"
-    python3 - "$name" "$key" <<'EOF'
+    python3 - "$name" "$key" "$devices_file" <<'EOF'
 import json, sys
-cfg = json.load(open("config.json"))
+path = sys.argv[3]
+cfg = json.load(open(path))
 cfg.setdefault("devices", {})
 cfg["devices"] = {k: v for k, v in cfg["devices"].items() if "REPLACE-WITH" not in v}
 cfg["devices"][sys.argv[1]] = sys.argv[2]
-json.dump(cfg, open("config.json", "w"), indent=2)
+json.dump(cfg, open(path, "w"), indent=2)
 EOF
     url=$(python3 -c "import json; print(json.load(open('config.json')).get('public_url') or 'http://<this-host>:8484')")
     echo "device '$name' registered. On that machine set:"
@@ -74,12 +79,12 @@ onboard)
     #   ./setup.sh onboard <username> <device>
     # and paste the printed block back to them. Mints the key as
     # <username>-<device>, restarts the service so it's live immediately.
-    if python3 -c "import json,sys; sys.exit(0 if sys.argv[1] in json.load(open('config.json')).get('devices', {}) else 1)" "$name"; then
-        echo "error: device '$name' already exists — revoke it first (delete from config.json) or pick another name" >&2
+    if python3 -c "import json,sys; sys.exit(0 if sys.argv[1] in json.load(open(sys.argv[2])).get('devices', {}) else 1)" "$name" "$devices_file"; then
+        echo "error: device '$name' already exists — revoke it first (delete it from $devices_file) or pick another name" >&2
         exit 1
     fi
     "$0" add-device "$name" > /dev/null
-    key=$(python3 -c "import json,sys; print(json.load(open('config.json'))['devices'][sys.argv[1]])" "$name")
+    key=$(python3 -c "import json,sys; print(json.load(open(sys.argv[2]))['devices'][sys.argv[1]])" "$name" "$devices_file")
     url=$(python3 -c "import json; print(json.load(open('config.json')).get('public_url') or 'http://<this-host>:8484')")
     if command -v systemctl > /dev/null && systemctl is-active --quiet claude-rotate 2> /dev/null; then
         # non-root operators need sudo for the restart; -n so we fail into the

@@ -23,14 +23,18 @@ sudo claude-rotate-admin add-user maria-laptop
 sudo claude-rotate-admin add-user maria-laptop --providers anthropic,openai   # with Codex
 ```
 
-This registers device `maria-laptop` with a new key, restarts the service and
-prints the block to send back: the export lines, any provider base URLs and the
+This registers device `maria-laptop` with a new key (live at once through the
+running gateway after the panel PIN code, or with a restart otherwise) and prints
+the block to send back; the panel's **Add device** does the same: the export lines, any provider base URLs and the
 panel link, built from `public_url` (set it once with `set-url`). Send it over a
 private channel; the key is a bearer credential.
 
-Revoke with `sudo claude-rotate-admin remove-user maria-laptop`. It takes effect
-at once and restarts the gateway, which drops every device's open connections;
-clients reconnect and retry. The panel's device list and `status` show each
+Revoke with **Revoke** on the device in the panel, or `sudo claude-rotate-admin
+remove-user maria-laptop`. With the service running and a panel PIN code set,
+both take effect at the device's next request without a restart, and other
+devices keep their connections. Without a PIN code, or with `--offline`, the
+command restarts the gateway, which drops every device's open connections; clients
+reconnect and retry. The panel's device list and `status` show each
 device with its last-seen time.
 
 On a standalone checkout, `./setup.sh onboard maria laptop` does the same.

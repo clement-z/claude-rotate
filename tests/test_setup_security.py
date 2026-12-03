@@ -58,6 +58,20 @@ def main():
         assert run("onboard", "alice", "desktop").returncode != 0
         assert cfg_path.read_bytes() == before
         assert not (root / "outside.token").exists()
+
+        # Once the gateway keeps devices in access.json (its first live change), setup.sh edits that file.
+        access = root / "access.json"
+        doc = {"version": 1, "devices": {"panel-added": {"key": "dev-panel-added-0123", "providers": ["anthropic"]}},
+               "api_key_sets": {}}
+        access.write_text(json.dumps(doc))
+        access.chmod(0o600)
+        before = cfg_path.read_bytes()
+        added = run("onboard", "bob", "laptop")
+        assert added.returncode == 0, added.stderr
+        devices = json.loads(access.read_text())["devices"]
+        assert set(devices) == {"panel-added", "bob-laptop"} and cfg_path.read_bytes() == before
+        assert devices["bob-laptop"] in added.stdout and access.stat().st_mode & 0o777 == 0o600
+        assert run("onboard", "bob", "laptop").returncode != 0
         print("setup security checks passed")
 
 
