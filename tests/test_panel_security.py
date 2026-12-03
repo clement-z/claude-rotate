@@ -744,6 +744,13 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   sent=accessBodies().length;
   elements['key-add'].onclick();
   assert(elements['key-error'].textContent.includes('choose it in the Set list')&&accessBodies().length===sent,'a new set cannot take an existing name');
+  // An openrouter set stored with another URL (an EU endpoint) shows it in the table and the form.
+  status.api_key_sets.eu={provider:'openrouter',upstream:'https://eu.openrouter.ai/api',keys:['e1'],unavailable:[],rejected:[]};
+  await timers.get(10000)();
+  assert(elements['key-sets'].innerHTML.includes('<span class="sub">https://eu.openrouter.ai/api</span>'),'a stored URL other than the default is listed');
+  field('key-set').value='eu'; elements['key-set'].onchange();
+  assert(elements['key-provider'].value==='openrouter'&&elements['key-upstream'].value==='https://eu.openrouter.ai/api'&&elements['key-upstream'].disabled);
+  delete status.api_key_sets.eu;
   // Restart: hidden without a service manager; otherwise confirm, then wait until the gateway answers again.
   status.restart_available=false;
   await timers.get(10000)();

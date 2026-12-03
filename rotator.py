@@ -4633,7 +4633,7 @@ function renderAdmin(st,roster){
   $('restart').hidden=st.restart_available===false;
   if(st.restart_available===false)$('restart-state').textContent='Not available: no systemd or launchd would start the gateway again.';
   $('key-sets').innerHTML=sets.length?'<tr><th>Set</th><th class="l">Provider</th><th class="l">Keys, in order</th></tr>'
-    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream&&!(st.api_key_providers||{})[s.provider]?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
+    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream&&s.upstream!==(st.api_key_providers||{})[s.provider]?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
       +s.keys.map((k,i)=>`<span class="sub">${i+1}. ${esc(k)}${s.unavailable.includes(k)?' (unavailable)':s.rejected.includes(k)?' (rejected)':''} <button class="linkbtn" data-key-set="${esc(set)}" data-key="${esc(k)}" aria-label="Remove ${esc(k)} from ${esc(set)}">Remove</button></span>`).join('')+'</td></tr>').join('')
     :'<tr><td class="muted">No API key sets</td></tr>';
   KEY_ORIGINS=st.api_key_providers||{};

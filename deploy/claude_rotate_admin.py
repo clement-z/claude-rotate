@@ -2614,7 +2614,7 @@ def build_parser():
     p.add_argument("name", metavar="KEY")
     p.add_argument("--provider", help="provider path name for a new set")
     p.add_argument("--upstream", help="HTTP(S) base URL for a new set on an OpenAI-compatible provider; "
-                   "anthropic, openai and openrouter have a fixed one")
+                   "anthropic and openai have a fixed one, openrouter a default")
     p.add_argument("--token-file", help="read the key from this file instead of stdin")
     p.add_argument("--no-restart", action="store_true")
     p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")

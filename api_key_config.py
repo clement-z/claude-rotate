@@ -11,10 +11,12 @@ from urllib.parse import urlsplit
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 PROVIDER = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-# Providers with a fixed upstream. Their sets store no upstream; the origin given with or
-# without a trailing / or /v1 is accepted (and not stored by add_api_key).
+# Known providers' upstreams. A set on one stores none; that URL given with or without a
+# trailing / or /v1 is accepted and not stored. Anthropic and OpenAI take no other URL. An
+# openrouter set may store another (an EU endpoint, a proxy), as before this was a default.
 API_ORIGINS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com",
                "openrouter": "https://openrouter.ai/api"}
+FIXED_ORIGINS = {"anthropic", "openai"}
 RESERVED = {"v1", "api", "rotate", "docs", "redoc"}
 
 
@@ -56,25 +58,27 @@ def is_origin(provider: str, value) -> bool:
 def set_upstream(label: str, provider: str, upstream) -> str:
     """The upstream a set on this provider uses; raises ConfigError naming `label`."""
     origin = API_ORIGINS.get(provider)
-    if origin is not None:
-        if upstream is None or is_origin(provider, upstream):
-            return origin
+    if origin is not None and (upstream is None or is_origin(provider, upstream)):
+        return origin
+    if provider in FIXED_ORIGINS:
         raise ConfigError(f"{label}: {provider} always uses {origin}; leave the URL out, or give the set "
                           "a provider name of its own for another OpenAI-compatible endpoint")
     if upstream is None:
-        raise ConfigError(f"{label} needs an upstream URL: only {', '.join(API_ORIGINS)} have a fixed one")
+        raise ConfigError(f"{label} needs an upstream URL: only {', '.join(API_ORIGINS)} have a default one")
     if not valid_upstream(upstream):
         raise ConfigError(f"{label} needs an HTTP(S) upstream URL with a host and no credentials, query or fragment")
     return upstream.rstrip("/")
 
 
 def older_release_sets(sets: dict) -> dict:
-    """The sets as a release before the fixed OpenRouter upstream reads them: openrouter sets
+    """The sets as a release before the default OpenRouter upstream reads them: openrouter sets
     with their upstream, anthropic and openai sets without one."""
     older = {}
     for name, spec in sets.items():  # a malformed entry is left as it is, for the release to refuse
         if isinstance(spec, dict) and spec.get("provider") == "openrouter":
-            spec = {"provider": "openrouter", "upstream": API_ORIGINS["openrouter"], "keys": spec.get("keys")}
+            upstream = spec.get("upstream")
+            spec = {"provider": "openrouter", "keys": spec.get("keys"), "upstream": API_ORIGINS["openrouter"]
+                    if upstream is None or is_origin("openrouter", upstream) else upstream}
         elif isinstance(spec, dict) and spec.get("provider") in API_ORIGINS:
             spec = {field: value for field, value in spec.items() if field != "upstream"}
         older[name] = spec
@@ -452,11 +456,11 @@ def add_api_key(cfg: dict, body: dict) -> dict:
             raise ConfigError(f"{label}: the provider name must be 1-32 lowercase ASCII letters, digits, '_' or '-', "
                               f"starting with a letter or digit, and not one of {', '.join(sorted(RESERVED))}")
         url = set_upstream(label, provider, upstream)
-        spec = {"provider": provider, "keys": []} | ({} if provider in API_ORIGINS else {"upstream": upstream})
+        spec = {"provider": provider, "keys": []} | ({} if url == API_ORIGINS.get(provider) else {"upstream": upstream})
     else:
         url = set_upstream(label, spec["provider"], spec.get("upstream"))
         if (provider is not None and provider != spec["provider"]) or (
-                upstream is not None and not (upstream == spec.get("upstream") or is_origin(spec["provider"], upstream))):
+                upstream is not None and upstream != spec.get("upstream") and set_upstream(label, spec["provider"], upstream) != url):
             raise ConfigError(f"{label} exists with provider {spec['provider']} at {url}; the provider and URL of "
                               "an existing set are fixed")
     replacing = name in spec["keys"]

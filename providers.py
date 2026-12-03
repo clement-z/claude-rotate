@@ -32,7 +32,7 @@ from pathlib import Path
 
 import httpx
 
-from api_key_config import API_ORIGINS, token_name
+from api_key_config import ConfigError, set_upstream, token_name
 from oai_compat import claude_usage, merge_usage
 from pricing import openai_cache_writes, token_count
 
@@ -268,7 +268,10 @@ class APIKeySet:
     def __init__(self, name: str, spec: dict, tokens_dir: Path, skip=frozenset(), field="api_key_sets entry"):
         self.set_name, self.name = name, spec["provider"]
         self.prefix = "" if self.name == ANTHROPIC else "/" + self.name
-        self.upstream = API_ORIGINS.get(self.name, spec.get("upstream"))
+        try:
+            self.upstream = set_upstream(field, self.name, spec.get("upstream"))
+        except ConfigError as exc:
+            raise SystemExit(str(exc)) from None
         if not usable_origin(self.upstream):
             raise SystemExit(f"{field}: upstream is invalid")
         self.openrouter = httpx.URL(self.upstream).host in {"openrouter.ai", "eu.openrouter.ai"}

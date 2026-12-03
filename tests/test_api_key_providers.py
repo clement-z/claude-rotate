@@ -4,6 +4,8 @@ and a form an older release still reads.
   python3 tests/test_api_key_providers.py
 """
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,10 @@ def test_known_providers():
         spec = {"provider": provider, "keys": ["k"]} | ({"upstream": upstream} if upstream else {})
         check(f"a {provider} set loads with upstream {upstream}",
               refusal(K.key_sets, cfg_with({"s": spec})) is None, refusal(K.key_sets, cfg_with({"s": spec})))
+    for upstream in ("https://eu.openrouter.ai/api", "https://proxy.test/router/"):
+        spec = {"provider": "openrouter", "upstream": upstream, "keys": ["k"]}
+        check(f"an openrouter set stored with {upstream} still loads, as before the fixed URL",
+              refusal(K.key_sets, cfg_with({"s": spec})) is None, refusal(K.key_sets, cfg_with({"s": spec})))
     message = refusal(K.key_sets, cfg_with({"secret-name": {"provider": "openai", "upstream": "https://proxy.test/v1",
                                                             "keys": ["k"]}}))
     check("another URL for a known provider is refused with the fixed URL and the way out",
@@ -97,7 +103,9 @@ def test_add_api_key():
             ({"set": "Custom", "api_key": "x", "provider": "Bad Name", "upstream": "https://x.test"},
              ["API key set 'Custom'", "provider"]),
             ({"set": "router", "api_key": "x", "upstream": "https://eu.openrouter.ai/api"},
-             ["API key set 'router'", "https://openrouter.ai/api"]),
+             ["API key set 'router'", "https://openrouter.ai/api", "fixed"]),
+            ({"set": "Claude", "api_key": "x", "provider": "anthropic", "upstream": "https://proxy.test"},
+             ["API key set 'Claude'", "https://api.anthropic.com", "provider name"]),
             ({"set": "router", "api_key": "x", "provider": "openai"}, ["API key set 'router'", "openrouter"])):
         before = deepcopy(cfg)
         message = refusal(add_body, cfg, body)
@@ -109,6 +117,13 @@ def test_add_api_key():
     check("an openrouter set stored with its upstream keeps it and takes more keys",
           stored["api_key_sets"]["legacy"] == {"provider": "openrouter", "upstream": "https://openrouter.ai/api",
                                                "keys": ["a", "b"]} and result["upstream"] == "https://openrouter.ai/api")
+    eu = cfg_with({})
+    result = add(eu, set="eu", api_key="e", provider="openrouter", upstream="https://eu.openrouter.ai/api")
+    check("a new openrouter set given another URL, from the CLI, stores it as before",
+          eu["api_key_sets"]["eu"] == {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["e"]}
+          and result["upstream"] == "https://eu.openrouter.ai/api", result)
+    add(eu, set="eu", api_key="f", upstream="https://eu.openrouter.ai/api/")
+    check("and that URL again is no change of URL", eu["api_key_sets"]["eu"]["keys"] == ["e", "f"])
     result = add(cfg_with({}), set="lan", api_key="l", provider="lan", upstream="https://lan.test/v1/")
     check("a custom provider's set stores its URL", result["upstream"] == "https://lan.test/v1", result)
 
@@ -131,17 +146,21 @@ def test_older_release_form():
             "gpt": {"provider": "openai", "upstream": "https://api.openai.com/v1", "keys": ["b"]},
             "router": {"provider": "openrouter", "keys": ["c"]},
             "router-stored": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/v1", "keys": ["d"]},
-            "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]}}
+            "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]},
+            "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]}}
     before = deepcopy(sets)
     older = K.older_release_sets(sets)
-    check("the older form writes the origin for openrouter and drops it for the others",
+    check("the older form writes the default URL for an openrouter set without one or with it, keeps another, "
+          "and drops it for anthropic and openai",
           older == {"claude": {"provider": "anthropic", "keys": ["a"]},
                     "gpt": {"provider": "openai", "keys": ["b"]},
                     "router": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["c"]},
                     "router-stored": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["d"]},
-                    "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]}}
+                    "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]},
+                    "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]}}
           and sets == before, older)
-    check("this release reads the older form", refusal(K.key_sets, cfg_with(older)) is None)
+    paths = [{k: v for k, v in older.items() if k != "router-eu"}, {"router-eu": older["router-eu"]}]
+    check("this release reads the older form", all(refusal(K.key_sets, cfg_with(part)) is None for part in paths))
     check("a malformed entry passes through unchanged", K.older_release_sets({"x": ["junk"]}) == {"x": ["junk"]})
     old = old_module()
     if old is None:
@@ -149,12 +168,63 @@ def test_older_release_form():
         return
     check(f"{OLD_RELEASE}'s validator refuses an openrouter set without upstream",
           refusal(old.key_sets, cfg_with({"router": {"provider": "openrouter", "keys": ["c"]}})) is not None)
-    check(f"{OLD_RELEASE}'s validator reads the older form", refusal(old.key_sets, cfg_with(older)) is None,
-          refusal(old.key_sets, cfg_with(older)))
+    check(f"{OLD_RELEASE}'s validator reads the older form",
+          all(refusal(old.key_sets, cfg_with(part)) is None for part in paths), [refusal(old.key_sets, cfg_with(p)) for p in paths])
+
+
+ROUTE = r"""
+import asyncio, json, sys, httpx
+import rotator as R
+seen = []
+def answer(request):
+    seen.append(request)
+    return httpx.Response(200, json={"usage": {"input_tokens": 10, "output_tokens": 5, "cost": 0.25}})
+route = R.API_KEY_SETS["router"]
+route.client._mounts.clear()
+route.client._transport = httpx.MockTransport(answer)
+async def main():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy") as client:
+        response = await client.post("/openrouter/v1/chat/completions", json={"model": "m"},
+                                     headers={"authorization": "Bearer fake-desk-key"})
+    record = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+    print(json.dumps({"status": response.status_code, "url": str(seen[-1].url),
+                      "auth": seen[-1].headers["authorization"], "openrouter": route.openrouter,
+                      "billed": [record.get("billed_cost_usd"), record.get("billed_cost_source")]}))
+asyncio.run(main())
+"""
+
+
+def test_stored_openrouter_upstreams():
+    for upstream, url, billed in (
+            ("https://eu.openrouter.ai/api", "https://eu.openrouter.ai/api/v1/chat/completions", [0.25, "upstream"]),
+            ("https://proxy.test/router/", "https://proxy.test/router/v1/chat/completions", [None, None]),
+            (None, "https://openrouter.ai/api/v1/chat/completions", [0.25, "upstream"])):
+        base = Path(tempfile.mkdtemp())
+        (base / "tokens").mkdir()
+        (base / "tokens" / "sub.token").write_text("fake-subscription")
+        (base / "tokens" / "api-key.r1.token").write_text("fake-secret-r1")
+        (base / "tokens" / "api-key.r1.token").chmod(0o600)
+        spec = {"provider": "openrouter", "keys": ["r1"]} | ({"upstream": upstream} if upstream else {})
+        (base / "config.json").write_text(json.dumps({
+            "accounts": [{"name": "sub", "token_file": "tokens/sub.token"}],
+            "devices": {"desk": {"key": "fake-desk-key", "providers": ["openrouter"],
+                                 "api_key_pins": {"openrouter": "router"}}},
+            "api_key_sets": {"router": spec}}))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_ROTATE_")} | {
+            "CLAUDE_ROTATE_CONFIG": str(base / "config.json"), "CLAUDE_ROTATE_STATE": str(base / "state.json"),
+            "CLAUDE_ROTATE_AUDIT": str(base / "audit.jsonl")}
+        child = subprocess.run([sys.executable, "-c", ROUTE], cwd=ROOT, env=env, capture_output=True, text=True,
+                               timeout=60)
+        result = json.loads(child.stdout.splitlines()[-1]) if child.returncode == 0 else child.stderr[-2000:]
+        check(f"an openrouter set on {upstream or 'the default URL'} loads and routes there with Bearer auth, "
+              f"billed {billed}",
+              isinstance(result, dict) and result == {"status": 200, "url": url, "auth": "Bearer fake-secret-r1",
+                                                      "openrouter": billed[0] is not None, "billed": billed}, result)
 
 
 if __name__ == "__main__":
     test_known_providers()
     test_add_api_key()
     test_older_release_form()
+    test_stored_openrouter_upstreams()
     print(f"{PASS} API key provider checks passed")
