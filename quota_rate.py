@@ -56,7 +56,12 @@ FOLD_STEP_S = 600
 PROVIDER_SETTLE_S = 600  # an OpenAI reading's 5-minute bucket can still change until then
 HORIZON_DAYS = 366  # the cache keeps stretches this far back; the CLI asks for at most 365 days
 CACHE_NAME = "quota_rate_cache.json.gz"
-CACHE_VERSION = 1
+CACHE_VERSION = 1  # the cache file's layout
+# Bump PARSER_VERSION with any change that alters what a cache holds for the same audit and history:
+# which lines count and how (request_usage, the reading filter, intervals, sample matching, lateness),
+# the facts kept per stretch, or pricing's cost rules (api_cost, price_for). Caches made with another
+# number are rebuilt. Price table edits need no bump: the effective table is in the fingerprint.
+PARSER_VERSION = 1
 CACHE_MAX_BYTES = 256 * 1024 * 1024  # uncompressed
 FAMILY = 8  # per model family: requests, without tokens, without cost, cost, four token sums
 
@@ -1256,24 +1261,10 @@ class Sources:
     archive: Path | None = None
 
 
-CODE_DIGEST = []
-
-
-def code_digest():
-    """A digest of this module's and pricing's source, read once: the code this process runs, even
-    after a deploy replaced the files."""
-    if not CODE_DIGEST:
-        code = hashlib.sha256()
-        for module in (sys.modules[__name__], sys.modules[api_cost.__module__]):
-            code.update(Path(module.__file__).read_bytes())
-        CODE_DIGEST.append(code.hexdigest())
-    return CODE_DIGEST[0]
-
-
 def fingerprint(accounts, providers, prices, min_step=5):
-    """What a cache depends on besides the files it read: this module's and pricing's code, prices,
+    """What a cache depends on besides the files it read: PARSER_VERSION, the effective price table,
     the accounts and providers it follows and the step. Billing is applied when reporting."""
-    document = json.dumps({"version": CACHE_VERSION, "code": code_digest(), "prices": prices,
+    document = json.dumps({"version": CACHE_VERSION, "parser": PARSER_VERSION, "prices": prices,
                            "accounts": sorted(accounts), "providers": sorted(providers), "min_step": min_step,
                            "margin": MARGIN_S}, sort_keys=True)
     return hashlib.sha256(document.encode()).hexdigest()

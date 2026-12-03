@@ -171,6 +171,19 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     check("other prices rebuild the cache", rebuilt)
     cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
 
+    import importlib.util
+    edited = root / "edited" / "quota_rate.py"
+    edited.parent.mkdir()
+    edited.write_text((ROOT / "quota_rate.py").read_text() + "\n# a comment\n")
+    spec = importlib.util.spec_from_file_location("quota_rate_edited", edited)
+    copy_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(copy_module)
+    key = Q.fingerprint(ACCOUNTS, PROVIDERS, PRICES)
+    with patch.object(Q, "PARSER_VERSION", Q.PARSER_VERSION + 1):
+        bumped = Q.fingerprint(ACCOUNTS, PROVIDERS, PRICES)
+    check("an edit that keeps PARSER_VERSION keeps the cache; a bump or other prices rebuild it",
+          copy_module.fingerprint(ACCOUNTS, PROVIDERS, PRICES) == key != bumped
+          and Q.fingerprint(ACCOUNTS, PROVIDERS, PRICES | {"opus": [1, 1]}) != key)
     saved = root / Q.CACHE_NAME
     saved.write_bytes(cache.dumps())
     check("a saved cache loads when prices, accounts, providers and step match",

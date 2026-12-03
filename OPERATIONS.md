@@ -895,12 +895,16 @@ stay unfolded because a request is written when it completes, with the time its
 headers arrived; a line written over 2 hours after its time (a stream that long)
 is left out and counted (`audit.late` in `--json`). The first run builds the
 cache from the audit files and history of the last 366 days, as does the first
-run after a change of `prices_per_mtok`, of the accounts or OpenAI providers, or
-of the release's `quota_rate.py` or `pricing.py`; the panel shows Computing…
+run after a change of the effective price table (`prices_per_mtok` or the
+built-in one), of the accounts or OpenAI providers, or of `PARSER_VERSION` in
+`quota_rate.py`, which a release bumps when it changes what is read, folded or
+stored; the panel shows Computing…
 until it is done. A damaged or partly written cache file, a rotated audit file
 gone from among the ones read, or a live audit file replaced without a rotation
 also rebuilds it. Rotated files removed from the old end (`audit_keep_days`)
-keep the stretches read from them. Deleting the file is safe: the next run
+keep the stretches read from them, but a later rebuild cannot recover those, so
+with `audit_keep_days` set the history a report can reach shrinks to the
+retention after a rebuild. Deleting the file is safe: the next run
 rebuilds it. A failed save shows `quota_rate_cache` in `storage_errors`; the
 report still updates.
 
