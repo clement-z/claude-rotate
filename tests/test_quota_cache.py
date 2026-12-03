@@ -3,6 +3,7 @@ updates as from a fresh build, saved and loaded, and rebuilt when the audit file
 
 import gzip
 import json
+import math
 import os
 import random
 import stat
@@ -86,8 +87,13 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     REF.add_subscription_values(reference, {("claude", "a"): 100, ("openai", "work"): 200})
     new, old = keyed(report["series"]), keyed(reference)
     check("a scan gives the series of the computation it replaced, number for number",
-          new.keys() == old.keys() and all({k: new[key][k] for k in old[key]} == old[key] for key in old)
-          and report["audit"]["from"] == earliest)
+          new.keys() == old.keys() and report["audit"]["from"] == earliest
+          and all({k: new[key][k] for k in old[key] if k != "value_multiple"}
+                  == {k: v for k, v in old[key].items() if k != "value_multiple"} for key in old))
+    check("with one plan the median of per-stretch values is the old value of the median cost",
+          all((new[key]["value_multiple"] is None) == (old[key]["value_multiple"] is None) for key in old)
+          and all(math.isclose(new[key]["value_multiple"][k], v, rel_tol=1e-12) for key in old
+                  if old[key]["value_multiple"] for k, v in old[key]["value_multiple"].items() if v is not None))
     check("the synthetic data exercises priced, sampled, legacy, Fable-fit and OpenAI intervals",
           sum(row["cost_intervals"] for row in reference) > 300
           and old["claude", "b", "7d", None]["sampled_intervals"] > 5
@@ -229,5 +235,73 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         except Q.ScanStopped:
             stopped = True
         check("a stopped update leaves no half-updated cache behind", stopped and R.QUOTA_CACHE is None)
+
+# A plan change inside the window: gmail on Max, then Ultra (weight 2, $200) from 2026-09-20.
+with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
+    from pricing import load_billing
+    from quota_synth import iso
+    root = Path(scratch)
+    audit = root / "audit.jsonl"
+    max_week, ultra_week = NOW - 3.5 * DAY, NOW - 8 * 3600  # 2026-09-18 and 2026-09-21, UTC
+
+    def request(at, used, dollars, reset):
+        # claude-opus-5-5 output costs $20 per MTok
+        return {"ts": iso(at), "util_at": at - 1, "account": "gmail", "path": "/v1/messages", "method": "POST",
+                "model": "claude-opus-5-5", "usage": {"output_tokens": int(dollars * 50_000)},
+                "util": {"7d": used}, "ratelimit": {"unified-7d-reset": str(reset)}}
+
+    rows = [{"ts": iso(max_week - 3600), "account": "gmail", "path": "/v1/models", "method": "GET"}]
+    rows += [request(max_week + h * 3600, .1 * (h + 1), 10 * bool(h), NOW + 3 * DAY) for h in range(4)]
+    rows += [request(ultra_week + h * 3600, .1 * (h + 5), 15 * bool(h), NOW + 6 * DAY) for h in range(4)]
+    audit.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    plans, timelines, errors = load_billing(None, [{"name": "gmail", "billing": [
+        {"from": "2026-09-01", "plan": "max"}, {"from": "2026-09-20", "plan": "ultra", "renews": True}]}])
+    accounts = {"gmail", "plain"}
+    cache = Q.build(Q.Sources(audit, root / "none.json", root / "none.json"), accounts, set(), PRICES, NOW,
+                    horizon=NOW - 14 * DAY)
+    week = keyed(cache.report(NOW, billing=(plans, timelines))["series"])["claude", "gmail", "7d", None]
+    max_price, ultra_price = (Q.subscription_window_price(price, 10080) for price in (100, 200))
+    check("each stretch is valued against the plan in force at its end, and the multiple is their median",
+          not errors and week["intervals"] == 6 and week["plans"] == {"max": 3, "ultra": 3}
+          and week["plan"] == "ultra" and math.isclose(week["subscription_window_usd"], ultra_price)
+          and math.isclose(week["value_multiple"]["median"], (100 / max_price + 150 / ultra_price) / 2)
+          and math.isclose(week["value_multiple"]["q1"], 150 / ultra_price)
+          and math.isclose(week["value_multiple"]["q3"], 100 / max_price))
+    check("cost and tokens per point are in points of the current plan: a Max point is half an Ultra one",
+          week["usd_per_percent"] == {"median": 1.75, "q1": 1.5, "q3": 2.0}
+          and week["tokens_per_percent"]["output_tokens"] == 87_500
+          and week["remaining"]["usd"] == 20 * 1.75)
+    rows = [dict(row, account="plain") for row in rows]
+    audit.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    cache = Q.build(Q.Sources(audit, root / "none.json", root / "none.json"), accounts, set(), PRICES, NOW,
+                    horizon=NOW - 14 * DAY)
+    week = keyed(cache.report(NOW, billing=(plans, timelines))["series"])["claude", "plain", "7d", None]
+    check("an account without billing keeps unscaled figures and no value",
+          week["usd_per_percent"]["median"] == 1.25 and week["value_multiple"] is None and week["plans"] == {})
+
+    # The installed command, as root would run it: -I, release files only.
+    import shutil
+    import subprocess
+    release = root / "release"
+    (release / "deploy").mkdir(parents=True)
+    for name in ("deploy/claude_rotate_admin.py", "api_key_config.py", "pricing.py", "quota_rate.py", "statefile.py"):
+        shutil.copyfile(ROOT / name, release / name)
+    etc, logs, state = root / "etc/claude-rotate", root / "var/log/claude-rotate", root / "var/lib/claude-rotate"
+    for path in (etc, logs, state):
+        path.mkdir(parents=True)
+    (etc / "config.json").write_text(json.dumps({"accounts": [{"name": "gmail", "token_file": "gmail.token", "billing": [
+        {"from": "2026-09-01", "plan": "max"}, {"from": "2026-09-20", "plan": "ultra", "renews": True}]}],
+        "devices": {}}))
+    (logs / "audit.jsonl").write_text("".join(json.dumps(dict(row, account="gmail")) + "\n" for row in rows))
+
+    def admin(*args):
+        return subprocess.run([sys.executable, "-I", str(release / "deploy/claude_rotate_admin.py"), "quota-rate", *args],
+                              env=dict(os.environ, CLAUDE_ROTATE_PREFIX=str(root)), cwd=root,
+                              capture_output=True, text=True, timeout=60)
+
+    result = admin("--days", "365")
+    check("quota-rate names the plans a series' stretches were valued against",
+          result.returncode == 0 and "Plans: max (3 intervals), ultra (3 intervals); cost and tokens per point "
+          "in ultra points" in result.stdout)
 
 print(f"all {PASS} checks passed")

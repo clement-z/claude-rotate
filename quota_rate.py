@@ -1203,23 +1203,34 @@ def plan_lookup(billing, kind, name):
 
 
 def series_figures(stretches, sampled, recent, latest, families, now, general_week, plan, minutes):
-    """A series' figures: the median and quartiles of cost and tokens per point over its stretches,
-    the share of sampled stretches without gateway traffic, what is left and the Fable fit. Value
-    multiples use the plan in force now."""
+    """A series' figures. Each stretch is valued against the plan in force at its end (a plan change
+    inside a stretch counts from the stretch's end): its value multiple uses that plan's price, and its
+    cost and tokens per point are scaled by current weight / weight then, so they are in points of the
+    current plan."""
     current = plan(now) if plan else None
     window_price = subscription_window_price(current[1], minutes) if current else None
-    dollar_rates, token_rates, fit_rows = [], [], []
+    dollar_rates, values, token_rates, fit_rows = [], [], [], []
+    plans = defaultdict(int)
     for start, end, rise, facts in stretches if families is not None else ():
         if facts is None or not sum(facts[FAMILY * f] for f in families):
             continue
+        then = plan(end) if plan else None
+        scale = current[2] / then[2] if then and current[2] and then[2] else 1
         if not sum(facts[FAMILY * f + 1] for f in families):
-            token_rates.append(tuple(sum(facts[FAMILY * f + 4 + i] for f in families) / rise for i in range(4)))
+            token_rates.append(tuple(sum(facts[FAMILY * f + 4 + i] for f in families) / rise * scale
+                                     for i in range(4)))
         if not sum(facts[FAMILY * f + 2] for f in families):
             fable = facts[FAMILY + 3] if 1 in families else 0.0
             other = facts[3] if 0 in families else 0.0
-            dollar_rates.append((fable + other) / rise)
+            rate = (fable + other) / rise
+            dollar_rates.append(rate * scale)
+            if then:
+                plans[then[0]] += 1
+                value = subscription_value(rate, subscription_window_price(then[1], minutes))
+                if value is not None:
+                    values.append(value)
             if general_week:
-                fit_rows.append((fable, other, rise))
+                fit_rows.append((fable, other, rise / scale))
     dollars = spread(dollar_rates)
     tokens = dict(zip(TOKEN_FIELDS, map(median, zip(*token_rates)))) if token_rates else None
     sample_count = len(sampled)
@@ -1243,7 +1254,7 @@ def series_figures(stretches, sampled, recent, latest, families, now, general_we
                      "hours": hours, "reset_in_hours": reset_hours, "lasts_until_reset": lasts_until_reset,
                      "stale": stale, "exhausts_at": exhausts_at,
                      "pace_points_per_day": pace}
-    value = {k: subscription_value(v, window_price) for k, v in dollars.items()} if dollars else None
+    value = spread(values)
     result = {
         "latest": {"at": latest.at, "used_percent": latest.percent, "reset": latest.reset} if latest else None,
         "intervals": len(stretches), "cost_intervals": len(dollar_rates), "token_intervals": len(token_rates),
@@ -1251,8 +1262,8 @@ def series_figures(stretches, sampled, recent, latest, families, now, general_we
         "sampled_intervals": sample_count, "outside_intervals": outside,
         "outside_share": outside / sample_count if outside is not None else None,
         "usd_per_percent": dollars, "tokens_per_percent": tokens, "remaining": remaining,
-        "subscription_window_usd": window_price,
-        "value_multiple": value if value and value["median"] is not None else None,
+        "subscription_window_usd": window_price, "value_multiple": value,
+        "plan": current[0] if current else None, "plans": dict(plans),
     }
     if general_week:
         fit = fit_fable(fit_rows)

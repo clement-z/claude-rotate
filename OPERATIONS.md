@@ -914,6 +914,15 @@ dollar relative to other models. The panel's Quota rates card shows the same
 with default settings, computed in a worker thread after startup and every
 10 minutes.
 
+With `billing`, each stretch is valued against the plan in force at its end (a
+plan change inside a stretch counts from the stretch's end). Value is the median
+over stretches of each one's API-equivalent dollars per subscription dollar of
+its plan. Cost and tokens per point, dollars left and the Fable fit are in points
+of the current plan: a stretch on a plan of weight w counts current weight / w
+times, so after an upgrade from Max to Ultra a Max point counts as half an Ultra
+point. An OpenAI plan without a `weight` is not scaled. When a series' stretches
+span plans, the details list them.
+
 Caveats: usage outside the gateway raises readings too; unobserved resets skew
 estimates; whole-point readings, common on OpenAI, can leave too few intervals.
 OpenAI series use Responses and Chat Completions requests; that Sign in with

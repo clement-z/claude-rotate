@@ -2498,6 +2498,9 @@ def print_quota_rates(report):
             out("  Audit traffic cannot be attributed to this limit")
         share = row["outside_share"]
         out(f"  {row['intervals']} intervals, {row['cost_intervals']} priced, {row['token_intervals']} with token counts")
+        if len(row.get("plans") or {}) > 1:
+            out("  Plans: " + ", ".join(f"{diagnostic_text(name)} ({count} intervals)" for name, count in row["plans"].items())
+                + f"; cost and tokens per point in {diagnostic_text(row['plan'])} points")
         if share is not None:
             out(f"  Rise without gateway traffic: {row['outside_intervals']}/{row['sampled_intervals']} ({share:.0%})")
         else:
