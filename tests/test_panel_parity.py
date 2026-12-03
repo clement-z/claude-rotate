@@ -30,6 +30,9 @@ def main():
         assert text in main_html, "explanation kept: " + text
         assert text not in outside, "explanation left inline: " + text
     assert not re.search(r'<p class="muted[^"]*"(?! id="quota-rate-empty")', outside), "an explanatory paragraph is inline"
+    seg = re.search(r'<span class="seg" id="wk-range" role="group" aria-label="[^"]+">(.*?)</span>', main_html)
+    assert seg and re.findall(r'<button id="wk-r(\d+)" data-r="(\d+) d" aria-pressed="false">\2 d</button>', seg[1]) \
+        == [(d, d) for d in ("3", "7", "14", "30")], "the range switch is static, a labelled group of four toggle buttons"
     script = panel.split("<script>", 1)[1].split("</script>", 1)[0]
     assert "Weekly use: the share" not in script, "the billing explanation is not rendered under the tables"
     node = shutil.which("node")
@@ -163,8 +166,9 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   series.at(-1)[1]=status.weekly.projection[0][1]=lastA; codex.at(-1)[1]=lastO; quotaHistory.as_of+=1;
   await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
   // Range switch: 7 d by default on a wide chart, 3 d on a narrow one; a choice persists.
-  const range=()=>p.elements['wk-range'].innerHTML;
-  assert(['3 d','7 d','14 d','30 d'].every(r=>range().includes('data-r="'+r+'"'))&&/class="on"[^>]*>7 d</.test(range()),range());
+  const pressed=()=>[3,7,14,30].filter(d=>p.elements['wk-r'+d].className==='on'&&p.elements['wk-r'+d]['aria-pressed']==='true');
+  assert.deepEqual(pressed(),[7],'7 d pressed');
+  assert([3,14,30].every(d=>p.elements['wk-r'+d]['aria-pressed']==='false'));
   assert.equal(p.run('WK.x0'),now-7*D);
   p.run('showTable=true'); p.run('refreshWeekly()');
   const rows=()=>[...chart().matchAll(/<tr><td>([^<]*)<\/td>/g)].map(m=>m[1]);
@@ -172,6 +176,8 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   assert.equal(week[0],p.context.dayHour(Math.ceil((now-7*D)/(6*H))*6*H),'7 d table starts at the range, 6 h rows');
   p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}});
   assert.equal(p.run('WK.x0'),now-30*D,'30 d shows 30 days');
+  assert.deepEqual(pressed(),[30]);
+  assert.equal(p.elements['wk-range'].innerHTML,'','the buttons are toggled in place, so focus stays on them');
   const month=rows();
   assert.equal(month[0],p.context.dayHour(Math.ceil((now-30*D)/D)*D),'30 d table: daily rows from the range start');
   assert(month.length<week.length&&month.length>=30,'coarser rows for 30 d: '+month.length+' vs '+week.length);

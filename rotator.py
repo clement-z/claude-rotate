@@ -3794,7 +3794,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
 <section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart">i</button>
- <span class="seg" id="wk-range"></span><button class="linkbtn" id="tbl">Table</button></h2>
+ <span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
  <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
 <section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
@@ -4110,7 +4110,7 @@ function bandHeights(caps,room,min){
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
   const W=$('weekly').clientWidth||600, narrow=W<600, shown=range||(narrow?'3 d':'7 d'), days=RANGES[shown];
-  $('wk-range').innerHTML=Object.keys(RANGES).map(r=>`<button data-r="${r}" class="${r===shown?'on':''}" aria-pressed="${r===shown}">${r}</button>`).join('');
+  for(const [r,d] of Object.entries(RANGES)){const b=$('wk-r'+d); b.className=r===shown?'on':''; b.setAttribute('aria-pressed',String(r===shown))}
   let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
