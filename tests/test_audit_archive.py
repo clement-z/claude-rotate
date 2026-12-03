@@ -103,10 +103,11 @@ check("compression shrinks them", size < sum(p.stat().st_size for p in plain_dir
 
 # A scan by time opens only the files that reach into it: a damaged file before `since` is never read.
 old = sorted(packed_dir.glob("audit-*.jsonl.gz"))
-since = Q.stamp_time(old[1].name[6:28]) + 1
+since = (Q.stamp_time(old[1].name[6:28]) + Q.stamp_time(old[2].name[6:28])) / 2  # old[0] and old[1] end before it
+skipped = sum(len(gzip.decompress(f.read_bytes()).splitlines()) for f in old[:2])
 got, errors = reader(packed, since=since)
-check("a scan since a time stops after the first file that ends before it",
-      not errors and got[-1] > 0 and got == expected[:len(got)] and len(got) < 30)
+check("a scan since a time reads the files rotated after it and stops at the first rotated before it",
+      not errors and skipped >= 2 and got == expected[:30 - skipped])
 old[0].write_bytes(b"\x1f\x8b damaged")
 check("so a damaged file older than that is not read", reader(packed, since=since)[1] == [])
 got, errors = reader(packed)
@@ -118,6 +119,48 @@ with contextlib.redirect_stderr(stderr):
     no_errors = [json.loads(line)["n"] for line in Q.audit_log_lines(packed, {})]
 check("without an error list the reader warns on stderr", no_errors == got and old[0].name in stderr.getvalue())
 old[0].unlink()
+
+# A rebuild over more audit than ROLLUP_SYNC_BYTES runs after startup, in a thread, with the totals
+# marked rebuilding; what is written after startup is rolled up live and counted once.
+import asyncio  # noqa: E402
+bg_dir = base / "background"
+shutil.copytree(packed_dir, bg_dir)
+bg = bg_dir / "audit.jsonl"
+usage = bg_dir / "device_usage.json"
+before = len(reader(bg)[0])
+with patch.object(R, "AUDIT_PATH", bg), patch.object(R, "USAGE_PATH", usage), \
+        patch.object(R, "ROLLUP", copy.deepcopy(EMPTY_ROLLUP)), patch.object(R, "HISTORY", []), \
+        patch.object(R, "ROLLUP_SYNC_BYTES", 0), patch.object(R, "ROLLUP_BATCH", 4), patch.object(R, "ROLLUP_WARN_S", 0):
+    R.load_rollup(background=True)
+    requests = lambda: R.ROLLUP["total"]["device"].get("laptop", {}).get("requests", 0)  # noqa: E731
+    check("a large rebuild waits for startup and says so", R.ROLLUP_REBUILD is not None and requests() == 0
+          and R.usage_periods()["rebuilding"] is True)
+    late = row(99, NOW)
+    with bg.open("a") as f:
+        f.write(json.dumps(late) + "\n")
+    R.roll_up(late, late["ts"][:10])
+    R.save_rollup()
+    check("totals saved while rebuilding are marked", json.loads(usage.read_text())["rebuilding"] is True)
+
+    async def rebuild():
+        R.start_rollup_rebuild(asyncio.get_running_loop())
+        for _ in range(500):
+            if not R.ROLLUP.get("rebuilding"):
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        finished = asyncio.run(rebuild())
+    check("the thread adds every older record once, the live one is not counted twice",
+          finished and requests() == before + 1 and R.ROLLUP_REBUILD is None)
+    check("a long rebuild warns as it goes", "rebuilding device_usage.json from the audit logs for" in stderr.getvalue())
+    usage.write_text(json.dumps(dict(R.ROLLUP, rebuilding=True)))
+    R.ROLLUP = copy.deepcopy(EMPTY_ROLLUP)  # a fresh process
+    R.load_rollup()
+    check("totals saved by an interrupted rebuild are rebuilt again at the next start",
+          requests() == before + 1 and "rebuilding" not in R.ROLLUP)
 
 # A crash between the .gz rename and removing the plain file: both exist, readers count it once,
 # and the next start removes the plain one. A leftover temporary file is removed.

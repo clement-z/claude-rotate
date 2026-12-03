@@ -206,6 +206,12 @@ systemctl start claude-rotate.service
 
 State and config compatibility must be checked per release:
 
+- Before compressed history and audit logs: an older release ignores
+  `history/` in the state directory and `audit-*.jsonl.gz` in the log directory
+  (its charts end at 31 days and its quota-rate and rebuild read only
+  `audit.jsonl` and `audit.jsonl.N`). Nothing needs moving to roll back; the
+  newer release reads them again after an upgrade.
+
 - Before family routing and device pins: the upgrade migrates `state.json` one
   way. Copy `state.json` and `config.json` before it; to roll back, stop, restore
   both and switch `current`. The older release rejects `account_pin`.

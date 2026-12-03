@@ -347,9 +347,15 @@ the address bar and polls with headers, so a reload needs the original link.
 The 24 h figures come from the audit log, priced at read time. Longer periods
 come from `device_usage.json` (daily totals per device and model for 31 days,
 per account for 400 days, and all-time totals), updated with every request,
-saved every minute and priced when recorded. If the file is missing at startup,
-the gateway rebuilds it from the audit logs it still has and from
-`usage_history.json`, at current prices.
+saved every minute and priced when recorded. If the file is missing or unusable
+at startup, the gateway rebuilds it from the audit logs and from
+`usage_history.json`, at current prices. Up to about 32 MB of logs this happens
+before it starts; with more (a year of compressed logs can take minutes), it
+starts at once and rebuilds in a thread, the totals marked "rebuilding" on the
+panel and in `/rotate/stats` (`periods.rebuilding`), a warning in the journal
+every 5 minutes. A file saved during a rebuild is rebuilt again at the next
+start. The rebuild costs time and loses nothing the logs still hold, but do not
+delete the file to refresh prices or counts.
 
 ### JSON endpoints
 
@@ -904,8 +910,8 @@ releases (from their modification times, order kept) and compresses them. A
 failed compression keeps the plain file and shows `audit_compress` in
 `storage_errors`. Nothing is deleted unless `audit_keep_days` is set, which
 removes compressed files rotated before then. An 8 MiB file of typical records
-(about 490 bytes each) compresses to about 0.9 MiB; at 3 MB a day that is about
-120 MB a year. A damaged `.gz` is skipped with a warning by every reader: the
+(about 490 bytes each) compresses to about 0.93 MiB at gzip level 6; at 3 MB a
+day that is about 130 MB a year. A damaged `.gz` is skipped with a warning by every reader: the
 `quota-rate` scan, `ratelimits` (which scans the newest 32 MiB, uncompressed)
 and the rebuild of `device_usage.json`. Fields of note:
 
@@ -941,8 +947,9 @@ old host again.
 
 The rest of the state directory is rebuildable. `state.json` comes back from
 upstream answers, minus the events history. `device_usage.json` is rebuilt from
-the audit logs, losing all-time totals, billing-period use and the paid API
-ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` and
+the audit logs (in a thread when they are large; see [the panel](#the-panel)),
+losing all-time totals, billing-period use and the paid API ledger older than
+the oldest log. `usage_history.json`, `provider_quotas.json` and
 `provider_quota_history.json` only feed charts and meters. `history/`, the
 [history archive](#history-archive), holds the chart's history older than 31
 days and is not rebuildable: copy it if you want to keep that history. The

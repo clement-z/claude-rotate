@@ -26,6 +26,7 @@ MONTH_MINUTES = 365.25 / 12 * 24 * 60
 CLAUDE_WINDOW_MINUTES = {"5h": 300, "7d": 10080, "7d_oi": 10080}
 AUDIT_TAIL_BYTES = 32 * 1024 * 1024  # the scan of `ratelimits`; quota-rate scans by time
 AUDIT_TAIL_LINE_BYTES = 1024 * 1024
+AUDIT_GZ_READ_MAX = 256 * 1024 * 1024  # a compressed audit file is read into memory up to this
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 CLAUDE_PATHS = ("/v1/messages", "/v1/chat/completions")
 OPENAI_ENDPOINTS = ("v1/responses", "v1/chat/completions")
@@ -552,7 +553,9 @@ def audit_log_lines(audit_path, scan, stop=None, *, errors=None, since=None, max
                     break  # a numbered copy last written before `since`
                 if name.endswith(".gz"):
                     try:
-                        data = gzip.GzipFile(fileobj=stream).read()
+                        data = gzip.GzipFile(fileobj=stream).read(AUDIT_GZ_READ_MAX + 1)
+                        if len(data) > AUDIT_GZ_READ_MAX:
+                            raise OSError(f"over {AUDIT_GZ_READ_MAX >> 20} MiB uncompressed")
                     except (OSError, EOFError, zlib.error) as exc:
                         warning = f"{name} is damaged and was skipped ({type(exc).__name__})"
                         if errors is None:

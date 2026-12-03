@@ -101,6 +101,7 @@ async def lifespan(app):
     LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT = None, False, time.time()
     quota_stop = start_quota_rate_worker()
     start_audit_compression()  # finishes a compression a stop interrupted
+    rebuild_stop = start_rollup_rebuild(asyncio.get_running_loop())
     refresh = asyncio.create_task(refresh_loop())
     refresh.add_done_callback(refresh_done)
     tasks = [refresh, asyncio.create_task(providers.maintain_loop(PROVIDERS))]
@@ -110,6 +111,7 @@ async def lifespan(app):
         yield
     finally:
         quota_stop.set()
+        rebuild_stop.set()
         tasks.extend(_CONFIRM_TASKS.values())
         for task in tasks:
             task.cancel()
@@ -762,7 +764,7 @@ def rotated_audit_path(at: float) -> tuple:
     """A free rotation name for time `at` (moved on by microseconds if taken), and its time."""
     stem, suffix, _ = quota_rate.audit_name(AUDIT_PATH.name)
     micros = int(at * 1e6)
-    while True:  # distinct, and after any earlier rotation
+    while True:  # a name no plain or compressed file has yet
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(micros // 1_000_000)) + f".{micros % 1_000_000:06d}Z"
         path = AUDIT_PATH.with_name(f"{stem}-{stamp}{suffix}")
         if not path.exists() and not path.with_name(path.name + ".gz").exists():
@@ -830,7 +832,8 @@ def maintain_audit_files(now: float) -> None:
         try:
             with path.open("rb") as source, os.fdopen(
                     os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
-                with gzip.GzipFile(filename=name, mode="wb", fileobj=out, mtime=int(quota_rate.stamp_time(m[1]))) as z:
+                with gzip.GzipFile(filename=name, mode="wb", fileobj=out, compresslevel=6,
+                                   mtime=int(quota_rate.stamp_time(m[1]))) as z:
                     shutil.copyfileobj(source, z, 1024 * 1024)
                 out.flush()
                 os.fsync(out.fileno())
@@ -3892,16 +3895,25 @@ def ledger_sample(prev: dict | None, cur: dict) -> None:
     ROLLUP_DIRTY = True
 
 
-def load_rollup() -> None:
-    """Load the totals; without a usable file, rebuild them once from the audit
-    log and its rotated copies, oldest first, and the ledger's quota from the usage
-    history. An older file gets only its missing ledgers rebuilt."""
-    global ROLLUP, ROLLUP_DIRTY
+ROLLUP_REBUILD: dict | None = None  # a rebuild from the audit logs not yet run, from load_rollup
+ROLLUP_BATCH = 2000  # records parsed in the rebuild thread per step on the event loop
+ROLLUP_WARN_S = 300
+ROLLUP_SYNC_BYTES = 32 * 1024 * 1024  # less audit than this (uncompressed, about) is rebuilt before startup
+
+
+def load_rollup(background: bool = False) -> None:
+    """Load the totals; without a usable file, rebuild them from the audit log and its rotated
+    copies, oldest first, and the ledger's quota from the usage history. An older file gets only its
+    missing ledgers rebuilt. With `background` the audit part waits for start_rollup_rebuild (a
+    thread after startup, which can take minutes with a year of logs) and the totals say
+    "rebuilding" meanwhile; a file saved while rebuilding is rebuilt again at the next start."""
+    global ROLLUP, ROLLUP_DIRTY, ROLLUP_REBUILD
     ledger_only = provider_only = api_keys_only = separate = False
     rebuild_api_keys = True
     try:
         loaded = json.loads(USAGE_PATH.read_text())
-        if isinstance(loaded, dict) and {"days", "total", "since"} <= loaded.keys():
+        if (isinstance(loaded, dict) and {"days", "total", "since"} <= loaded.keys()
+                and not loaded.get("rebuilding")):
             ROLLUP = loaded
             provider_only = "quota" in loaded
             rebuild_api_keys = "api_keys" not in loaded
@@ -3922,38 +3934,144 @@ def load_rollup() -> None:
     ROLLUP.setdefault("providers", {})
     ROLLUP.setdefault("api_keys", {})
     ROLLUP_DIRTY = True
+    if not provider_only:
+        for prev, cur in zip([None] + HISTORY, HISTORY):
+            ledger_sample(prev, cur)
+    plan = {"sources": rollup_sources(), "flags": (ledger_only, provider_only, api_keys_only, separate, rebuild_api_keys)}
+    if background and audit_bytes(plan["sources"]) > ROLLUP_SYNC_BYTES:
+        ROLLUP["rebuilding"] = True
+        ROLLUP_REBUILD = plan
+    else:
+        rebuild_rollup(plan, apply_rollup_batch)
+
+
+def rollup_sources() -> list:
+    """The audit files as they are now, oldest first. The live file and numbered copies (which the
+    compression thread renames) are opened now, the live one read only to its current end: what is
+    written later is rolled up as it comes. Dated files are opened when read (as .gz if compressed
+    meanwhile)."""
     try:
         rotated = quota_rate.rotated_audit_files(AUDIT_PATH.name, os.listdir(AUDIT_PATH.parent))
     except OSError:
         rotated = []
-    for path in [AUDIT_PATH.parent / name for name, _ in reversed(rotated)] + [AUDIT_PATH]:
+    sources = []
+    for name, at in reversed(rotated):
+        path = AUDIT_PATH.parent / name
+        if at is not None:
+            sources.append((path, None, None))
+            continue
         try:
-            if not path.exists() and path != AUDIT_PATH and path.suffix != ".gz":
-                path = path.with_name(path.name + ".gz")  # compressed since the listing
-            with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as f:
+            sources.append((path, path.open("rb"), None))
+        except OSError:
+            continue
+    try:
+        live = AUDIT_PATH.open("rb")
+        sources.append((AUDIT_PATH, live, os.fstat(live.fileno()).st_size))
+    except OSError:
+        pass
+    return sources
+
+
+def audit_bytes(sources: list) -> int:
+    """About how many bytes the rebuild parses: a compressed file counts ten times its size."""
+    total = 0
+    for path, f, end in sources:
+        try:
+            size = end if end is not None else os.fstat(f.fileno()).st_size if f else path.stat().st_size
+        except OSError:
+            continue
+        total += size * (10 if path.suffix == ".gz" else 1)
+    return total
+
+
+def rebuild_rollup(plan: dict, apply, stop: threading.Event | None = None) -> None:
+    """Read the planned audit files and pass their records to `apply` in batches."""
+    flags, started, warned = plan["flags"], time.monotonic(), 0
+    batch = []
+    for path, f, end in plan["sources"]:
+        if stop is not None and stop.is_set():
+            break
+        try:
+            if f is None:
+                try:
+                    f = gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")
+                except FileNotFoundError:
+                    if path.suffix == ".gz":
+                        raise
+                    path = path.with_name(path.name + ".gz")  # compressed since the listing
+                    f = gzip.open(path, "rb")
+            with f:
+                read = 0
                 for line in f:
+                    read += len(line)
+                    if end is not None and read > end:
+                        break  # written after startup: rolled up live
                     try:
                         rec = json.loads(line)
                     except ValueError:
                         continue
                     if isinstance(rec, dict) and isinstance(rec.get("ts"), str) and "admin" not in rec:
-                        if "api_key_set" in rec:
-                            if rebuild_api_keys:
-                                roll_up(rec, rec["ts"][:10])
-                            if separate:
-                                separate_api_key(rec, rec["ts"][:10])
-                        elif not api_keys_only:
-                            roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+                        batch.append(rec)
+                    if len(batch) >= ROLLUP_BATCH:
+                        apply(batch, flags)
+                        batch = []
+                        if stop is not None and stop.is_set():
+                            break
+                        if time.monotonic() - started > warned + ROLLUP_WARN_S:
+                            warned += ROLLUP_WARN_S
+                            print(f"warning: rebuilding {USAGE_PATH.name} from the audit logs for {warned} s; "
+                                  f"reading {path.name}", file=sys.stderr)
         except FileNotFoundError:
             continue
         except (OSError, EOFError, zlib.error) as exc:  # the records before the damage are counted once
             print(f"warning: {path.name} is damaged; the rest of it was skipped ({type(exc).__name__})", file=sys.stderr)
-    if not provider_only:
-        for prev, cur in zip([None] + HISTORY, HISTORY):
-            ledger_sample(prev, cur)
+    if batch:
+        apply(batch, flags)
 
 
-load_rollup()
+def apply_rollup_batch(batch: list, flags: tuple) -> None:
+    ledger_only, provider_only, api_keys_only, separate, rebuild_api_keys = flags
+    for rec in batch:
+        if "api_key_set" in rec:
+            if rebuild_api_keys:
+                roll_up(rec, rec["ts"][:10])
+            if separate:
+                separate_api_key(rec, rec["ts"][:10])
+        elif not api_keys_only:
+            roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+
+
+def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
+    """Run a planned rebuild in a thread; the records are added on the event loop, a batch at a
+    time, so live requests and the rebuild never touch the totals at once."""
+    global ROLLUP_REBUILD
+    stop, plan, ROLLUP_REBUILD = threading.Event(), ROLLUP_REBUILD, None
+    if plan is None:
+        return stop
+
+    async def add(batch, flags):
+        apply_rollup_batch(batch, flags)
+
+    def finish():
+        global ROLLUP_DIRTY
+        ROLLUP.pop("rebuilding", None)
+        ROLLUP_DIRTY = True
+
+    def run():
+        try:
+            rebuild_rollup(plan, lambda batch, flags: asyncio.run_coroutine_threadsafe(
+                add(batch, flags), loop).result(), stop)
+        except Exception as exc:  # loop closed at shutdown, or a bug: the next start rebuilds again
+            print(f"warning: rebuilding {USAGE_PATH.name} stopped ({type(exc).__name__})", file=sys.stderr)
+            return
+        if not stop.is_set():
+            loop.call_soon_threadsafe(finish)
+
+    threading.Thread(target=run, name="rollup-rebuild", daemon=True).start()
+    return stop
+
+
+load_rollup(background=True)
 
 
 def save_rollup() -> None:
@@ -3996,7 +4114,7 @@ def usage_periods() -> dict:
     trend = {dev: [round(ROLLUP["days"].get(d, {}).get("device", {}).get(dev, {}).get("cost_usd", 0), 2)
                    for d in days] for dev in ROLLUP["total"]["device"]}
     return {"since": ROLLUP["since"], "7d": total(days[-7:]), "30d": total(days),
-            "all": ROLLUP["total"], "trend": trend}
+            "all": ROLLUP["total"], "trend": trend, "rebuilding": bool(ROLLUP.get("rebuilding"))}
 
 
 def api_key_periods() -> dict:
@@ -5104,7 +5222,7 @@ async function refresh(){
   refreshApiKeyCosts(stats.api_keys||{});
   // devices: configured ones, then removed ones that still have history
   const roster=stats.devices||{}, gone=Object.keys((per.all||{}).device||{}).filter(n=>!(n in roster)&&n!=='?');
-  let dh=`<tr><th>Device</th><th class="l">Status</th><th class="l">Last model</th><th>24 h</th><th>7 d</th><th>30 d</th><th>All time${per.since?' <span class="muted">since '+esc(per.since)+'</span>':''}</th><th>30-day trend</th></tr>`;
+  let dh=`<tr><th>Device</th><th class="l">Status</th><th class="l">Last model</th><th>24 h</th><th>7 d</th><th>30 d</th><th>All time${per.since?' <span class="muted">since '+esc(per.since)+'</span>':''}${per.rebuilding?' <span class="muted">(rebuilding from the audit log)</span>':''}</th><th>30-day trend</th></tr>`;
   for(const name of Object.keys(roster).concat(gone)){const d=roster[name], removed=!d;
     const status=removed?'removed':d.online?'<span class="dot" style="background:var(--good)"></span>online':'<span class="dot" style="background:var(--muted)"></span>idle';
     const pins=st.device_pins||{}, pin=d&&Object.hasOwn(pins,name)?pins[name]:null;
