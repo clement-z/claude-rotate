@@ -1248,9 +1248,9 @@ async def main():
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
           and OAI.images.path == CX_PATH)
-    check("default limits: 32 MiB image bodies, 256 MiB in flight, 2 image requests at once, 8 waiting",
+    check("default limits: 32 MiB image bodies, 64 MiB in flight, 2 image requests at once, 8 waiting",
           (R.MAX_IMAGE_REQUEST_BYTES, R.MAX_IMAGE_BYTES_IN_FLIGHT, R.MAX_CONCURRENT_IMAGES, R.IMAGE_LINE_MAX)
-          == (32 << 20, 256 << 20, 2, 8))
+          == (32 << 20, 64 << 20, 2, 8))
 
     # 1. Routing
     for endpoint in ("generations", "edits"):

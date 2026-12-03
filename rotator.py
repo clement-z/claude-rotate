@@ -281,9 +281,12 @@ MAX_CONCURRENT_REQUESTS = resource_limit("max_concurrent_requests", 0, allow_zer
 # Under a provider with "images": true, request bodies may reach max_image_request_bytes:
 # an edit carries reference images, and every request after a generation carries the
 # image back to the model. Bodies above max_request_bytes share max_image_bytes_in_flight,
-# since each stays in memory until its answer ends.
+# since each stays in memory until its answer ends. A large body costs 3-4 times its size
+# while it is read, parsed and sent, so the default admits two of the largest at once:
+# with MemoryHigh=512M, 256 MiB let four to six image agents stall the event loop
+# (tests/load_images.py).
 MAX_IMAGE_REQUEST_BYTES = resource_limit("max_image_request_bytes", 32 * 1024 * 1024)
-MAX_IMAGE_BYTES_IN_FLIGHT = resource_limit("max_image_bytes_in_flight", 256 * 1024 * 1024)
+MAX_IMAGE_BYTES_IN_FLIGHT = resource_limit("max_image_bytes_in_flight", 64 * 1024 * 1024)
 MAX_CONCURRENT_IMAGES = resource_limit("max_concurrent_images", 2)
 IMAGE_LINE_MAX = 8  # image requests that may wait for one of those slots
 AUDIT_CACHE_RECORDS = resource_limit("audit_cache_records", 100_000)

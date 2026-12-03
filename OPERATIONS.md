@@ -82,7 +82,7 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `alerts` | see below | `device_tokens_per_hour` (5000000) and `util_warn` (0.8) for panel alerts, `missing_quota_headers_after` (5), `runway_low_minutes` (60), `reset_reminders` (`[1440, 120, 30, 10]`), `webhook`. See [Alerts](#alerts). |
 | `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
 | `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
-| `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 256 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
+| `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 64 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
 | `audit_max_bytes`, `audit_backups` | 16 MiB, 4 | Audit log rotation; `audit_max_bytes` is at least 4096. |
 | `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
 

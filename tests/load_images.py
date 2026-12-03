@@ -7,7 +7,8 @@ the image, response.completed with the whole response and its usage), then a
 non-streamed /v1/images/generations answer just under max_response_bytes, alternating
 between a provider with "images": true (relayed from the ChatGPT backend) and one
 without (buffered by the gateway). Each request carries the client's earlier images
-as input_image data URLs, so bodies grow until --max-body-mib, then start over.
+as input_image data URLs, so bodies grow until --max-body-mib, then start over. A
+503 is sent again after its Retry-After, as Codex retries.
 Optional --claude clients send large streamed /v1/messages requests.
 
 The gateway runs deploy/systemd_runner.py with the Debian unit's environment, pinned
@@ -307,6 +308,17 @@ def responses_body(images: list[str], stream=True) -> bytes:
                        "stream": stream, "store": False}).encode()
 
 
+async def retry_wait(response, stop) -> bool:
+    """After a 503, wait its Retry-After (as Codex backs off) and say to send again."""
+    if response is None or response.status_code != 503:
+        return False
+    try:
+        await asyncio.wait_for(stop.wait(), float(response.headers.get("retry-after", "5")))
+    except asyncio.TimeoutError:
+        pass
+    return not stop.is_set()
+
+
 async def codex_client(n, client, base, args, stats, stop):
     images, image, turn = [], b64(args.image_mib), 0
     headers = {"authorization": f"Bearer {DESK}", "content-type": "application/json"}
@@ -314,7 +326,7 @@ async def codex_client(n, client, base, args, stats, stop):
         if (len(images) + 1) * args.image_mib > args.max_body_mib:  # image_mib is base64 already
             images = []  # a new session
         body = responses_body(images)
-        started = time.monotonic()
+        started, r = time.monotonic(), None
         try:
             async with client.stream("POST", f"{base}/openai/v1/responses", content=body, headers=headers) as r:
                 done = False
@@ -326,15 +338,20 @@ async def codex_client(n, client, base, args, stats, stop):
         except Exception as exc:
             stats.errors[f"responses {type(exc).__name__}"] += 1
         stats.bytes_out += len(body)
+        if await retry_wait(r, stop):
+            continue  # the same turn again
         provider = "openai" if turn % 2 == 0 else "plain"
-        started = time.monotonic()
-        try:
-            r = await client.post(f"{base}/{provider}/v1/images/generations", headers=headers,
-                                  content=json.dumps({"model": "gpt-image-1", "prompt": "a fox", "n": 1}))
-            stats.bytes_in += len(r.content)
-            stats.add(f"images/{provider}", r.status_code, time.monotonic() - started)
-        except Exception as exc:
-            stats.errors[f"images/{provider} {type(exc).__name__}"] += 1
+        while not stop.is_set():
+            started, r = time.monotonic(), None
+            try:
+                r = await client.post(f"{base}/{provider}/v1/images/generations", headers=headers,
+                                      content=json.dumps({"model": "gpt-image-1", "prompt": "a fox", "n": 1}))
+                stats.bytes_in += len(r.content)
+                stats.add(f"images/{provider}", r.status_code, time.monotonic() - started)
+            except Exception as exc:
+                stats.errors[f"images/{provider} {type(exc).__name__}"] += 1
+            if not await retry_wait(r, stop):
+                break
         images.append(image)
         turn += 1
 
@@ -348,6 +365,7 @@ async def claude_client(n, client, base, args, stats, stop):
                "anthropic-beta": "oauth-2025-04-20"}
     while not stop.is_set():
         started = time.monotonic()
+        r = None
         try:
             async with client.stream("POST", f"{base}/v1/messages", content=body, headers=headers) as r:
                 async for chunk in r.aiter_bytes():
@@ -356,6 +374,7 @@ async def claude_client(n, client, base, args, stats, stop):
         except Exception as exc:
             stats.errors[f"claude {type(exc).__name__}"] += 1
         stats.bytes_out += len(body)
+        await retry_wait(r, stop)
 
 
 async def probe(client, base, samples, stop, current):
