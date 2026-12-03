@@ -120,6 +120,35 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   const pathYs=cls=>[...svg().matchAll(new RegExp('class="'+cls+'" d="([^"]+)"','g'))].flatMap(m=>[...m[1].matchAll(/,(-?[\d.]+)/g)].map(n=>+n[1]));
   for(const [k,b] of [['anthropic',a],['openai',o]])
     assert([...pathYs('line '+k),...pathYs('proj '+k)].every(y=>y>=b.top-0.1&&y<=b.bottom+0.1),k+' drawn inside its band');
+  // The 24 px floor: a fixed point, and everything scaled down when even the floors do not fit.
+  const bh=(caps,room)=>p.context.bandHeights(caps,room,24);
+  assert.deepEqual(bh([400,90],270).map(Math.round),[220,50]);
+  const tiny=bh([5,5,400],200);  // 2.4 px each at first; the floor raises both and the rest shrinks once
+  assert(tiny[0]===24&&tiny[1]===24&&Math.abs(tiny[2]-152)<1e-9,''+tiny);
+  const chain=bh([1,32,200],180);  // 0.8 and 24.7 px; flooring the first leaves the second 21.5 px, so it needs a second pass
+  assert(chain[0]===24&&chain[1]===24&&Math.abs(chain[2]-132)<1e-9,'every band reaches the floor: '+chain);
+  assert.deepEqual(bh([1,1,1,1,1,1,9],100),Array(7).fill(100/7),'bands that cannot all get the floor share the room equally');
+  const bandsOf=()=>[...svg().matchAll(/<line class="(limit|base) (\w+)" x1="[\d.]+" x2="[\d.]+" y1="([\d.]+)"/g)].map(m=>[m[1],+m[3]]);
+  const plotChecks=label=>{
+    const H=+svg().match(/height="(\d+)"/)[1], ys=bandsOf();
+    const limits=ys.filter(([k])=>k==='limit').map(([,y])=>y), bases=ys.filter(([k])=>k==='base').map(([,y])=>y);
+    assert(limits.length===bases.length&&limits.every((y,i)=>y<bases[i]&&y>=24-0.1&&bases[i]<=H-26+0.1),label+': bands inside the plot '+ys);
+    const spans=limits.map((y,i)=>[y,bases[i]]).sort((a,b)=>a[0]-b[0]);
+    assert(spans.every((b,i)=>!i||b[0]>=spans[i-1][1]),label+': bands do not overlap');
+    const t=[...svg().matchAll(/<text x="[\d.]+" y="([\d.]+)" text-anchor="end">\d+%<\/text>/g)].map(m=>+m[1]).sort((a,b)=>a-b);
+    assert(t.every((y,i)=>!i||y-t[i-1]>=12),label+': tick labels do not overlap '+t)};
+  status.providers.openai.weight=0.05;
+  await p.timers.get(10000)();
+  const small=band('openai');
+  assert(Math.abs(small.h-24)<0.1,'a 0.05 provider gets the 24 px floor: '+small.h);
+  plotChecks('weight 0.05');
+  status.providers.openai.weight=0.9;
+  const extra=['b','c','d','e','f'];
+  for(const k of extra){status.providers['openai-'+k]={kind:'openai-siwc',state:'ok',weight:1,quotas:{}};
+    quotaHistory.providers['openai-'+k]=quotaHistory.providers.openai}
+  for(const w of [1100,360]){p.elements.weekly.clientWidth=w; await p.timers.get(10000)(); plotChecks('7 bands at '+w)}
+  for(const k of extra){delete status.providers['openai-'+k]; delete quotaHistory.providers['openai-'+k]}
+  p.elements.weekly.clientWidth=1100; await p.timers.get(10000)();
   // Range switch: 7 d by default on a wide chart, 3 d on a narrow one; a choice persists.
   const range=()=>p.elements['wk-range'].innerHTML;
   assert(['3 d','7 d','14 d','30 d'].every(r=>range().includes('data-r="'+r+'"'))&&/class="on"[^>]*>7 d</.test(range()),range());

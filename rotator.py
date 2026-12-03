@@ -4096,6 +4096,17 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
   return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
+// Band heights in px for capacities `caps` sharing `room`: proportional, none under `min`. Each band raised to
+// the floor shrinks the others, which can push another under it, so repeat until none is. If the floors alone
+// fill the room every band gets an equal share.
+function bandHeights(caps,room,min){
+  if(min*caps.length>=room) return caps.map(()=>room/caps.length);
+  const floored=new Set();
+  for(;;){
+    const free=caps.reduce((a,c,i)=>floored.has(i)?a:a+c,0), left=room-min*floored.size;
+    const h=caps.map((c,i)=>floored.has(i)?min:left*c/free), under=h.flatMap((x,i)=>x<min&&!floored.has(i)?[i]:[]);
+    if(!under.length) return h;
+    under.forEach(i=>floored.add(i))}}
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
   const W=$('weekly').clientWidth||600, narrow=W<600, shown=range||(narrow?'3 d':'7 d'), days=RANGES[shown];
@@ -4111,10 +4122,11 @@ function weekly(){
   const x0=now-days*D, x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
   // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
   // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
-  const stack=lines.filter(l=>l.key==='openai').concat(anth||[]), room=Hh-T-B-SEP*(stack.length-1);
-  const total=stack.reduce((a,l)=>a+l.cap,0), small=stack.filter(l=>room*l.cap/total<24), rest=total-small.reduce((a,l)=>a+l.cap,0);
-  let bottom=Hh-B;  // shortcut: a band under 24 px gets 24 px and the rest share what is left; enough for the weights in use
-  for(const l of stack){l.h=small.includes(l)?24:(room-24*small.length)*l.cap/rest; l.bottom=bottom; l.top=bottom-l.h; bottom=l.top-SEP}
+  // Too many bands for 24 px each and the gaps: floors and gaps shrink together.
+  const stack=lines.filter(l=>l.key==='openai').concat(anth||[]), n=stack.length;
+  const k=Math.min(1,(Hh-T-B)/(24*n+SEP*(n-1))), sep=SEP*k, heights=bandHeights(stack.map(l=>l.cap),Hh-T-B-sep*(n-1),24*k);
+  let bottom=Hh-B;
+  stack.forEach((l,i)=>{l.h=heights[i]; l.bottom=bottom; l.top=bottom-l.h; bottom=l.top-sep});
   const X=t=>L+(W-L-R)*(t-x0)/(x1-x0), Y=(v,l)=>l.bottom-v*l.h/100, f=n=>n.toFixed(1);
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
@@ -4139,9 +4151,10 @@ function weekly(){
     +pattern('anthropic',45)+pattern('openai',135)+'</defs>'
     +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
   // Each band: its baseline, 50% when there is room, and its limit in the provider's colour.
+  // A band squeezed under 24 px labels only its limit, so labels stay 12 px apart.
   for(const l of stack) for(const v of l.h>=40?[0,50,100]:[0,100]){const y=f(Y(v,l));
     s+=`<line class="${v===100?'limit':v?'grid':'base'} ${l.key}" x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${v===100?`var(--${l.key})`:`var(${v?'--grid':'--axis'})`}"${v===100?' opacity=".7"':''}/>`
-      +`<text x="${L-6}" y="${f(Y(v,l)+4)}" text-anchor="end">${v}%</text>`}
+      +(v===100||l.h>=23.9?`<text x="${L-6}" y="${f(Y(v,l)+4)}" text-anchor="end">${v}%</text>`:'')}
   // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
   const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R))), d=new Date(x0*1000); d.setHours(24,0,0,0);
   for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
