@@ -307,6 +307,32 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
           and keyed(report["series"])["claude", "a", "7d", None]["latest"] is not None
           and unreadable.incomplete)
 
+    # A skipped rotated file (L4): no stretch spans what was not read, and the warning stays.
+    def skipped_build(name, damage):
+        install = S.Install(root / name, *S.generate(NOW - 2 * DAY, NOW - 600, per_day=1500, seed=24),
+                            rotate_every=400, keep_plain=0)
+        install.at(NOW - DAY / 2)
+        files = sorted(install.logs.glob("audit-*.gz"))
+        damaged = files[len(files) // 2]
+        hole = Q.stamp_time(files[len(files) // 2 - 1].name[6:28]), Q.stamp_time(damaged.name[6:28])
+        damaged.write_bytes(damage(damaged.read_bytes()))
+        return install, damaged, hole, build(install, NOW - DAY / 2)
+
+    def spanning(cache, start, end):
+        return [st for series in cache.series.values() if series.stream for st in series.stretches
+                if st[0] < end and st[1] > start]
+
+    install, damaged, hole, cache = skipped_build("hole", lambda data: b"not gzip" + data[8:])
+    unread = spanning(cache, *hole)
+    install.at(NOW)
+    cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+    cache = Q.QuotaCache.loads(cache.dumps(), ACCOUNTS, PROVIDERS, PRICES, 5, cache.fingerprint)
+    check("no stretch spans an unreadable rotated file, and later reports still name it",
+          not unread and sum(len(s.stretches) for s in cache.series.values()) > 20
+          and any(damaged.name in e for e in cache.report(NOW)["source_errors"]["audit"]))
+    _, _, hole, cache = skipped_build("half", lambda data: data[:len(data) // 2])
+    check("no stretch crosses the end of a file damaged part way", not spanning(cache, hole[1], hole[1]))
+
     # A request written more than MARGIN_S after its headers arrived is late for both.
     late = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=9, max_duration=60)[0]
     stream = dict(late[len(late) // 2])

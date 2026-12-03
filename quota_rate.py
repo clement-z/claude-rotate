@@ -245,8 +245,8 @@ class Series:
     it), the open stretch's anchors with the request totals then, and what is finished."""
 
     __slots__ = ("key", "stream", "latest", "deadline", "cycle", "held", "anchor", "sampled_anchor",
-                 "stretches", "sampled", "recent", "last_at", "reporters", "completion_hours")
-    STATE = ("latest", "deadline", "cycle", "held", "anchor", "sampled_anchor", "last_at")
+                 "stretches", "sampled", "recent", "last_at", "reporters", "completion_hours", "gap")
+    STATE = ("latest", "deadline", "cycle", "held", "anchor", "sampled_anchor", "last_at", "gap")
 
     def __init__(self, key, stream):
         self.key, self.stream = key, stream
@@ -257,6 +257,7 @@ class Series:
         self.last_at = None
         self.reporters = [None, None]  # latest reading of this claim from a non-Fable / Fable request
         self.completion_hours = defaultdict(int)  # readings timed by completion, per hour
+        self.gap = False  # inside an audit file that could not be read: no stretch starts or ends
 
     def branch(self):
         """A copy whose finished lists start empty, to fold the open part for a report."""
@@ -308,6 +309,7 @@ class QuotaCache:
         self.weekly_hw = None
         self.provider_hw = {}
         self.errors = {}
+        self.skipped_files = {}  # rotated audit file skipped -> warning, kept until it is pruned
         self.incomplete = False  # a build that could not read the audit: report it, do not keep it
         self.updated_at = None
         self.built_at = None
@@ -484,6 +486,12 @@ class QuotaCache:
             kind = item[3]
             if kind == "r":
                 add_request(streams[item[4]], item[5])
+            elif kind == "g":
+                # An audit file that could not be read: its requests are missing, so no stretch may span it.
+                for key in [key for key, series in self.series.items() if series.stream]:
+                    series = series_for(key)
+                    series.gap = item[5] == "start"
+                    series.anchor = series.sampled_anchor = None
             elif kind != "x":
                 series = series_for(item[4])
                 point = item[5][0] if kind == "s" else item[5]
@@ -551,7 +559,7 @@ class QuotaCache:
         s.recent.append((latest.at, latest.percent, restart | expired << 1))
         if restart:
             s.anchor = s.sampled_anchor = None
-        if self.earliest is None or latest.at < self.earliest or expired:
+        if s.gap or self.earliest is None or latest.at < self.earliest or expired:
             return
         if s.anchor is None:
             s.anchor = (latest.at, latest.percent, freeze(totals))
@@ -690,9 +698,14 @@ class QuotaCache:
                 live_offset = 0
             else:
                 plan, ingested, live_offset = self.continuation(directory, files, live, self.audit_hw)
+            previous = {}
+            for (_, _, before), (_, name, _) in zip(files, files[1:]):
+                previous[name] = before
+            ended = {name: when for _, name, when in files}
             for name, offset, numbered in plan:
                 check_stop(stop)
-                yield from self.rotated_lines(directory, name, offset, stop, since if numbered else None)
+                yield from self.rotated_lines(directory, name, offset, stop, since if numbered else None,
+                                              (previous.get(name), ended.get(name)))
             head = b""
             info = None
             if live is not None:
@@ -743,24 +756,36 @@ class QuotaCache:
                 os.close(live)
         raise CacheStale("the audit file kept rotating while it was listed")
 
-    def rotated_lines(self, directory, name, offset, stop, since=None):
+    def rotated_lines(self, directory, name, offset, stop, since=None, bounds=(None, None)):
+        """The lines of a rotated audit file. One that cannot be read, or is damaged part way, is
+        skipped with a warning kept in `skipped_files`, and a gap from the last line read (or the
+        previous file's rotation) to its own rotation drops the open stretches of every account and
+        provider, so none spans the requests it held."""
+        start, end = bounds
+        info = None
         try:
             opened = open_audit_file(directory, name)
-        except OSError:
-            self.error("audit", f"{name} could not be read")
-            return
-        if opened is None:
-            return  # deleted since the listing
-        handle, info = opened
-        with handle as stream:
-            if since is not None and info.st_mtime < since:
-                return  # a numbered copy last written before `since`
-            try:
+            if opened is None:
+                return  # deleted since the listing
+            handle, info = opened
+            with handle as stream:
+                if since is not None and info.st_mtime < since:
+                    return  # a numbered copy last written before `since`
                 if offset:
                     stream.seek(offset)
-                yield from self.audit_lines(stream, offset, stop)
-            except (OSError, EOFError, zlib.error) as exc:
-                self.error("audit", f"{name} is damaged and was skipped ({type(exc).__name__})")
+                for item in self.audit_lines(stream, offset, stop):
+                    start = item[0] or start
+                    yield item
+            return
+        except (OSError, EOFError, zlib.error) as exc:
+            warning = (f"{name} could not be read" if info is None
+                       else f"{name} is damaged and was skipped ({type(exc).__name__})")
+        self.error("audit", warning)
+        self.skipped_files[name] = warning
+        if end is None:
+            end = info.st_mtime if info is not None else self.now
+        start = end if start is None else start
+        yield start, "g", (start, end)
 
     def continuation(self, directory, files, live, mark):
         """What to read after `mark`: (name, offset) per rotated file, the files read then, and the live
@@ -773,6 +798,8 @@ class QuotaCache:
         if missing and (not all(DATED.fullmatch(ident) for ident in missing)
                         or (kept and max(missing) > min(kept))):
             raise CacheStale("a rotated audit file is gone")
+        for name in [name for name in self.skipped_files if any(ident in name for ident in missing)]:
+            del self.skipped_files[name]
         known = set(ingested)
         new = [(ident, name) for ident, name, _ in files if ident not in known]
         if new and (not all(DATED.fullmatch(ident) for ident, _ in new)
@@ -911,6 +938,12 @@ class QuotaCache:
     def ingest(self, kind, payload):
         if kind == "a":
             return self.ingest_audit(payload)
+        if kind == "g":
+            start, end = payload
+            for at, edge in ((start, "start"), (end, "end")):
+                self.seq += 1
+                self.buffer.append([max(at, self.frontier), -1, self.seq, "g", None, edge])
+            return True
         if kind == "w":
             return self.ingest_weekly(payload)
         return self.ingest_provider(payload)
@@ -985,8 +1018,11 @@ class QuotaCache:
             row["legacy_history_samples"] = (hour_counts_from(self.legacy_hours.get(name, {}), start)
                                              if general_week else 0)
             rows.append({"kind": kind, "name": name, "limit": limit, "minutes": minutes, "traffic_note": note, **row})
-        source_errors = {source: list(errors) for source, errors in self.errors.items() if errors}
-        warnings = [w for source in ("claude", "openai", "audit") for w in self.errors.get(source, ())]
+        errors = {source: list(errors) for source, errors in self.errors.items()}
+        audit = errors.setdefault("audit", [])
+        audit += [warning for warning in self.skipped_files.values() if warning not in audit]
+        source_errors = {source: errors for source, errors in errors.items() if errors}
+        warnings = [w for source in ("claude", "openai", "audit") for w in source_errors.get(source, ())]
         return {"days": days, "min_step": self.min_step,
                 "audit": {"from": None if self.earliest is None else max(self.earliest, start),
                           "limited": False, "skipped_lines": self.skipped_lines, "late": self.late},
@@ -1006,9 +1042,9 @@ class QuotaCache:
                 payload = [payload.at, payload.tokens, payload.cost, int(payload.fable)]
             elif kind == "s":
                 payload = [reading(payload[0]), payload[1]]
-            else:
+            elif kind != "g":
                 payload = reading(payload)
-            return [at, rank, seq, kind, list(key), payload]
+            return [at, rank, seq, kind, None if key is None else list(key), payload]
 
         def anchor(value):
             return None if value is None else list(value)
@@ -1018,7 +1054,7 @@ class QuotaCache:
             "held": None if s.held is None else [reading(s.held[0]), s.held[1]],
             "anchor": anchor(s.anchor), "sampled_anchor": anchor(s.sampled_anchor),
             "stretches": s.stretches, "sampled": s.sampled, "recent": s.recent, "last_at": s.last_at,
-            "reporters": s.reporters, "completion_hours": sorted(s.completion_hours.items()),
+            "reporters": s.reporters, "completion_hours": sorted(s.completion_hours.items()), "gap": s.gap,
         } for s in self.series.values()]
         document = {
             "version": CACHE_VERSION, "fingerprint": self.fingerprint, "min_step": self.min_step,
@@ -1030,6 +1066,7 @@ class QuotaCache:
             "series": series,
             "legacy_hours": {name: sorted(hours.items()) for name, hours in self.legacy_hours.items()},
             "sample_keys": [[*key, at] for key, at in self.sample_keys.items()],
+            "skipped_files": self.skipped_files,
             "buffer": [item(entry) for entry in self.buffer],
         }
         data = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
@@ -1079,18 +1116,20 @@ class QuotaCache:
                 s.recent = [tuple(x) for x in entry["recent"]]
                 s.last_at, s.reporters = entry["last_at"], list(entry["reporters"])
                 s.completion_hours.update((int(h), int(n)) for h, n in entry["completion_hours"])
+                s.gap = bool(entry["gap"])
             for name, hours in doc["legacy_hours"].items():
                 cache.legacy_hours[name].update((int(h), int(n)) for h, n in hours)
             cache.sample_keys = {tuple(k[:4]): k[4] for k in doc["sample_keys"]}
+            cache.skipped_files = {str(k): str(v) for k, v in doc["skipped_files"].items()}
             for at, rank, seq, kind, key, payload in doc["buffer"]:
                 if kind == "r":
                     payload = RequestUsage(payload[0], None if payload[1] is None else tuple(payload[1]),
                                            payload[2], bool(payload[3]))
                 elif kind == "s":
                     payload = (reading(payload[0]), payload[1])
-                else:
+                elif kind != "g":
                     payload = reading(payload)
-                cache.buffer.append([at, rank, seq, kind, tuple(key), payload])
+                cache.buffer.append([at, rank, seq, kind, None if key is None else tuple(key), payload])
             return cache
         except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, IndexError, AttributeError,
                 RecursionError):
