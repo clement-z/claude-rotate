@@ -234,8 +234,8 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
         audit_row(-10, account="b", util={"7d": .20}),
         audit_row(-10, account="b", util={"7d": .05}),
         audit_row(-8, account="b", util={"7d": .15}),
-        audit_row(-7, util_at=at(-9) + .25, util={"7d": .20}),
-        audit_row(-6, util_at=at(-9) + .1, util={"7d": .10}),
+        audit_row(-8.5, util_at=at(-9) + .25, util={"7d": .20}),
+        audit_row(-8, util_at=at(-9) + .1, util={"7d": .10}),
         audit_row(-5, util_at=at(-5) + .98, util={"7d": .20}),
     ])
     rows = rows_for()

@@ -341,34 +341,40 @@ class QuotaCache:
         self.errors.setdefault(source, []).append(message)
 
     def ingest_audit(self, record):
+        """Add an audit line's request and readings. False when its time is missing or after `now`, so
+        the line moves nothing on. A line is late, and left out, when its headers arrived over MARGIN_S
+        before it was written (its own `ts`), or before what was already folded."""
         at = audit_time(record.get("ts"))
-        if at is None or at > self.now or "admin" in record:  # an administrative action, not a request
-            return
+        if at is None or at > self.now:
+            return False
+        if "admin" in record:  # an administrative action, not a request
+            return True
         self.earliest = at if self.earliest is None else min(at, self.earliest)
         if record.get("method", "POST") != "POST":
-            return
+            return True
+        cutoff = max(self.frontier, at - MARGIN_S)
         provider = record.get("provider")
         account = record.get("account")
         if isinstance(provider, str) and provider in self.providers:
             # The audit provider identifies the account even after a URL prefix rename.
             if openai_model_request(record):
-                if at < self.frontier:
+                if at < cutoff:
                     self.late += 1
-                    return
+                    return True
                 stream = ("openai", provider)
                 self.streams.setdefault(stream, new_totals())
                 prices = self.model_prices(record.get("model"))
                 self.push(at, 0, "r", stream, request_usage(record, at, prices, provider))
         elif not provider and isinstance(account, str) and account in self.accounts:
             if record.get("path") not in CLAUDE_PATHS:
-                return
+                return True
             seen = number(record.get("util_at"))
             # Completion timestamps have whole-second resolution.
             legacy = seen is None or seen > self.now or seen >= at + 1
             observed = at if legacy else seen
-            if observed < self.frontier:
+            if observed < cutoff:
                 self.late += 1
-                return
+                return True
             request = request_usage(record, observed, self.model_prices(record.get("model")))
             stream = ("claude", account)
             self.streams.setdefault(stream, new_totals())
@@ -386,12 +392,15 @@ class QuotaCache:
                 series.last_at = max(series.last_at or observed, observed)
                 reset = reset_time(resets.get(f"unified-{claim}-reset"))
                 self.push(observed, 1, "h", key, Reading(observed, round(100 * used, 10), reset, completion_time=legacy))
+        return True
 
     def ingest_weekly(self, sample):
         sample = mapping(sample)
         at = number(sample.get("ts"))
         if at is None or at > self.now:
-            return
+            return False
+        cutoff = max(self.frontier, at - MARGIN_S)
+        late = False
         legacy = "seen_at" not in sample
         seen_at = mapping(sample.get("seen_at"))
         for name, point in mapping(sample.get("accounts")).items():
@@ -411,13 +420,15 @@ class QuotaCache:
                 if key in self.sample_keys:
                     continue  # another copy of a reading already sampled
                 self.sample_keys[key] = observed
-            if observed < self.frontier:
-                self.late += 1
+            if observed < cutoff:
+                late = True
                 continue
             key = ("claude", name, "7d", None)
             series = self.series_for(key)
             series.last_at = max(series.last_at or observed, observed)
             self.push(observed, 2, "s", key, (reading, legacy))
+        self.late += late
+        return True
 
     def provider_item(self, name, limit, minutes, point):
         """An item for an OpenAI reading, or None when it is not one."""
@@ -434,10 +445,11 @@ class QuotaCache:
     def ingest_provider(self, item):
         if item[0] < self.frontier:
             self.late += 1
-            return
+            return True
         series = self.series_for(item[4])
         series.last_at = max(series.last_at or item[0], item[0])
         self.buffer.append(item)
+        return True
 
     # -------------------------------------------------- folding
 
@@ -457,7 +469,13 @@ class QuotaCache:
             if series.recent and series.recent[0][0] < keep:
                 del series.recent[:bisect_left(series.recent, keep, key=itemgetter(0))]
         if len(self.sample_keys) > 1024:
-            self.sample_keys = {k: at for k, at in self.sample_keys.items() if at >= frontier - DAY}
+            # Keep each account's newest sampled reading: an idle account's copies repeat it for days.
+            newest = {}
+            for key, at in self.sample_keys.items():
+                if at >= newest.get(key[0], (None, float("-inf")))[1]:
+                    newest[key[0]] = key, at
+            kept = {key for key, _ in newest.values()}
+            self.sample_keys = {k: at for k, at in self.sample_keys.items() if at >= frontier - DAY or k in kept}
 
     def fold(self, items, rest, series_for, streams):
         self.match(items, rest)
@@ -602,16 +620,29 @@ class QuotaCache:
             return None
         return record if isinstance(record, dict) else None
 
-    def audit_lines(self, stream, offset, stop, *, keep_partial=False):
+    def audit_lines(self, stream, offset, stop, *, live=False):
         """(arrival time, "a", record) for the lines of an open audit file from `offset`; returns the
-        offset after the last line read."""
-        arrival = None
-        for line, offset in complete_lines(stream, offset, self, keep_partial=keep_partial):
+        offset after the last line read. A line's arrival is its `ts`, or the previous line's when it
+        has none or one after `now`. In the live file, reading stops before a line stamped after `now`
+        (written after the update began), so the next update reads it; a line stamped over a day ahead
+        (a clock set wrong) is skipped instead."""
+        arrival = 0.0
+        for line, start, end in complete_lines(stream, offset, self, keep_partial=live):
             check_stop(stop)
             record = self.parse(line)
             if record is not None:
-                arrival = audit_time(record.get("ts")) or arrival
-                yield arrival or 0.0, "a", record
+                at = audit_time(record.get("ts"))
+                if at is not None and at > self.now:
+                    if at > self.now + DAY:
+                        self.skipped_lines += 1
+                        offset = end
+                        continue
+                    if live:
+                        return start
+                elif at is not None:
+                    arrival = max(arrival, at)
+                yield arrival, "a", record
+            offset = end
         return offset
 
     def new_audit(self, path, stop, since=None):
@@ -654,7 +685,7 @@ class QuotaCache:
                 info = os.fstat(live)
                 with os.fdopen(os.dup(live), "rb") as stream:
                     stream.seek(live_offset)
-                    live_offset = yield from self.audit_lines(stream, live_offset, stop, keep_partial=True)
+                    live_offset = yield from self.audit_lines(stream, live_offset, stop, live=True)
                     stream.seek(0)
                     head = stream.read(min(live_offset, HEAD_BYTES))
             self.audit_hw = {"files": ingested, "live": live_mark(info, live_offset, head)}
@@ -857,22 +888,34 @@ class QuotaCache:
 
     def ingest(self, kind, payload):
         if kind == "a":
-            self.ingest_audit(payload)
-        elif kind == "w":
-            self.ingest_weekly(payload)
-        else:
-            self.ingest_provider(payload)
+            return self.ingest_audit(payload)
+        if kind == "w":
+            return self.ingest_weekly(payload)
+        return self.ingest_provider(payload)
 
-    def extend(self, sources, now, stop=None):
-        """Read what was written since the last update and fold what is old enough."""
+    def update(self, sources, now, stop=None, *, since=None, pace=None):
+        """Read what was written since the last update (for a new cache, every file and sample since
+        `since`), the sources merged by the time each line was written, folding every FOLD_STEP_S of
+        it as it goes: an update is the build of an empty cache continued, so both agree, and a cache
+        far behind holds at most MARGIN_S + FOLD_STEP_S of lines. `pace`, if given, is called after
+        each line."""
         check_stop(stop)
         self.now, self.errors = now, {}
-        for source in (self.new_audit(sources.audit, stop), self.new_weekly(sources), self.new_provider(sources)):
-            for _, kind, payload in source:
-                self.ingest(kind, payload)
-        self.advance(now - MARGIN_S)
+        for arrival, kind, payload in merge(self.new_audit(sources.audit, stop, since),
+                                            self.new_weekly(sources, since), self.new_provider(sources, since),
+                                            key=itemgetter(0)):
+            arrival = min(arrival, now)
+            if self.ingest(kind, payload) and arrival - MARGIN_S >= self.frontier + FOLD_STEP_S:
+                check_stop(stop)
+                self.advance(arrival - MARGIN_S)
+            if pace is not None:
+                pace()
         self.prune(now)
         self.updated_at = now
+
+    def extend(self, sources, now, stop=None, *, pace=None):
+        """Read what was written since the last update and fold what is old enough."""
+        self.update(sources, now, stop, pace=pace)
 
     # -------------------------------------------------- reporting
 
@@ -1097,7 +1140,7 @@ def open_audit_file(directory, name):
 
 
 def complete_lines(stream, offset, counter, *, keep_partial=False):
-    """(line, offset after it) for each non-empty line of a binary stream from `offset`. A line longer
+    """(line, its offset, offset after it) for each non-empty line of a binary stream from `offset`. A line longer
     than AUDIT_TAIL_LINE_BYTES is skipped and counted in `counter.skipped_lines`; with keep_partial a
     last line without a newline is left for the next read."""
     while True:
@@ -1120,9 +1163,9 @@ def complete_lines(stream, offset, counter, *, keep_partial=False):
             continue
         if not ended and keep_partial:
             return
-        offset += size
+        start, offset = offset, offset + size
         if line.strip():
-            yield line, offset
+            yield line, start, offset
 
 
 @dataclass(frozen=True)
@@ -1158,23 +1201,14 @@ def fingerprint(accounts, providers, prices, min_step=5):
     return hashlib.sha256(document.encode()).hexdigest()
 
 
-def build(sources, accounts, providers, prices, now, *, min_step=5, horizon=None, stop=None, key=None):
+def build(sources, accounts, providers, prices, now, *, min_step=5, horizon=None, stop=None, key=None, pace=None):
     """A cache from every audit file and history sample since `horizon` (default HORIZON_DAYS back),
     read oldest first, one line at a time, the sources merged by the time each line was written."""
     horizon = now - HORIZON_DAYS * DAY if horizon is None else horizon
     key = key or fingerprint(accounts, providers, prices, min_step)
     cache = QuotaCache(accounts, providers, prices, min_step, key, horizon)
-    cache.now = now
-    check_stop(stop)
-    for arrival, kind, payload in merge(cache.new_audit(sources.audit, stop, since=horizon),
-                                        cache.new_weekly(sources, since=horizon),
-                                        cache.new_provider(sources, since=horizon), key=itemgetter(0)):
-        cache.ingest(kind, payload)
-        if arrival - MARGIN_S >= cache.frontier + FOLD_STEP_S:
-            check_stop(stop)
-            cache.advance(arrival - MARGIN_S)
-    cache.advance(now - MARGIN_S)
-    cache.built_at = cache.updated_at = now
+    cache.update(sources, now, stop, since=horizon, pace=pace)
+    cache.built_at = now
     return cache
 
 

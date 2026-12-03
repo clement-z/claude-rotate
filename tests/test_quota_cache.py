@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,9 +113,10 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     check("a saved cache loads back to the same report",
           Q.QuotaCache.loads(cache.dumps(), ACCOUNTS, PROVIDERS, PRICES, 5, cache.fingerprint)
           .report(NOW, billing=BILLING) == report)
-    check("updates keep only a day of readings for the pace and two hours of unfolded lines",
+    newest = max(item[0] for item in cache.buffer)
+    check("updates keep only a day of readings for the pace and about two hours of unfolded lines",
           all(not s.recent or s.recent[0][0] >= NOW - 2 * Q.MARGIN_S - DAY for s in cache.series.values())
-          and all(item[0] >= NOW - Q.MARGIN_S for item in cache.buffer))
+          and all(item[0] >= newest - Q.MARGIN_S - Q.FOLD_STEP_S - 3600 for item in cache.buffer))
 
     # Forty days at a lower rate: history moves to the archive's day files and audit files are all
     # compressed. The archive lets a fresh scan see what the updates saw.
@@ -207,6 +209,74 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     check("a rotation between listing the audit files and opening the live one loses nothing and rebuilds nothing",
           len(rotated_once) == 1 and len(list(install.logs.glob("audit-*"))) == 2
           and not rebuilt and not rebuilt_after and cache.report(NOW) == build(install, NOW).report(NOW))
+
+    # Lateness is decided by each line's own write time, so updates of any spacing agree with a build (L2).
+    spaced = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=21, max_duration=60)[0]
+    middle = dict(spaced[len(spaced) // 2])
+    middle.setdefault("util_at", datetime.fromisoformat(middle["ts"]).timestamp())
+    middle["util_at"] -= Q.MARGIN_S + 1800  # written 2 h 30 min after its headers
+    middle.setdefault("util", {"7d": .5})
+    middle.update(account="a", path="/v1/messages", method="POST")
+    middle.pop("provider", None)
+    middle.pop("admin", None)
+    spaced[len(spaced) // 2] = middle
+    install = S.Install(root / "spaced", spaced, [], {}, rotate_every=10_000)
+    hourly, _ = step_through(install, NOW - DAY + 600, NOW, random.Random(2), steps=(3600,))
+    fresh = build(install, NOW)
+    check("updates an hour apart and a build agree on a line written 2 h 30 min late",
+          hourly.late == fresh.late == 1 and hourly.report(NOW) == fresh.report(NOW))
+    behind = S.Install(root / "behind", *S.generate(NOW - 10 * DAY, NOW - 600, per_day=600, seed=4), rotate_every=900)
+    behind.at(NOW - 10 * DAY + 3600)
+    cache = build(behind, NOW - 10 * DAY + 3600)
+    behind.at(NOW)
+    largest = []
+    real_advance = Q.QuotaCache.advance
+
+    def watched_advance(self, frontier):
+        largest.append(len(self.buffer))
+        return real_advance(self, frontier)
+
+    with patch.object(Q.QuotaCache, "advance", watched_advance):
+        cache, rebuilt = Q.refresh(cache, sources(behind), ACCOUNTS, PROVIDERS, PRICES, NOW)
+    check("an update ten days behind folds as it reads instead of buffering ten days",
+          not rebuilt and largest and max(largest) < 600 and cache.report(NOW) == build(behind, NOW).report(NOW))
+
+    # Lines written after the update sampled `now` wait for the next update (M1).
+    after = S.generate(NOW - DAY, NOW - 600, per_day=600, seed=22, max_duration=60)[0]
+    install = S.Install(root / "after", after, [], {}, rotate_every=10_000)
+    install.at(NOW - 7200)
+    cache = build(install, NOW - 7200)
+    install.at(NOW - 3600)  # written by NOW - 3600, read with a `now` sampled at NOW - 5400
+    cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - 5400)
+    waiting = install.audit.stat().st_size - cache.audit_hw["live"]["offset"]
+    install.at(NOW)
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+    check("lines stamped after an update's now are left in place and counted by the next update",
+          waiting > 0 and not rebuilt and cache.report(NOW) == build(install, NOW).report(NOW))
+
+    # A line stamped days ahead (a clock set wrong) neither blocks nor makes its neighbours late (L1, M1).
+    def ahead(record, days):
+        at = datetime.fromisoformat(record["ts"]).timestamp() + days * DAY
+        return json.dumps(dict(record, ts=S.iso(at))) + "\n"
+
+    install = S.Install(root / "ahead", after, [], {}, rotate_every=10_000)
+    install.at(NOW - DAY / 2)
+    with open(install.audit, "a") as live:
+        live.write(ahead(after[0], 3))
+    install.at(NOW)
+    clean = S.Install(root / "clean", after, [], {}, rotate_every=10_000)
+    clean.at(NOW)
+    check("a line dated three days ahead is skipped, and the lines after it are neither late nor held",
+          build(install, NOW).late == 0 and build(install, NOW).report(NOW)["series"]
+          == build(clean, NOW).report(NOW)["series"])
+    install = S.Install(root / "ahead3", after, [], {}, rotate_every=150)
+    install.at(NOW - DAY / 2)
+    with open(install.audit, "a") as live:
+        live.write(ahead(after[0], 3))
+    install.at(NOW)
+    check("a line dated days ahead in a rotated file is rejected without moving the frontier",
+          build(install, NOW).late == 0 and build(install, NOW).report(NOW)["series"]
+          == build(clean, NOW).report(NOW)["series"])
 
     # A request written more than MARGIN_S after its headers arrived is late for both.
     late = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=9, max_duration=60)[0]
