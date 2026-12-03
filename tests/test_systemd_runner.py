@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -150,6 +151,99 @@ sys.modules["rotator"] = types.SimpleNamespace(CFG={"port": 0}, app=app)
 signal.signal(signal.SIGTERM, lambda *_: None)
 asyncio.run(runner.run())
 '''
+
+
+# The runner under a fake systemd watchdog, serving an app that blocks its event loop
+# for argv[2] seconds on each request.
+BLOCKING_APP = r'''
+import asyncio, importlib.util, sys, time, types
+spec = importlib.util.spec_from_file_location("systemd_runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+def stalled_handler(seconds):
+    time.sleep(seconds)
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await receive()
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        await send({"type": "lifespan.shutdown.complete"})
+        return
+    stalled_handler(float(sys.argv[2]))
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"ok"})
+
+sys.modules["rotator"] = types.SimpleNamespace(CFG={"port": int(sys.argv[3])}, app=app)
+asyncio.run(runner.run())
+'''
+
+
+class StallDumpTests(unittest.TestCase):
+    def run_blocking(self, block_s, watchdog=True):
+        """Starts the runner, sends one request that blocks the loop for block_s, waits,
+        stops it and returns its stderr."""
+        with tempfile.TemporaryDirectory() as tmp:
+            address = str(Path(tmp) / "notify")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver, socket.socket() as probe:
+                receiver.bind(address)
+                receiver.settimeout(10)
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+                probe.close()
+                env = dict(os.environ, CLAUDE_ROTATE_STATE=str(Path(tmp) / "state.json"),
+                           CLAUDE_ROTATE_STALL_DUMP_S="1")
+                if watchdog:
+                    env.update(NOTIFY_SOCKET=address, WATCHDOG_USEC="30000000")
+                else:
+                    env.pop("NOTIFY_SOCKET", None)
+                proc = subprocess.Popen([sys.executable, "-I", "-c", BLOCKING_APP,
+                                         str(ROOT / "deploy/systemd_runner.py"), str(block_s), str(port)],
+                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    if watchdog:
+                        self.assertEqual(receiver.recv(1024), b"READY=1")
+                    for _ in range(100):
+                        try:
+                            client = socket.create_connection(("127.0.0.1", port), timeout=10)
+                            break
+                        except ConnectionRefusedError:
+                            time.sleep(0.05)
+                    with client:
+                        client.sendall(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                        self.assertIn(b"200 OK", client.recv(1024))
+                    time.sleep(2)  # an armed but unfired dump would fire by now
+                    proc.send_signal(signal.SIGTERM)
+                    _, stderr = proc.communicate(timeout=10)
+                finally:
+                    proc.kill()
+                    proc.wait()
+                return stderr
+
+    def test_a_loop_stall_under_the_watchdog_dumps_every_thread(self):
+        stderr = self.run_blocking(3)
+        self.assertIn("Timeout (0:00:01)!", stderr)
+        self.assertIn("most recent call first", stderr)
+        self.assertIn("stalled_handler", stderr, "the dump names the function that blocks the loop")
+        self.assertEqual(stderr.count("Timeout ("), 1, "one dump per stall")
+
+    def test_a_healthy_loop_and_a_clean_stop_dump_nothing(self):
+        stderr = self.run_blocking(0)
+        self.assertNotIn("Timeout (", stderr)
+        self.assertNotIn("most recent call first", stderr)
+
+    def test_no_dump_without_the_systemd_watchdog(self):
+        stderr = self.run_blocking(3, watchdog=False)
+        self.assertNotIn("Timeout (", stderr)
+
+    def test_the_timeout_setting(self):
+        with patch.dict(os.environ):
+            os.environ.pop("CLAUDE_ROTATE_STALL_DUMP_S", None)
+            self.assertEqual(runner.stall_dump_timeout(), 20.0)
+            for value, expected in (("5", 5.0), ("0.5", 0.5), ("0", None), ("off", 20.0), ("-1", 20.0)):
+                os.environ["CLAUDE_ROTATE_STALL_DUMP_S"] = value
+                self.assertEqual(runner.stall_dump_timeout(), expected, value)
 
 
 class StopBeforeReadyTests(unittest.TestCase):

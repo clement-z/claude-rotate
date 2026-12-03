@@ -894,6 +894,17 @@ ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` a
   `CLAUDE_CODE_OAUTH_TOKEN`; start VS Code from a shell that has them.
 - Zlib or Brotli errors on the client: the gateway forces `accept-encoding:
   identity` upstream and drops `content-encoding`; a change to that broke it.
+- Clients get 502 from Tailscale Serve and the journal shows `Watchdog timeout`
+  then a restart: the event loop stalled for 45 seconds and systemd killed the
+  gateway. After 20 seconds of stall the gateway writes every thread's stack to
+  the journal: a `Timeout (0:00:20)!` line followed by one `Thread 0x...
+  (most recent call first):` block per thread, innermost call first. The stacks
+  hold file names, line numbers and function names, no request data or
+  credentials. Send the maintainer the journal from a minute before the timeout
+  to the restart, for example
+  `journalctl -u claude-rotate --since 23:41 --until 23:43`.
+  `CLAUDE_ROTATE_STALL_DUMP_S` in a drop-in changes the 20 seconds; 0 turns the
+  dump off. Outside systemd's watchdog nothing is armed.
 
 ## Development
 
