@@ -51,6 +51,31 @@ DEFAULT_MODEL_VARIANTS = [
     for label, window in (("600k", 632000), ("828k", "max"))
 ]
 TIMEOUT = httpx.Timeout(600.0, connect=15.0)
+UPLOAD_CHUNK = 65536
+
+
+class BodySlices:
+    """A request body handed to httpx a slice at a time, each iteration from the start
+    (a retry sends it again). Given whole, httpx makes one TLS write of it: a full
+    encrypted copy of a multi-MB image request, held until the socket takes it."""
+
+    __slots__ = ("body",)
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self):
+        view = memoryview(self.body)
+        for start in range(0, len(view), UPLOAD_CHUNK):
+            yield bytes(view[start:start + UPLOAD_CHUNK])
+
+
+def upload(headers: dict, body: bytes) -> dict:
+    """build_request's headers and content for a body; a sliced one keeps its
+    Content-Length, so it goes out as sent, not chunked."""
+    if len(body) <= UPLOAD_CHUNK:
+        return {"headers": headers, "content": body}
+    return {"headers": headers | {"content-length": str(len(body))}, "content": BodySlices(body)}
 # Pinned: a refresh sends the rotating refresh token, so no config may redirect it.
 SIWC_API = "https://api.openai.com"
 SIWC_AUTH = "https://auth.openai.com"
@@ -249,7 +274,7 @@ class StaticBearer:
             raise ProviderDown(self.down)
         await _check(alive)
         request = self.client.build_request(
-            method, url, headers=headers | {"authorization": f"Bearer {self._token}"}, content=body)
+            method, url, **upload(headers | {"authorization": f"Bearer {self._token}"}, body))
         return await self.client.send(request, stream=True), 0, {}
 
     async def maintain(self) -> None:
@@ -313,7 +338,7 @@ class APIKeySet:
         for i, (name, key) in enumerate(available):
             await _check(alive)
             auth = {"x-api-key": key} if self.name == ANTHROPIC else {"authorization": f"Bearer {key}"}
-            request = self.client.build_request(method, url, headers=headers | auth, content=body)
+            request = self.client.build_request(method, url, **upload(headers | auth, body))
             upstream = await self.client.send(request, stream=True)
             if upstream.status_code in (401, 402):
                 rejected.add(name)
@@ -561,7 +586,7 @@ class OpenAISiwc:
         token = await self.token()
         await _check(alive)
         upstream = await self.client.send(self.client.build_request(
-            method, url, headers=headers | self._auth(token), content=body), stream=True)
+            method, url, **upload(headers | self._auth(token), body)), stream=True)
         if upstream.status_code != 401:
             return upstream, 0, {}
         upstream, answer = await peek(upstream)
@@ -587,7 +612,7 @@ class OpenAISiwc:
         token = await self.token()
         await _check(alive)  # last, after every wait
         upstream = await self.client.send(self.client.build_request(
-            method, url, headers=headers | self._auth(token), content=body), stream=True)
+            method, url, **upload(headers | self._auth(token), body)), stream=True)
         if upstream.status_code == 401:
             upstream, answer = await peek(upstream)
             notes.pop("upstream_error", None)

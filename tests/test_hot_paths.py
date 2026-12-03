@@ -5,13 +5,17 @@ the same usage however it is split.
 
   python3 tests/test_hot_paths.py
 """
+import asyncio
 import json
+import os
 import random
 import sys
 import time
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import rotator as R  # noqa: E402
@@ -275,5 +279,42 @@ check("a 7.5 MiB JSON answer in 4 KiB chunks is kept in linear time (under 0.1 s
 meter = P.StreamUsage()
 feed_time(meter, b"{" + b" " * P.SSE_LINE_MAX + b"}", 2**20)
 check("a JSON answer past SSE_LINE_MAX is dropped for usage", meter.doc is None and meter.usage is None)
+
+
+# --- request bodies go upstream in slices ---
+class Recorder(httpx.AsyncBaseTransport):
+    """Reads each request body as a transport over TLS would, slice by slice."""
+
+    def __init__(self):
+        self.seen = []
+
+    async def handle_async_request(self, request):
+        parts = [part async for part in request.stream]
+        self.seen.append((dict(request.headers), max(map(len, parts), default=0), b"".join(parts)))
+        return httpx.Response(200)
+
+
+async def uploads():
+    recorder = Recorder()
+    async with httpx.AsyncClient(transport=recorder) as client:
+        for size in (0, 1000, P.UPLOAD_CHUNK, P.UPLOAD_CHUNK + 1, 16 * 2**20 + 7):
+            body = os.urandom(size)
+            request = client.build_request("POST", "http://upstream.test/v1/responses",
+                                           **P.upload({"content-type": "application/json"}, body))
+            await client.send(request)
+            await client.send(request)  # a retry sends the same request again
+    return recorder.seen
+
+
+seen = asyncio.run(uploads())
+check("bodies up to UPLOAD_CHUNK go as they are, larger ones in slices of at most UPLOAD_CHUNK, so a TLS "
+      "write never encrypts a whole multi-MB body at once",
+      [largest for _, largest, _ in seen] == [0, 0, 1000, 1000, P.UPLOAD_CHUNK, P.UPLOAD_CHUNK]
+      + [P.UPLOAD_CHUNK] * 4)
+check("a sliced body keeps its Content-Length (no chunked encoding) and arrives whole, twice for a retry",
+      all(headers.get("content-length") == str(len(body)) and "transfer-encoding" not in headers
+          for headers, _, body in seen[2:])
+      and [len(body) for _, _, body in seen] == [0, 0, 1000, 1000] + [P.UPLOAD_CHUNK] * 2
+      + [P.UPLOAD_CHUNK + 1] * 2 + [16 * 2**20 + 7] * 2 and seen[-1][2] == seen[-2][2])
 
 print(f"\nall {PASS} checks passed")

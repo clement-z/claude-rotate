@@ -4928,7 +4928,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
             if retrying:
                 retries += 1
             fwd_headers["authorization"] = f"Bearer {token}"
-            outbound = client.build_request(method, url, headers=fwd_headers, content=body)
+            outbound = client.build_request(method, url, **providers.upload(fwd_headers, body))
             started_at = time.time()
             upstream = await client.send(outbound, stream=True)
             received_at = time.time()
