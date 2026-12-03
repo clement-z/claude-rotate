@@ -2474,10 +2474,11 @@ def print_quota_rates(report):
     out("")
     print_quota_summary(report["summary"])
     out("")
-    out(f"Audit coverage begins {fmt_time(report['audit']['from'])}"
-        + (" (scan limit reached)" if report["audit"]["limited"] else ""))
+    out(f"Audit coverage begins {fmt_time(report['audit']['from'])}")
     if report["audit"]["skipped_lines"]:
         out(f"Skipped {report['audit']['skipped_lines']} unreadable or oversized audit lines")
+    if report["audit"]["late"]:
+        out(f"Left out {report['audit']['late']} readings or requests written over 2 hours after their time")
     for warning in report["warnings"]:
         out(warning)
     for row in report["series"]:
@@ -2537,10 +2538,11 @@ def cmd_quota_rate(args) -> int:
     accounts = {account["name"] for account in cfg["accounts"]}
     providers = {name for name, spec in object_fields(cfg.get("providers")).items()
                  if object_fields(spec).get("kind") == "openai-siwc"}
-    report = rates.read_report(AUDIT_PATH, STATE_DIR / "usage_history.json", STATE_DIR / "provider_quota_history.json",
-                               accounts, providers, pricing.load_prices(cfg.get("prices_per_mtok", {})), now,
-                               monthly_prices=pricing.monthly_plan_prices(cfg, now),
-                               days=args.days, min_step=args.min_step)
+    plans, timelines, _ = pricing.load_billing(cfg.get("plans"), cfg["accounts"], providers=cfg.get("providers"))
+    sources = rates.Sources(AUDIT_PATH, STATE_DIR / "usage_history.json", STATE_DIR / "provider_quota_history.json",
+                            STATE_DIR / "history")
+    report = rates.read_report(sources, accounts, providers, pricing.load_prices(cfg.get("prices_per_mtok", {})), now,
+                               billing=(plans, timelines), days=args.days, min_step=args.min_step)
     if args.json:
         out(json.dumps(report, indent=2))
     else:

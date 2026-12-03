@@ -872,15 +872,37 @@ charges are not covered.
 
 `claude-rotate-admin quota-rate [--days N] [--min-step POINTS] [--json]`
 estimates the API-equivalent dollars and tokens behind one quota percentage
-point, per limit. It scans the audit logs back to N days ago (the live file and
-each rotated file that ends after then) and the last N days of weekly and OpenAI
-history; defaults are 14 days and a 5-point step. `--days`
-accepts 1 to 365; the weekly and OpenAI history comes from the live files, which
-hold about 31 days (quota-rate does not read the [history archive](#history-archive)). `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
-past 14 days); intervals that start before the oldest scanned audit record have
-no requests to price and are skipped. Readings form
-intervals that end once usage rose by the step; a drop or reported reset starts
-a new segment.
+point, per limit. Readings form stretches: intervals between readings that end
+once usage rose by the step (default 5 points); a drop or reported reset starts
+a new segment. The audit's requests between a stretch's start and end give its
+cost and tokens. A report covers the stretches that start in the last N days
+(default 14, 1 to 365).
+
+What is read: the audit log (the live file and the rotated files, compressed or
+not), the weekly samples of `usage_history.json`, the OpenAI readings of
+`provider_quota_history.json`, and the [history archive](#history-archive) for
+samples older than 31 days (OpenAI readings older than 14 days are one per 30
+minutes). Stretches that start before the oldest audit record have no requests
+to price and are skipped. The command scans the audit files that reach into the
+N days and the history since then, a line at a time, oldest first.
+
+The gateway keeps the stretches in `quota_rate_cache.json.gz` in the state
+directory (`0600`) and reads each audit line once. Its worker thread runs 2
+seconds after start, then every 10 minutes: it reads only the audit lines and
+history samples written since the last run, folds those over 2 hours old into
+the stretches, saves the file and reports 14 days to the panel. The last 2 hours
+stay unfolded because a request is written when it completes, with the time its
+headers arrived; a line written over 2 hours after its time (a stream that long)
+is left out and counted (`audit.late` in `--json`). The first run builds the
+cache from the audit files and history of the last 366 days, as does the first
+run after a change of `prices_per_mtok`, of the accounts or OpenAI providers, or
+of the release's `quota_rate.py` or `pricing.py`; the panel shows Computing…
+until it is done. A damaged or partly written cache file, a rotated audit file
+gone from among the ones read, or a live audit file replaced without a rotation
+also rebuilds it. Rotated files removed from the old end (`audit_keep_days`)
+keep the stretches read from them. Deleting the file is safe: the next run
+rebuilds it. A failed save shows `quota_rate_cache` in `storage_errors`; the
+report still updates.
 
 The summary shows each limit's latest use, Value ($/$) (API-equivalent dollars
 at full use of the window per subscription dollar, which needs `billing`),
@@ -955,7 +977,8 @@ upstream answers, minus the events history. `device_usage.json` is rebuilt from
 the audit logs (in a thread when they are large; see [the panel](#the-panel)),
 losing all-time totals, billing-period use and the paid API ledger older than
 the oldest log. `usage_history.json`, `provider_quotas.json` and
-`provider_quota_history.json` only feed charts and meters. `history/`, the
+`provider_quota_history.json` only feed charts and meters. `quota_rate_cache.json.gz`
+is rebuilt from the audit files and history when missing. `history/`, the
 [history archive](#history-archive), holds the chart's history older than 31
 days and is not rebuildable: copy it if you want to keep that history. The
 same goes for the compressed audit files in `/var/log/claude-rotate`

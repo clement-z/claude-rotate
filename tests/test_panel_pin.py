@@ -256,8 +256,11 @@ class PanelWriteTests(Gateway):
             stats = R.aggregate_audit()
         self.assertEqual(stats["by_device"], {})
         records = [json.loads(line) for line in self.audit.read_text().splitlines()]
-        self.assertIsNone(R.quota_rate.collect_audit(records, {"a": {}}, {}, 0, time.time() + 60, {})[3],
-                          "quota-rate audit coverage starts at a request, not an admin record")
+        cache = R.quota_rate.QuotaCache({"a"}, set(), {}, 5, "", 0)
+        cache.now = time.time() + 60
+        for record in records:
+            cache.ingest_audit(record)
+        self.assertIsNone(cache.earliest, "quota-rate audit coverage starts at a request, not an admin record")
 
 
 if __name__ == "__main__":

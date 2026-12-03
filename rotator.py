@@ -3500,18 +3500,38 @@ QUOTA_RATE_PENDING = b'{"status":"computing","computed_at":null,"summary":[],"fi
 QUOTA_RATE_REPORT = QUOTA_RATE_PENDING
 
 
+QUOTA_CACHE_PATH = STATE_PATH.with_name(quota_rate.CACHE_NAME)
+QUOTA_CACHE = None  # (sources, quota_rate.QuotaCache), used by the quota-rate worker thread only
+
+
 def compute_quota_rate(stop):
+    """The panel's quota-rate report. The stretch cache is loaded from QUOTA_CACHE_PATH on the first run
+    (built from the audit and history archives when it is missing or out of date), extended with what
+    was written since, saved, and reported over 14 days."""
+    global QUOTA_CACHE
     accounts = {account["name"] for account in CFG["accounts"]}
+    provider_names = set(quota_histories())
     now = time.time()
-    report = quota_rate.read_report(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, accounts,
-                                    set(quota_histories()), PRICES, now,
-                                    monthly_prices=pricing.monthly_plan_prices(CFG, now), stop=stop)
+    sources = quota_rate.Sources(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, ARCHIVE_DIR)
+    known, cache = QUOTA_CACHE or (None, None)
+    QUOTA_CACHE = None  # until this update completes: one stopped part way is not reused
+    if cache is None or known != sources:
+        cache = quota_rate.load_cache(QUOTA_CACHE_PATH, accounts, provider_names, PRICES)
+    cache, _ = quota_rate.refresh(cache, sources, accounts, provider_names, PRICES, now, stop=stop)
+    QUOTA_CACHE = sources, cache
+    write_error = None
+    try:
+        providers.write_private(QUOTA_CACHE_PATH, cache.dumps(), backup=False)
+    except OSError as exc:
+        write_error = exc
+    plans, timelines, _ = pricing.load_billing(CFG.get("plans"), CFG["accounts"], providers=CFG.get("providers"))
+    report = cache.report(now, billing=(plans, timelines), stop=stop)
     fits = [dict(row["fable_fit"], account=row["name"]) for row in report["series"]
             if row.get("fable_fit", {}).get("fable_usd_per_percent") is not None]
     source_errors = report["source_errors"]
     payload = {"status": "ready", "computed_at": time.time(), "summary": report["summary"],
                "fits": fits, "source_errors": source_errors}
-    return json.dumps(payload, allow_nan=False).encode(), source_errors
+    return json.dumps(payload, allow_nan=False).encode(), source_errors, write_error
 
 
 def finish_quota_rate(stop, result, error):
@@ -3526,9 +3546,11 @@ def finish_quota_rate(stop, result, error):
                 "source_errors": {"quota-rate": ["Quota report could not be computed"]},
             }).encode()
         return
-    QUOTA_RATE_REPORT, source_errors = result
+    QUOTA_RATE_REPORT, source_errors, write_error = result
     for source, errors in source_errors.items():
         storage_error("quota_rate_" + source, ValueError("; ".join(errors)))
+    if write_error is not None:
+        storage_error("quota_rate_cache", write_error)
 
 
 def quota_rate_worker(loop, stop, start_delay, interval):

@@ -423,8 +423,8 @@ async def quota_rate_worker(c):
             check("a damaged OpenAI history keeps the Claude summary and adds a source error",
                   report["source_errors"]["openai"] == [f"{bad_history.name} could not be read"]
                   and R.STORAGE_ERRORS.get("quota_rate_openai", {}).get("count") == 1)
-            check("an unreadable rotation stops the scan and keeps history pace in the first result",
-                  archive_opens == [audit_path.name + ".1"]
+            check("an unreadable rotation is reported and skipped, oldest first, and history pace stays",
+                  archive_opens == [audit_path.name + ".2", audit_path.name + ".1"]
                   and report["source_errors"]["audit"] == [f"{audit_path.name}.1 could not be read"]
                   and 240 < row["time_left"]["pace_points_per_day"] < 243)
             check("the panel report uses the configured Claude billing price for quota value",

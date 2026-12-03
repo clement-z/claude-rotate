@@ -26,3 +26,4 @@ provider_quota_history.json
 *-credential.json.prev
 credentials/
 /history/
+quota_rate_cache.json.gz

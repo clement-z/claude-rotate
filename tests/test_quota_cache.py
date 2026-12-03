@@ -1,0 +1,233 @@
+"""The quota-rate stretch cache: the numbers of the computation it replaced, the same from 10-minute
+updates as from a fresh build, saved and loaded, and rebuilt when the audit files do not continue it."""
+
+import gzip
+import json
+import os
+import random
+import stat
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+import quota_rate as Q  # noqa: E402
+import quota_rate_reference as REF  # noqa: E402
+import quota_synth as S  # noqa: E402
+import rotator as R  # noqa: E402
+from pricing import BUILTIN_PRICES  # noqa: E402
+
+DAY = 86400
+NOW = 1_790_000_000.0
+PRICES = dict(BUILTIN_PRICES)
+ACCOUNTS, PROVIDERS = {"a", "b"}, {"work"}
+BILLING = ({"max": {"price": 100, "weight": 1}, "chatgpt-pro": {"price": 200}},
+           {"claude": {"a": [(0, None, "max", False)]}, "openai": {"work": [(0, None, "chatgpt-pro", False)]}})
+PASS = 0
+
+
+def check(label, condition):
+    global PASS
+    assert condition, label
+    print(f"ok   {label}")
+    PASS += 1
+
+
+def sources(install):
+    return Q.Sources(install.audit, install.state / "usage_history.json",
+                     install.state / "provider_quota_history.json", install.archive)
+
+
+def keyed(series):
+    return {(row["kind"], row["name"], row["limit"], row["minutes"]): row for row in series}
+
+
+def build(install, now, days=14, **kw):
+    return Q.build(sources(install), ACCOUNTS, PROVIDERS, PRICES, now, horizon=now - days * DAY, **kw)
+
+
+def step_through(install, start, end, rng, cache=None, *, steps=(300, 600, 600, 1200, 3600), days=14):
+    """Updates as the gateway's worker makes them while the files grow, the cache saved and loaded now
+    and then. Returns the cache and the longest update in seconds."""
+    import time
+    t = start
+    install.at(t)
+    cache = cache or build(install, t, days)
+    worst = 0
+    while t < end:
+        t = min(end, t + rng.choice(steps))
+        install.at(t, partial=rng.random() < .3)
+        if rng.random() < .2:
+            cache = Q.QuotaCache.loads(cache.dumps(), ACCOUNTS, PROVIDERS, PRICES, 5, cache.fingerprint)
+        began = time.perf_counter()
+        cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, t)
+        assert not rebuilt, f"rebuilt at {t}"
+        worst = max(worst, time.perf_counter() - began)
+    return cache, worst
+
+
+with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
+    root = Path(scratch)
+    start = NOW - 3 * DAY
+    records, samples, points = S.generate(start, NOW - 600, per_day=1500, seed=3,
+                                          legacy_until=start + .3 * DAY, max_duration=900)
+    whole = S.Install(root / "whole", records, samples, points, rotate_every=700)
+    whole.at(NOW)
+    built = build(whole, NOW)
+    report = built.report(NOW, billing=BILLING)
+    weekly = json.loads((whole.state / "usage_history.json").read_text())
+    provider = json.loads((whole.state / "provider_quota_history.json").read_text())
+    reference, earliest = REF.analyse(reversed(records), weekly, provider, ACCOUNTS, PROVIDERS, NOW - 14 * DAY,
+                                      NOW, 5, PRICES)
+    REF.add_subscription_values(reference, {("claude", "a"): 100, ("openai", "work"): 200})
+    new, old = keyed(report["series"]), keyed(reference)
+    check("a scan gives the series of the computation it replaced, number for number",
+          new.keys() == old.keys() and all({k: new[key][k] for k in old[key]} == old[key] for key in old)
+          and report["audit"]["from"] == earliest)
+    check("the synthetic data exercises priced, sampled, legacy, Fable-fit and OpenAI intervals",
+          sum(row["cost_intervals"] for row in reference) > 300
+          and old["claude", "b", "7d", None]["sampled_intervals"] > 5
+          and old["claude", "a", "7d", None]["legacy_history_samples"] > 5
+          and old["claude", "a", "5h", None]["completion_time_readings"] > 50
+          and old["claude", "b", "7d", None]["fable_fit"]["fable_usd_per_percent"] is not None
+          and old["openai", "work", "codex", 10080]["cost_intervals"] > 5
+          and old["claude", "a", "7d", None]["value_multiple"] is not None)
+
+    stepped = S.Install(root / "stepped", records, samples, points, rotate_every=700)
+    cache, worst = step_through(stepped, start + 600, NOW, random.Random(5))
+    stepped.at(NOW)
+    check("updates every few minutes, with rotations, compressions and half-written lines, end where a "
+          "fresh scan does", cache.report(NOW, billing=BILLING) == report)
+    check("an update reads only what was written since the last one", worst < 1)
+    check("a saved cache loads back to the same report",
+          Q.QuotaCache.loads(cache.dumps(), ACCOUNTS, PROVIDERS, PRICES, 5, cache.fingerprint)
+          .report(NOW, billing=BILLING) == report)
+    check("updates keep only a day of readings for the pace and two hours of unfolded lines",
+          all(not s.recent or s.recent[0][0] >= NOW - 2 * Q.MARGIN_S - DAY for s in cache.series.values())
+          and all(item[0] >= NOW - Q.MARGIN_S for item in cache.buffer))
+
+    # Forty days at a lower rate: history moves to the archive's day files and audit files are all
+    # compressed. The archive lets a fresh scan see what the updates saw.
+    start = NOW - 40 * DAY
+    long_data = S.generate(start, NOW - 600, per_day=150, seed=11, max_duration=600)
+    archived = S.Install(root / "archived", *long_data, rotate_every=500, keep_plain=0)
+    cache, _ = step_through(archived, start + 600, NOW, random.Random(7), steps=(7200, 14400, 21600), days=45)
+    archived.at(NOW)
+    fresh = build(archived, NOW, 45)
+    check("weekly and OpenAI history older than 31 days is read from the archive",
+          any(archived.archive.glob("weekly-*.jsonl.gz")) and any(archived.archive.glob("quota-*.jsonl.gz"))
+          and len(json.loads((archived.state / "usage_history.json").read_text())) < len(long_data[1]))
+    check("forty days of updates and one scan of the archive give the same 40-day report",
+          cache.report(NOW, days=40, billing=BILLING) == fresh.report(NOW, days=40, billing=BILLING))
+    window = fresh.report(NOW, days=14)
+    general = keyed(window["series"])["claude", "a", "7d", None]
+    whole_span = keyed(fresh.report(NOW, days=40)["series"])["claude", "a", "7d", None]
+    check("a 14-day report counts the stretches that start in it",
+          0 < general["intervals"] < whole_span["intervals"]
+          and sum(start >= NOW - 14 * DAY for start, *_ in fresh.series["claude", "a", "7d", None].stretches)
+          == general["intervals"])
+
+    # Files that do not continue what was read.
+    start = NOW - 2 * DAY
+    small = S.generate(start, NOW - 600, per_day=600, seed=5)
+    install = S.Install(root / "small", *small, rotate_every=150, keep_plain=1)
+    cache, _ = step_through(install, start + 600, NOW - DAY, random.Random(3))
+    before = cache.report(NOW - DAY)
+    rotated = sorted(install.logs.glob("audit-*"))
+    rotated[0].unlink()
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+    check("the oldest rotated file pruned (audit_keep_days) keeps what was read from it",
+          not rebuilt and cache.report(NOW - DAY) == before)
+    rotated[3].unlink()
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+    check("a rotated file gone from the middle rebuilds the cache", rebuilt)
+    data = install.audit.read_bytes()
+    install.audit.unlink()
+    install.audit.write_bytes(data)
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+    check("a live audit file replaced without a rotation rebuilds the cache", rebuilt)
+    install.audit.write_bytes(data[:len(data) // 2])
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+    check("a truncated live audit file rebuilds the cache", rebuilt)
+    os.rename(install.audit, install.logs / "audit-20000101T000000.000000Z.jsonl")
+    install.audit.touch()
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+    check("a rotated file older than the newest one read rebuilds the cache", rebuilt)
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS | {"c"}, PROVIDERS, PRICES, NOW - DAY)
+    check("another set of accounts rebuilds the cache", rebuilt and cache.accounts == ACCOUNTS | {"c"})
+    cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES | {"opus": [1, 1]}, NOW - DAY)
+    check("other prices rebuild the cache", rebuilt)
+    cache, _ = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW - DAY)
+
+    saved = root / Q.CACHE_NAME
+    saved.write_bytes(cache.dumps())
+    check("a saved cache loads when prices, accounts, providers and step match",
+          Q.load_cache(saved, ACCOUNTS, PROVIDERS, PRICES) is not None
+          and Q.load_cache(saved, ACCOUNTS, PROVIDERS, PRICES, min_step=10) is None
+          and Q.load_cache(saved, ACCOUNTS, PROVIDERS - {"work"}, PRICES) is None)
+    saved.write_bytes(cache.dumps()[:-100])
+    check("a cache cut short by a crash is not loaded", Q.load_cache(saved, ACCOUNTS, PROVIDERS, PRICES) is None)
+    document = json.loads(gzip.decompress(cache.dumps()))
+    saved.write_bytes(gzip.compress(json.dumps(document | {"version": Q.CACHE_VERSION - 1}).encode()))
+    check("a cache from an older version is not loaded", Q.load_cache(saved, ACCOUNTS, PROVIDERS, PRICES) is None)
+
+    # A request written more than MARGIN_S after its headers arrived is late for both.
+    late = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=9, max_duration=60)[0]
+    stream = dict(late[len(late) // 2])
+    if "util_at" in stream:
+        stream["util_at"] -= Q.MARGIN_S + 3600
+        late[len(late) // 2] = stream
+    install = S.Install(root / "late", late, [], {}, rotate_every=10_000)
+    cache, _ = step_through(install, NOW - DAY + 600, NOW, random.Random(1), steps=(600,))
+    fresh = build(install, NOW)
+    check("a reading written over two hours late is left out by updates and by a scan, and counted",
+          cache.late == fresh.late == 1 and cache.report(NOW) == fresh.report(NOW))
+
+    # The gateway's worker: load or build, extend, save 0600, report 14 days.
+    gateway = S.Install(root / "gateway", *S.generate(NOW - 2 * DAY, NOW - 600, per_day=300, seed=2,
+                                                       accounts=("acct-1",)), rotate_every=200)
+    stop = threading.Event()
+    path = gateway.state / Q.CACHE_NAME
+    gateway_patch = dict(AUDIT_PATH=gateway.audit, HISTORY_PATH=gateway.state / "usage_history.json",
+                         QUOTA_HISTORY_PATH=gateway.state / "provider_quota_history.json",
+                         ARCHIVE_DIR=gateway.archive, QUOTA_CACHE_PATH=path, QUOTA_CACHE=None)
+    clock = [NOW - DAY]
+    with patch.multiple(R, **gateway_patch), patch.object(R, "quota_histories", lambda: {"work": None}), \
+            patch.object(R.time, "time", lambda: clock[0]):
+        gateway.at(clock[0])
+        payload, errors, write_error = R.compute_quota_rate(stop)
+        first = R.QUOTA_CACHE[1]
+        check("the worker builds the cache once and saves it owner-only",
+              write_error is None and path.exists() and stat.S_IMODE(path.stat().st_mode) == 0o600
+              and json.loads(payload)["status"] == "ready" and first.built_at == clock[0])
+        clock[0] += 600
+        gateway.at(clock[0])
+        R.compute_quota_rate(stop)
+        check("the next run extends the cache in memory instead of rebuilding it",
+              R.QUOTA_CACHE[1] is first and first.updated_at == clock[0] and first.built_at == NOW - DAY)
+        R.QUOTA_CACHE = None
+        clock[0] += 600
+        gateway.at(clock[0])
+        R.compute_quota_rate(stop)
+        check("after a restart the saved cache is loaded and extended, not rebuilt",
+              R.QUOTA_CACHE[1].built_at == NOW - DAY and R.QUOTA_CACHE[1].updated_at == clock[0])
+        path.write_bytes(path.read_bytes()[:50])
+        R.QUOTA_CACHE = None
+        clock[0] += 600
+        gateway.at(clock[0])
+        R.compute_quota_rate(stop)
+        check("a damaged cache file is rebuilt from the archive", R.QUOTA_CACHE[1].built_at == clock[0])
+        stop.set()
+        R.QUOTA_CACHE = None
+        try:
+            R.compute_quota_rate(stop)
+            stopped = False
+        except Q.ScanStopped:
+            stopped = True
+        check("a stopped update leaves no half-updated cache behind", stopped and R.QUOTA_CACHE is None)
+
+print(f"all {PASS} checks passed")
