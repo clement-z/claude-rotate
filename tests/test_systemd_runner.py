@@ -291,11 +291,15 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 seen['supervisor'] = os.environ.get('CLAUDE_ROTATE_SUPERVISOR')
                 return {} if name == 'CFG' else object()
 
-        with patch.dict(os.environ), patch.dict(sys.modules, {'rotator': Rotator('rotator')}), \
-                patch.object(runner, 'SystemdServer', FakeServer):
-            os.environ.pop('CLAUDE_ROTATE_SUPERVISOR', None)
-            await runner.run()
-        self.assertEqual(seen['supervisor'], 'systemd')
+        for notify, expected in (('/run/systemd/notify', 'systemd'), (None, None)):
+            with patch.dict(os.environ), patch.dict(sys.modules, {'rotator': Rotator('rotator')}), \
+                    patch.object(runner, 'SystemdServer', FakeServer):
+                os.environ.pop('CLAUDE_ROTATE_SUPERVISOR', None)
+                os.environ.pop('NOTIFY_SOCKET', None)
+                if notify:
+                    os.environ['NOTIFY_SOCKET'] = notify
+                await runner.run()
+            self.assertEqual(seen['supervisor'], expected, 'only under systemd (NOTIFY_SOCKET)')
 
 
 if __name__ == '__main__':

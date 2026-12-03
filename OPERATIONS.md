@@ -47,7 +47,7 @@ user and restart as above. On a host not yet migrated they run
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
-| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. An interrupted `--finish` completes when rerun. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on. `install.sh` runs the copy and `--finish`; reruns do nothing. |
+| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on: it also moves `api-keys/` files of keys `config.json` no longer lists into the backup and restarts a running service. An interrupted `--finish` is completed only while `config.json` and `tokens/` are as it left them; otherwise they are compared as above. `install.sh` runs the copy and `--finish`; reruns do nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -321,8 +321,8 @@ the address bar and polls with headers, so a reload needs the original link.
   requests in flight finish for up to 30 s, saves its state and exits; systemd
   starts it again after `RestartSec` (10 s) plus its startup, and the panel waits
   until it answers. The button shows only when something will start the gateway
-  again: under `deploy/systemd_runner.py`, which sets
-  `CLAUDE_ROTATE_SUPERVISOR=systemd`, or under launchd with the example plist's
+  again: under systemd, where `deploy/systemd_runner.py` (seeing `NOTIFY_SOCKET`)
+  sets `CLAUDE_ROTATE_SUPERVISOR=systemd`, or under launchd with the example plist's
   label (`XPC_SERVICE_NAME` equal to `com.example.claude-rotate`, `KeepAlive`
   true; keep that label if you copy the plist). A shell's `INVOCATION_ID` or
   `XPC_SERVICE_NAME` alone does not count. Otherwise `/rotate/status` has

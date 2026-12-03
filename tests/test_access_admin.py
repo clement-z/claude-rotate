@@ -235,6 +235,26 @@ sys.exit(main(["migrate-access", "--finish"]))
               and len(list(next(f.etc.glob("pre-access-*")).glob("tokens/api-key.*"))) == 5, r)
     finally:
         f.cleanup()
+    # F1: interrupted, then a rollback without --revert: config.json restored, a revocation on the old release.
+    f = Fixture()
+    try:
+        legacy(f)
+        f.set_active(False)
+        assert f.run("migrate-access").returncode == 0
+        killed = subprocess.run([sys.executable, "-c", script, str(ROOT / "deploy" / "claude_rotate_admin.py")],
+                                env=f.env, capture_output=True, text=True, timeout=30)
+        assert killed.returncode == 9, killed
+        restored = json.loads((next(f.etc.glob("pre-access-*")) / "config.json").read_text())
+        del restored["devices"]["laptop"]  # remove-user stolen-laptop on the old release
+        f.config.write_text(json.dumps(restored, indent=2))
+        doc = f.access.read_bytes()
+        for args in (("migrate-access",), ("migrate-access", "--finish")):
+            r = f.run(*args)
+            check(f"after a rollback, {' '.join(args)} compares instead of trusting the pending flag",
+                  r.returncode == 1 and "device 'laptop' only in access.json" in r.stderr
+                  and f.access.read_bytes() == doc and "laptop" not in f.cfg()["devices"], r)
+    finally:
+        f.cleanup()
 
 
 def test_conflicts():
@@ -264,13 +284,22 @@ def test_conflicts():
         r = f.run("migrate-access", "--keep-config")
         check("--keep-config refuses a config.json without devices: it would revoke every key",
               r.returncode == 1 and "no devices" in r.stderr and f.access.read_bytes() == state[f.access], r)
+        stripped["api_key_sets"]["router"]["keys"] = ["shared"]  # router-1 'route' dropped on the old release
         f.config.write_text(json.dumps(stripped, indent=2))
+        f.set_active(True)
+        f.reset_calls()
         r = f.run("migrate-access", "--keep-config")
         doc = json.loads(f.access.read_text())
         check("--keep-config: access.json and api-keys/ follow config.json and tokens/, the old access.json kept",
               r.returncode == 0 and "added-later" in doc["devices"] and "laptop" not in doc["devices"]
               and (f.api_keys / "api-key.first.token").read_text() == "fake-secret-first-replaced"
               and any((b / "access.json").exists() for b in backups(f)), r)
+        check("--keep-config moves api-keys/ files of keys config.json no longer lists into the backup",
+              not (f.api_keys / "api-key.route.token").exists()
+              and any((b / "api-keys/api-key.route.token").exists() for b in backups(f)), r)
+        check("--keep-config restarts a running gateway so the kept revocations hold",
+              any(c.startswith("restart") for c in f.calls()) and "is live" in r.stdout, (r, f.calls()))
+        f.set_active(False)
         r = f.run("migrate-access", "--finish")
         check("then --finish completes", r.returncode == 0 and "devices" not in f.cfg(), r)
         g = Fixture()
@@ -452,6 +481,12 @@ def test_commands_through_a_running_gateway():
               and not any("restart" in c for c in f.calls()), (r, gateway.auths[-2:]))
         for other in ("pinned", "paid"):
             assert f.run("remove-user", other, "--offline").returncode == 0
+        assert f.run("grant", "laptop", "openrouter", "--offline").returncode == 0
+        f.reset_calls()
+        r = f.run("revoke", "laptop", "openrouter", input="246810\n")
+        check("revoking another provider of the last anthropic device still goes through the gateway as it",
+              r.returncode == 0 and "is live" in r.stdout and gateway.auths[-1] == "Bearer dev-laptop-0123456789abcdef"
+              and gateway.posts[-1][1]["action"] == "ungrant" and not any("restart" in c for c in f.calls()), r)
         r = f.run("remove-user", "laptop", input="246810\n")
         check("the last device with the anthropic grant is revoked here, with a warning",
               r.returncode == 0 and "warning" in r.stdout and "laptop" not in f.view()["devices"], r)

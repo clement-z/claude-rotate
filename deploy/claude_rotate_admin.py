@@ -919,6 +919,17 @@ def access_differences(raw: dict, doc: dict) -> list:
     return lines
 
 
+def finish_pending(raw: dict, record) -> bool:
+    """An interrupted --finish, and nothing changed since: config.json's entries are gone or as
+    recorded, and the key files left in tokens/ are the recorded ones. A rollback that restored
+    config.json and changed it is compared like any other difference."""
+    if not (record and record.get("finishing")):
+        return False
+    keys = record.get("keys") or {}
+    return (config_entries(raw) in ({}, record.get("entries"))
+            and all(keys.get(path.name) == digest(path) for path in token_key_files()))
+
+
 def unchanged_since_copy(raw: dict, record) -> bool:
     return (record is not None and record.get("entries") == config_entries(raw)
             and record.get("keys") == {path.name: digest(path) for path in token_key_files()})
@@ -979,7 +990,7 @@ def migrate_access(keep=None) -> bool:
         if not present and not token_key_files():
             return False
         record, doc = read_record(), read_access()
-        if record and record.get("finishing"):
+        if finish_pending(raw, record):
             out("an interrupted migrate-access --finish is pending: rerun it once this release runs")
             return False
         differences = [] if unchanged_since_copy(raw, record) else access_differences(raw, doc)
@@ -995,7 +1006,20 @@ def migrate_access(keep=None) -> bool:
             write_private_file(backup / "access.json", api_key_config.access_text(doc), 0o600, owner_uid(),
                                os.getegid())
             copy_access(raw)
-            out(f"access.json replaced from config.json; the previous access.json is in {backup}")
+            listed = {api_key_config.token_name(name) for spec in object_fields(raw.get("api_key_sets")).values()
+                      if isinstance(spec, dict) for name in spec.get("keys") or ()}
+            stale = [p for p in API_KEYS.iterdir() if api_key_config.is_token_name(p.name) and p.name not in listed]
+            if stale:  # keys config.json no longer lists: out of api-keys/, kept in the backup
+                (backup / "api-keys").mkdir(mode=0o700)
+                for path in stale:
+                    os.rename(path, backup / "api-keys" / path.name)
+                fsync_dir(API_KEYS)
+            out(f"access.json and api-keys/ replaced from config.json and tokens/; the previous access.json "
+                f"and any key no longer listed are in {backup}")
+            if systemctl_available() and is_active():  # the running gateway still holds the old tables
+                write_record(backup, raw)
+                activate(load_config(), what="access.json from config.json")
+                return True
         else:
             out(f"access.json kept; config.json's differing copies stay until --finish moves them to {backup}")
         write_record(backup, raw)
@@ -1021,7 +1045,7 @@ def finish_migration() -> bool:
     if not config_entries(raw) and not keys:
         MIGRATION.unlink(missing_ok=True)
         return False
-    finishing = bool(record and record.get("finishing"))
+    finishing = finish_pending(raw, record)
     if not finishing and not unchanged_since_copy(raw, record) and (
             differences := access_differences(raw, read_access())):
         raise Refused("config.json changed since the copy to access.json:\n  " + "\n  ".join(differences)
@@ -1117,8 +1141,9 @@ def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, 
 
 def live_change(cfg: dict, body: dict, pin: str, secret) -> tuple[dict | None, str | None]:
     """The gateway's answer, or why the change should be made here instead."""
-    # The panel will not revoke the device it runs as: act as another one when the target is ours.
-    target = body.get("device") if body["action"] in ("remove_device", "ungrant") else None
+    # The panel will not revoke the device it runs as, nor its anthropic grant: act as another one then.
+    target = body.get("device") if body["action"] == "remove_device" or (
+        body["action"] == "ungrant" and ANTHROPIC in (body.get("providers") or ())) else None
     key = panel_key(cfg, avoid=target)
     if key is None:
         return None, f"no other device with the anthropic grant to reach the gateway as, '{target}' being the last"
