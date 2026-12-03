@@ -72,12 +72,11 @@ def older_release_sets(sets: dict) -> dict:
     """The sets as a release before the fixed OpenRouter upstream reads them: openrouter sets
     with their upstream, anthropic and openai sets without one."""
     older = {}
-    for name, spec in sets.items():
-        spec = dict(spec)
-        if spec.get("provider") == "openrouter":
+    for name, spec in sets.items():  # a malformed entry is left as it is, for the release to refuse
+        if isinstance(spec, dict) and spec.get("provider") == "openrouter":
             spec = {"provider": "openrouter", "upstream": API_ORIGINS["openrouter"], "keys": spec.get("keys")}
-        elif spec.get("provider") in API_ORIGINS:
-            spec.pop("upstream", None)
+        elif isinstance(spec, dict) and spec.get("provider") in API_ORIGINS:
+            spec = {field: value for field, value in spec.items() if field != "upstream"}
         older[name] = spec
     return older
 

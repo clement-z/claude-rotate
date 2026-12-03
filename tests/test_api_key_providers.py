@@ -142,6 +142,7 @@ def test_older_release_form():
                     "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]}}
           and sets == before, older)
     check("this release reads the older form", refusal(K.key_sets, cfg_with(older)) is None)
+    check("a malformed entry passes through unchanged", K.older_release_sets({"x": ["junk"]}) == {"x": ["junk"]})
     old = old_module()
     if old is None:
         print(f"skip: git has no {OLD_RELEASE}")
