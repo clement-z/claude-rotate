@@ -50,6 +50,10 @@ class Archive:
         self.listed: list | None = None
         self.first: tuple | None = None  # (day, exact oldest time in it), once that file was read
 
+    def at(self, directory: Path) -> "Archive":
+        """The same kind of archive in another directory (for tests)."""
+        return Archive(directory, self.kind, self.ts, self.key, self.valid)
+
     def path(self, day: str) -> Path:
         return self.dir / f"{self.kind}-{day}.jsonl.gz"
 
