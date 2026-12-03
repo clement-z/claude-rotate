@@ -254,10 +254,11 @@ check("a reset time moved later with no drop adds no spend: 4 points in 4 h",
       out["projection"][:3] == [[t0, 14], [t0 + 60 * H, 74], [t0 + 60 * H, 0]] and out["eta"] == t0 + 160 * H)
 
 R.HISTORY_PATH = tmp / "usage_history.json"
+R.WEEKLY_ARCHIVE, R.QUOTA_ARCHIVE = R.WEEKLY_ARCHIVE.at(tmp / "history"), R.QUOTA_ARCHIVE.at(tmp / "history")
 R.HISTORY = [{"ts": now - 32 * 86400, "accounts": {"a": [0.1, old_a]}}]
 R.record_history(now)
-check("history sample saved, 32-day-old one dropped (31 days kept)",
-      [h["ts"] for h in R.HISTORY] == [round(now)]
+check("history sample saved, 32-day-old one archived (31 days kept)",
+      [h["ts"] for h in R.HISTORY] == [round(now)] and R.WEEKLY_ARCHIVE.days()
       and json.loads(R.HISTORY_PATH.read_text()) == R.HISTORY)
 R.record_history(now + 600)
 R.record_history(now + 1801)  # stored ts is rounded

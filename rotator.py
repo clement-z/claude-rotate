@@ -36,6 +36,7 @@ A device key given as a string reaches the Claude accounts only; an object
 import asyncio
 import base64
 import binascii
+import concurrent.futures
 import copy
 import gzip
 import hashlib
@@ -45,6 +46,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import sys
@@ -66,6 +68,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 
 import api_key_config
+import history_archive
 import pricing
 import providers
 import quota_rate
@@ -97,6 +100,8 @@ async def lifespan(app):
     global LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT
     LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT = None, False, time.time()
     quota_stop = start_quota_rate_worker()
+    start_audit_compression()  # finishes a compression a stop interrupted
+    rebuild_stop = start_rollup_rebuild(asyncio.get_running_loop())
     refresh = asyncio.create_task(refresh_loop())
     refresh.add_done_callback(refresh_done)
     tasks = [refresh, asyncio.create_task(providers.maintain_loop(PROVIDERS))]
@@ -106,6 +111,7 @@ async def lifespan(app):
         yield
     finally:
         quota_stop.set()
+        rebuild_stop.set()
         tasks.extend(_CONFIRM_TASKS.values())
         for task in tasks:
             task.cancel()
@@ -288,7 +294,8 @@ IMAGE_LINE_MAX = 8  # image requests that may wait for one of those slots
 AUDIT_CACHE_RECORDS = resource_limit("audit_cache_records", 100_000)
 AUDIT_CACHE_BYTES = resource_limit("audit_cache_bytes", 32 * 1024 * 1024)
 AUDIT_MAX_BYTES = resource_limit("audit_max_bytes", 16 * 1024 * 1024, minimum=4096)
-AUDIT_BACKUPS = resource_limit("audit_backups", 4)
+AUDIT_BACKUPS = resource_limit("audit_backups", 4)  # accepted from older configs: rotated files are now kept
+AUDIT_KEEP_DAYS = resource_limit("audit_keep_days", 0, allow_zero=True)  # 0 keeps every compressed audit file
 
 
 class RequestAdmission:
@@ -736,12 +743,132 @@ def _write_audit(rec: dict) -> None:
     if len(line) > AUDIT_MAX_BYTES:
         raise ValueError("audit_max_bytes is too small for one audit record")
     if AUDIT_PATH.exists() and AUDIT_PATH.stat().st_size + len(line) > AUDIT_MAX_BYTES:
-        for n in range(AUDIT_BACKUPS, 0, -1):
-            source = AUDIT_PATH if n == 1 else Path(f"{AUDIT_PATH}.{n - 1}")
-            if source.exists():
-                source.replace(Path(f"{AUDIT_PATH}.{n}"))
+        target, at = rotated_audit_path(time.time())
+        AUDIT_PATH.replace(target)
+        AUDIT_ROTATED[AUDIT_PATH] = at
+        start_audit_compression()
     with AUDIT_PATH.open("ab") as f:
         f.write(line)
+
+
+# Rotated audit files: audit.jsonl is renamed audit-STAMP.jsonl (STAMP its rotation time in UTC),
+# then a thread compresses it to audit-STAMP.jsonl.gz and removes the plain copy. Nothing is
+# deleted unless audit_keep_days is set. Readers take the .gz when both exist.
+AUDIT_ROTATED: dict = {}  # audit path -> its latest rotation (or None), for the stats cache, once looked up
+AUDIT_ERRORS: deque = deque(maxlen=32)  # (operation, error) from the compression thread
+_AUDIT_JOB = {"thread": None, "again": False}
+_AUDIT_JOB_LOCK = threading.Lock()
+
+
+def rotated_audit_path(at: float) -> tuple:
+    """A free rotation name for time `at` (moved on by microseconds if taken), and its time."""
+    stem, suffix, _ = quota_rate.audit_name(AUDIT_PATH.name)
+    micros = int(at * 1e6)
+    while True:  # a name no plain or compressed file has yet
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(micros // 1_000_000)) + f".{micros % 1_000_000:06d}Z"
+        path = AUDIT_PATH.with_name(f"{stem}-{stamp}{suffix}")
+        if not path.exists() and not path.with_name(path.name + ".gz").exists():
+            return path, micros / 1e6
+        micros += 1
+
+
+def start_audit_compression() -> threading.Thread:
+    """Compress rotated audit files in a thread; one runs at a time and runs again if asked meanwhile."""
+    def run():
+        while True:
+            try:
+                maintain_audit_files(time.time())
+            except Exception as exc:  # the thread must not die silently
+                AUDIT_ERRORS.append(("audit_compress", exc))
+            with _AUDIT_JOB_LOCK:
+                if not _AUDIT_JOB["again"]:
+                    _AUDIT_JOB["thread"] = None
+                    return
+                _AUDIT_JOB["again"] = False
+
+    with _AUDIT_JOB_LOCK:
+        thread = _AUDIT_JOB["thread"]
+        if thread is not None and thread.is_alive():
+            _AUDIT_JOB["again"] = True
+            return thread
+        thread = _AUDIT_JOB["thread"] = threading.Thread(target=run, name="audit-compress", daemon=True)
+        thread.start()
+        return thread
+
+
+def maintain_audit_files(now: float) -> None:
+    """Off the event loop. Numbered copies from older releases get rotation names (from their mtime,
+    oldest first); a leftover temporary file is removed; each plain rotated file is compressed: the
+    .gz is written under a temporary name, synced and renamed into place, then the plain file is
+    removed, so a crash at any point loses nothing and the next start finishes. With audit_keep_days,
+    compressed files rotated before that many days ago are deleted."""
+    directory = AUDIT_PATH.parent
+    stem, suffix, pattern = quota_rate.audit_name(AUDIT_PATH.name)
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:  # no audit record written yet
+        return
+    floor = 0
+    for name, _ in reversed(quota_rate.rotated_audit_files(AUDIT_PATH.name, names)):
+        path = directory / name
+        if name.startswith(AUDIT_PATH.name + "."):  # numbered: oldest is the highest number
+            target, floor = rotated_audit_path(max(path.stat().st_mtime, floor + 1e-6))
+            path.replace(target)
+        else:
+            floor = max(floor, quota_rate.stamp_time(pattern.fullmatch(name)[1]))
+    names = os.listdir(directory)
+    for name in names:
+        if name.startswith(f".{stem}-") and name.endswith(".gz.tmp"):
+            (directory / name).unlink(missing_ok=True)
+    for name in sorted(names):
+        m = pattern.fullmatch(name)
+        if not m or m[2]:
+            continue
+        path, packed = directory / name, directory / (name + ".gz")
+        if packed.exists():  # renamed into place before a crash: the plain copy is redundant
+            path.unlink(missing_ok=True)
+            continue
+        tmp = directory / f".{name}.gz.tmp"
+        try:
+            with path.open("rb") as source, os.fdopen(
+                    os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
+                with gzip.GzipFile(filename=name, mode="wb", fileobj=out, compresslevel=6,
+                                   mtime=int(quota_rate.stamp_time(m[1]))) as z:
+                    shutil.copyfileobj(source, z, 1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
+            tmp.replace(packed)
+            providers.fsync_directory(directory)
+            path.unlink()
+            providers.fsync_directory(directory)
+        except OSError as exc:
+            AUDIT_ERRORS.append(("audit_compress", exc))
+            tmp.unlink(missing_ok=True)
+    if AUDIT_KEEP_DAYS:
+        for name in os.listdir(directory):
+            m = pattern.fullmatch(name)
+            if m and m[2] and quota_rate.stamp_time(m[1]) < now - AUDIT_KEEP_DAYS * 86400:
+                try:
+                    (directory / name).unlink()
+                except OSError as exc:
+                    AUDIT_ERRORS.append(("audit_prune", exc))
+
+
+def report_audit_errors() -> None:
+    while AUDIT_ERRORS:
+        storage_error(*AUDIT_ERRORS.popleft())
+
+
+def latest_audit_rotation() -> float | None:
+    if AUDIT_PATH not in AUDIT_ROTATED:
+        try:
+            newest = quota_rate.rotated_audit_files(AUDIT_PATH.name, os.listdir(AUDIT_PATH.parent))
+            name, at = newest[0] if newest else (None, None)
+            AUDIT_ROTATED[AUDIT_PATH] = (at if at is not None or name is None
+                                         else (AUDIT_PATH.parent / name).stat().st_mtime)
+        except OSError:
+            return None
+    return AUDIT_ROTATED[AUDIT_PATH]
 
 
 def account_claims(info: dict) -> dict:
@@ -1474,7 +1601,7 @@ async def refresh_cycle(sweep: asyncio.Task | None) -> asyncio.Task | None:
     now = time.time()
     for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()),
                        (save_quotas, ()), (save_quota_history, (now,)), (save_ratelimit_headers, ()),
-                       (maintain_usage_resets, (now,)), (save_storage_errors, ())):
+                       (maintain_usage_resets, (now,)), (report_audit_errors, ()), (save_storage_errors, ())):
         try:
             step(*args)
         except Exception as exc:
@@ -1941,6 +2068,49 @@ def save_quotas() -> None:
 QUOTA_HISTORY_PATH = STATE_PATH.with_name("provider_quota_history.json")
 QUOTA_HISTORY_VERSION = 1
 QUOTA_HISTORY_CLEANUP = False
+QUOTA_ORPHANS: dict = {}  # removed providers' saved history -> QuotaHistory, until archived
+ARCHIVE_DIR = STATE_PATH.with_name("history")
+
+
+def quota_record_ok(r) -> bool:
+    return (isinstance(r, list) and len(r) == 4 and isinstance(r[0], str) and isinstance(r[1], str)
+            and type(r[2]) is int and isinstance(r[3], list) and len(r[3]) == 4 and providers.number(r[3][0]))
+
+
+def weekly_record_ok(r) -> bool:
+    return (isinstance(r, dict) and providers.number(r.get("ts")) and isinstance(r.get("accounts"), dict)
+            and all(isinstance(v, list) and len(v) == 2 and all(providers.number(x) for x in v)
+                    for v in r["accounts"].values()))
+
+
+# [provider, limit, minutes, reading] and usage_history.json's samples, once older than the live window.
+QUOTA_ARCHIVE = history_archive.Archive(ARCHIVE_DIR, "quota", lambda r: r[3][0], lambda r: tuple(r[:3]), quota_record_ok)
+WEEKLY_ARCHIVE = history_archive.Archive(ARCHIVE_DIR, "weekly", lambda r: r["ts"], lambda r: "", weekly_record_ok)
+
+
+def archive_records(store: history_archive.Archive, records: list, operation: str) -> bool:
+    """Append records that leave the live window; False (and a storage error) if they must stay in it."""
+    try:
+        damaged = store.append(records)
+    except history_archive.Busy:
+        return False  # a request is reading it: the next cycle writes
+    except OSError as exc:
+        storage_error(operation, exc)
+        return False
+    for _, exc in damaged:
+        storage_error("history_archive_damaged", exc)
+    return True
+
+
+# Archive reads get a thread of their own, so a cold read never waits behind the proxy's to_thread work.
+ARCHIVE_READER = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="history-archive")
+
+
+async def read_archived(store: history_archive.Archive, start: float, end: float) -> list:
+    records, damaged = await asyncio.get_running_loop().run_in_executor(ARCHIVE_READER, store.window, start, end)
+    for _, exc in damaged:
+        storage_error("history_archive_damaged", exc)
+    return records
 
 
 def quota_histories() -> dict:
@@ -1967,8 +2137,12 @@ def load_quota_history() -> None:
         print(f"warning: ignoring {QUOTA_HISTORY_PATH} (unsupported history format)", file=sys.stderr)
         return
     now = time.time()
-    cutoff = now - HISTORY_DAYS * 86400
-    for name, history in quota_histories().items():
+    QUOTA_ORPHANS.clear()
+    histories = quota_histories()
+    for name in saved["providers"]:
+        if isinstance(name, str) and name not in histories:  # a removed provider: its history goes to the archive
+            histories[name] = QUOTA_ORPHANS[name] = providers.QuotaHistory()
+    for name, history in histories.items():
         series = saved["providers"].get(name)
         if not isinstance(series, list):
             continue
@@ -1976,19 +2150,36 @@ def load_quota_history() -> None:
             if not isinstance(entry, dict) or not isinstance(entry.get("points"), list):
                 continue
             for point in entry["points"]:
-                if (isinstance(point, list) and len(point) == 4
-                        and providers.number(point[0]) and cutoff <= point[0] <= now):
+                # Readings older than the live window stay until the next save archives them.
+                if isinstance(point, list) and len(point) == 4 and providers.number(point[0]) and point[0] <= now:
                     history.add(entry.get("limit"), entry.get("minutes"), point)
-        history.cap_series()
+        if name not in QUOTA_ORPHANS:
+            history.cap_series()
         history.dirty = False
     QUOTA_HISTORY_CLEANUP = saved["providers"] != quota_history_snapshot(now)
 
 
 def save_quota_history(now: float) -> None:
     global QUOTA_HISTORY_CLEANUP
-    histories = quota_histories().values()
+    by_name = quota_histories()
+    histories = by_name.values()
     for history in histories:
-        history.prune(now)
+        history.prune(now, float("-inf"))  # thin first: the archive gets what the live file kept
+    cutoff = providers.history_cutoff(now)
+    # Readings leaving the live window, those a bound evicted, and every reading of a removed provider.
+    batch = [[name, limit, minutes, point] for name, history in by_name.items()
+             for limit, minutes, point in history.expired(cutoff) + history.evicted]
+    batch += [[name, limit, minutes, point] for name, history in QUOTA_ORPHANS.items()
+              for limit, minutes, point in history.expired(float("inf"))]
+    if batch and not archive_records(QUOTA_ARCHIVE, batch, "quota_history_archive"):
+        cutoff = float("-inf")  # kept live (and removed providers in the live file) until it can be written
+    elif batch:
+        QUOTA_HISTORY_CLEANUP = QUOTA_HISTORY_CLEANUP or bool(QUOTA_ORPHANS)
+        QUOTA_ORPHANS.clear()
+        for history in histories:
+            history.evicted.clear()
+    for history in histories:
+        history.prune(now, cutoff)
     if not QUOTA_HISTORY_CLEANUP and not any(h.dirty for h in histories):
         return
     tmp = None
@@ -1996,7 +2187,8 @@ def save_quota_history(now: float) -> None:
         with tempfile.NamedTemporaryFile(mode="w", dir=QUOTA_HISTORY_PATH.parent,
                                          prefix=".provider_quota_history.", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
-            json.dump({"version": QUOTA_HISTORY_VERSION, "providers": quota_history_snapshot(now)}, f)
+            json.dump({"version": QUOTA_HISTORY_VERSION, "providers": quota_history_snapshot(now) | {
+                name: series for name, history in QUOTA_ORPHANS.items() if (series := history.snapshot(now))}}, f)
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(QUOTA_HISTORY_PATH)
@@ -2045,7 +2237,7 @@ def weekly_snapshot() -> dict:
 
 
 def record_history(now: float) -> None:
-    """One weekly-usage snapshot of every enabled account per SAMPLE_S, kept HISTORY_DAYS."""
+    """One weekly-usage snapshot of every enabled account per SAMPLE_S, kept HISTORY_DAYS, then archived."""
     if HISTORY and now - HISTORY[-1]["ts"] < SAMPLE_S:
         return
     snapshot = weekly_snapshot()
@@ -2055,12 +2247,32 @@ def record_history(now: float) -> None:
               "seen_at": {name: claim_reading(name, "7d").get("seen_at") for name in snapshot}}
     ledger_sample(HISTORY[-1] if HISTORY else None, sample)
     HISTORY.append(sample)
-    while HISTORY[0]["ts"] < now - HISTORY_DAYS * 86400:
-        HISTORY.pop(0)
+    cutoff = providers.history_cutoff(now)
+    old = next((i for i, s in enumerate(HISTORY) if s["ts"] >= cutoff), len(HISTORY))
+    if old and archive_records(WEEKLY_ARCHIVE, HISTORY[:old], "history_archive"):
+        del HISTORY[:old]
     try:
         providers.write_private(HISTORY_PATH, json.dumps(HISTORY), backup=False)
     except OSError as exc:
         storage_error("history_write", exc)
+
+
+def sample_levels(sample: dict):
+    """(name, weight then, weekly use, reset) for each account of a history sample still enabled."""
+    for name, (u, reset) in sample["accounts"].items():
+        if name in ACCOUNTS and not disabled(name):
+            # the plan in force then: an upgrade steps capacity
+            yield name, weight(name, sample["ts"]), u, reset
+
+
+def archived_series(samples: list) -> list:
+    """weekly_series's [ts, used, capacity] for archived samples."""
+    out = []
+    for sample in samples:
+        levels = list(sample_levels(sample))
+        out.append([round(sample["ts"]), round(sum(w * u for _, w, u, _ in levels) * 100, 1),
+                    round(sum(w for _, w, _, _ in levels) * 100, 1)])
+    return out
 
 
 def weekly_series(now: float) -> list:
@@ -2071,10 +2283,7 @@ def weekly_series(now: float) -> list:
     points, spent, seen = [], 0.0, {}
     for sample in HISTORY + [{"ts": now, "accounts": weekly_snapshot()}]:
         used = cap = 0.0
-        for name, (u, reset) in sample["accounts"].items():
-            if name not in ACCOUNTS or disabled(name):
-                continue
-            w = weight(name, sample["ts"])  # the plan in force then: an upgrade steps capacity
+        for name, w, u, reset in sample_levels(sample):
             last_reset, last_u = seen.get(name, (reset, u))  # first sight is a baseline
             if reset > last_reset + 3600:  # a new weekly window: all of it is new usage
                 spent += w * u
@@ -2454,6 +2663,14 @@ async def rotate_status(request: Request):
     weekly = weekly_outlook(now)
     if days:
         weekly["series"] = since(weekly["series"], now - days * 86400)
+    live = HISTORY[0]["ts"] if HISTORY else now
+    if days and days > HISTORY_DAYS:  # the older part from the archive
+        start, end = now - days * 86400, providers.history_cutoff(now)
+        samples = await read_archived(WEEKLY_ARCHIVE, start, end)
+        weekly["series"] = archived_series([s for s in samples if s["ts"] < live]) + weekly["series"]
+        weekly["archive_step"] = history_archive.step_for(end - start)
+        weekly["archive_until"] = live  # points before it come from the archive, thinned
+    weekly["history_from"] = min(t for t in (WEEKLY_ARCHIVE.oldest(), live) if t is not None)
     accounts = {}
     for name in ACCOUNTS:
         info = dict(STATE["accounts"].get(name, {}))
@@ -2535,13 +2752,36 @@ async def rotate_quota_history(request: Request):
         return JSONResponse(DAYS_REFUSED, status_code=400)
     now = time.time()
     snapshot = quota_history_snapshot(now)
+    oldest = [QUOTA_ARCHIVE.oldest()] + [entry["points"][0][0] for series in snapshot.values() for entry in series]
     for series in snapshot.values():
         for entry in series:
             if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
                 entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
-            if days:  # after the projection, which needs the whole window
+    extra = {}
+    if days and days > HISTORY_DAYS:  # the older part from the archive, for providers still configured
+        older: dict = {}
+        names = quota_histories()
+        start, end = now - days * 86400, providers.history_cutoff(now)
+        extra["archive_step"] = history_archive.step_for(end - start)
+        for name, limit, minutes, point in await read_archived(QUOTA_ARCHIVE, start, end):
+            if name in names:
+                older.setdefault((name, limit, minutes), []).append(point)
+        for (name, limit, minutes), points in older.items():
+            series = snapshot.setdefault(name, [])
+            entry = next((e for e in series if e["limit"] == limit and e["minutes"] == minutes), None)
+            if entry is None:
+                entry = {"limit": limit, "minutes": minutes, "points": []}
+                series.append(entry)
+                series.sort(key=lambda e: (e["limit"], e["minutes"]))
+            first = entry["points"][0][0] if entry["points"] else now
+            entry["points"] = [p for p in points if p[0] < first] + entry["points"]
+            entry["archive_until"] = first
+    if days:  # after the projection, which needs the whole window
+        for series in snapshot.values():
+            for entry in series:
                 entry["points"] = since(entry["points"], now - days * 86400)
-    return {"as_of": now, "providers": snapshot}
+    return {"as_of": now, "providers": snapshot,
+            "history_from": min((t for t in oldest if t is not None), default=None)} | extra
 
 
 @app.get("/rotate/quota-rate")
@@ -3260,12 +3500,65 @@ QUOTA_RATE_PENDING = b'{"status":"computing","computed_at":null,"summary":[],"fi
 QUOTA_RATE_REPORT = QUOTA_RATE_PENDING
 
 
+QUOTA_CACHE_PATH = STATE_PATH.with_name(quota_rate.CACHE_NAME)
+QUOTA_CACHE = None  # (sources, quota_rate.QuotaCache, saved at), used by the quota-rate worker thread only
+QUOTA_CACHE_SAVE_S = 3600  # a restart then reads at most an hour of audit again
+QUOTA_QUICK = None  # (sources, cache of the last 15 days) while the whole cache is still to be built
+QUOTA_QUICK_DAYS = 15
+
+
 def compute_quota_rate(stop):
+    """The panel's quota-rate report. The stretch cache is loaded from QUOTA_CACHE_PATH on the first run,
+    extended with what was written since, saved after a build and then hourly, and reported over 14
+    days. When it is missing or out of date, a run builds the last 15 days and reports them, and the
+    next run, started at once, builds the whole cache. Reading is paced (rests about as long as it
+    works) so a build of months of audit leaves the event loop the GIL half the time."""
+    global QUOTA_CACHE, QUOTA_QUICK
     accounts = {account["name"] for account in CFG["accounts"]}
+    provider_names = set(quota_histories())
     now = time.time()
-    report = quota_rate.read_report(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, accounts,
-                                    set(quota_histories()), PRICES, now,
-                                    monthly_prices=pricing.monthly_plan_prices(CFG, now), stop=stop)
+    sources = quota_rate.Sources(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, ARCHIVE_DIR)
+    known, cache, saved_at = QUOTA_CACHE or (None, None, None)
+    QUOTA_CACHE = None  # until this update completes: one stopped part way is not reused
+    pace = quota_rate.pacer(stop)
+    key = quota_rate.fingerprint(accounts, provider_names, PRICES)
+    if cache is None or known != sources:
+        cache = quota_rate.load_cache(QUOTA_CACHE_PATH, accounts, provider_names, PRICES, key=key)
+        saved_at = cache and cache.updated_at
+    rebuilt = False
+    if cache is not None and cache.fingerprint == key:
+        try:
+            cache.extend(sources, now, stop, pace=pace)
+        except quota_rate.CacheStale:
+            cache = None
+    else:
+        cache = None
+    quick = QUOTA_QUICK
+    QUOTA_QUICK = None
+    if cache is None and (quick is None or quick[0] != sources or quick[1].fingerprint != key):
+        cache = quota_rate.build(sources, accounts, provider_names, PRICES, now, horizon=now - QUOTA_QUICK_DAYS * 86400,
+                                 stop=stop, key=key, pace=pace)
+        QUOTA_QUICK = sources, cache
+        return quota_rate_payload(cache, now, stop) + (None,)
+    if cache is None:
+        cache = quota_rate.build(sources, accounts, provider_names, PRICES, now, stop=stop, key=key, pace=pace)
+        rebuilt = True
+    write_error = None
+    if not cache.incomplete and (rebuilt or saved_at is None or not now - QUOTA_CACHE_SAVE_S < saved_at <= now):
+        try:
+            providers.write_private(QUOTA_CACHE_PATH, cache.dumps(), backup=False)
+            saved_at = now
+        except OSError as exc:
+            write_error = exc
+    if not cache.incomplete:  # one built without the audit is reported, then built again next run
+        QUOTA_CACHE = sources, cache, saved_at
+    return quota_rate_payload(cache, now, stop) + (write_error,)
+
+
+def quota_rate_payload(cache, now, stop):
+    """(the panel's JSON, source errors) for a 14-day report of `cache`."""
+    plans, timelines, _ = pricing.load_billing(CFG.get("plans"), CFG["accounts"], providers=CFG.get("providers"))
+    report = cache.report(now, billing=(plans, timelines), stop=stop)
     fits = [dict(row["fable_fit"], account=row["name"]) for row in report["series"]
             if row.get("fable_fit", {}).get("fable_usd_per_percent") is not None]
     source_errors = report["source_errors"]
@@ -3286,13 +3579,17 @@ def finish_quota_rate(stop, result, error):
                 "source_errors": {"quota-rate": ["Quota report could not be computed"]},
             }).encode()
         return
-    QUOTA_RATE_REPORT, source_errors = result
+    QUOTA_RATE_REPORT, source_errors, write_error = result
     for source, errors in source_errors.items():
         storage_error("quota_rate_" + source, ValueError("; ".join(errors)))
+    if write_error is not None:
+        storage_error("quota_rate_cache", write_error)
 
 
 def quota_rate_worker(loop, stop, start_delay, interval):
     stop.wait(start_delay)
+    while not stop.is_set() and not ROLLUP_IDLE.wait(1):
+        pass  # a rollup rebuild reads the same audit files: one long read at a time
     while not stop.is_set():
         result = error = None
         try:
@@ -3309,7 +3606,7 @@ def quota_rate_worker(loop, stop, start_delay, interval):
             if stop.is_set():
                 return
             raise
-        stop.wait(interval)
+        stop.wait(1 if QUOTA_QUICK is not None else interval)  # after the 15-day report, the whole build
 
 
 def start_quota_rate_worker(start_delay=2, interval=600):
@@ -3368,10 +3665,9 @@ def _tail_audit() -> None:
         cache["sig"] = head
         # After restart, recent rotated files mean the current log is not the
         # whole 24h history. Retained archives remain available for offline use.
-        previous = Path(f"{AUDIT_PATH}.1")
-        if previous.exists():
-            cache["limited_until"] = max(cache["limited_until"],
-                                         previous.stat().st_mtime + 86400)
+        rotated = latest_audit_rotation()
+        if rotated is not None:
+            cache["limited_until"] = max(cache["limited_until"], rotated + 86400)
         if size == cache["offset"]:
             return
         if size - cache["offset"] > AUDIT_CACHE_BYTES:
@@ -3656,16 +3952,26 @@ def ledger_sample(prev: dict | None, cur: dict) -> None:
     ROLLUP_DIRTY = True
 
 
-def load_rollup() -> None:
-    """Load the totals; without a usable file, rebuild them once from the audit
-    log and its rotated copies, oldest first, and the ledger's quota from the usage
-    history. An older file gets only its missing ledgers rebuilt."""
-    global ROLLUP, ROLLUP_DIRTY
+ROLLUP_REBUILD: dict | None = None  # a rebuild from the audit logs not yet run, from load_rollup
+ROLLUP_BATCH = 500  # records parsed in the rebuild thread per step on the event loop
+ROLLUP_SKIPPED = {"records": 0}  # records the rebuild could not add
+ROLLUP_WARN_S = 300
+ROLLUP_SYNC_BYTES = 32 * 1024 * 1024  # less audit than this (uncompressed, about) is rebuilt before startup
+
+
+def load_rollup(background: bool = False) -> None:
+    """Load the totals; without a usable file, rebuild them from the audit log and its rotated
+    copies, oldest first, and the ledger's quota from the usage history. An older file gets only its
+    missing ledgers rebuilt. With `background` the audit part waits for start_rollup_rebuild (a
+    thread after startup, which can take minutes with a year of logs) and the totals say
+    "rebuilding" meanwhile; a file saved while rebuilding is rebuilt again at the next start."""
+    global ROLLUP, ROLLUP_DIRTY, ROLLUP_REBUILD
     ledger_only = provider_only = api_keys_only = separate = False
     rebuild_api_keys = True
     try:
         loaded = json.loads(USAGE_PATH.read_text())
-        if isinstance(loaded, dict) and {"days", "total", "since"} <= loaded.keys():
+        if (isinstance(loaded, dict) and {"days", "total", "since"} <= loaded.keys()
+                and not loaded.get("rebuilding")):
             ROLLUP = loaded
             provider_only = "quota" in loaded
             rebuild_api_keys = "api_keys" not in loaded
@@ -3686,30 +3992,161 @@ def load_rollup() -> None:
     ROLLUP.setdefault("providers", {})
     ROLLUP.setdefault("api_keys", {})
     ROLLUP_DIRTY = True
-    for path in [Path(f"{AUDIT_PATH}.{n}") for n in range(AUDIT_BACKUPS, 0, -1)] + [AUDIT_PATH]:
+    if not provider_only:
+        for prev, cur in zip([None] + HISTORY, HISTORY):
+            ledger_sample(prev, cur)
+    plan = {"sources": rollup_sources(), "flags": (ledger_only, provider_only, api_keys_only, separate, rebuild_api_keys)}
+    if background and audit_bytes(plan["sources"]) > ROLLUP_SYNC_BYTES:
+        ROLLUP["rebuilding"] = True
+        ROLLUP_REBUILD = plan
+    else:
+        rebuild_rollup(plan, apply_rollup_batch)
+
+
+def rollup_sources() -> list:
+    """The audit files as they are now, oldest first. The live file and numbered copies (which the
+    compression thread renames) are opened now, the live one read only to its current end: what is
+    written later is rolled up as it comes. Dated files are opened when read (as .gz if compressed
+    meanwhile)."""
+    try:
+        rotated = quota_rate.rotated_audit_files(AUDIT_PATH.name, os.listdir(AUDIT_PATH.parent))
+    except OSError:
+        rotated = []
+    sources = []
+    for name, at in reversed(rotated):
+        path = AUDIT_PATH.parent / name
+        if at is not None:
+            sources.append((path, None, None))
+            continue
         try:
-            with path.open("rb") as f:
+            sources.append((path, path.open("rb"), None))
+        except OSError:
+            continue
+    try:
+        live = AUDIT_PATH.open("rb")
+        sources.append((AUDIT_PATH, live, os.fstat(live.fileno()).st_size))
+    except OSError:
+        pass
+    return sources
+
+
+def audit_bytes(sources: list) -> int:
+    """About how many bytes the rebuild parses: a compressed file counts ten times its size."""
+    total = 0
+    for path, f, end in sources:
+        try:
+            size = end if end is not None else os.fstat(f.fileno()).st_size if f else path.stat().st_size
+        except OSError:
+            continue
+        total += size * (10 if path.suffix == ".gz" else 1)
+    return total
+
+
+def rebuild_rollup(plan: dict, apply, stop: threading.Event | None = None) -> None:
+    """Read the planned audit files and pass their records to `apply` in batches."""
+    flags, started, warned = plan["flags"], time.monotonic(), 0
+    batch = []
+    for path, f, end in plan["sources"]:
+        if stop is not None and stop.is_set():
+            break
+        try:
+            if f is None:
+                try:
+                    f = gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")
+                except FileNotFoundError:
+                    if path.suffix == ".gz":
+                        raise
+                    path = path.with_name(path.name + ".gz")  # compressed since the listing
+                    f = gzip.open(path, "rb")
+            with f:
+                read = 0
                 for line in f:
+                    read += len(line)
+                    if end is not None and read > end:
+                        break  # written after startup: rolled up live
                     try:
                         rec = json.loads(line)
                     except ValueError:
                         continue
                     if isinstance(rec, dict) and isinstance(rec.get("ts"), str) and "admin" not in rec:
-                        if "api_key_set" in rec:
-                            if rebuild_api_keys:
-                                roll_up(rec, rec["ts"][:10])
-                            if separate:
-                                separate_api_key(rec, rec["ts"][:10])
-                        elif not api_keys_only:
-                            roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
-        except OSError:
+                        batch.append(rec)
+                    if len(batch) >= ROLLUP_BATCH:
+                        held = apply(batch, flags)  # seconds the batch held the event loop, if known
+                        batch = []
+                        if held:  # as long again for everything else on the loop
+                            (stop.wait if stop is not None else time.sleep)(held)
+                        if stop is not None and stop.is_set():
+                            break
+                        if time.monotonic() - started > warned + ROLLUP_WARN_S:
+                            warned += ROLLUP_WARN_S
+                            print(f"warning: rebuilding {USAGE_PATH.name} from the audit logs for {warned} s; "
+                                  f"reading {path.name}", file=sys.stderr)
+        except FileNotFoundError:
             continue
-    if not provider_only:
-        for prev, cur in zip([None] + HISTORY, HISTORY):
-            ledger_sample(prev, cur)
+        except (OSError, EOFError, zlib.error) as exc:  # the records before the damage are counted once
+            print(f"warning: {path.name} is damaged; the rest of it was skipped ({type(exc).__name__})", file=sys.stderr)
+    if batch:
+        apply(batch, flags)
 
 
-load_rollup()
+def apply_rollup_batch(batch: list, flags: tuple) -> None:
+    ledger_only, provider_only, api_keys_only, separate, rebuild_api_keys = flags
+    for rec in batch:
+        try:
+            if "api_key_set" in rec:
+                if rebuild_api_keys:
+                    roll_up(rec, rec["ts"][:10])
+                if separate:
+                    separate_api_key(rec, rec["ts"][:10])
+            elif not api_keys_only:
+                roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+        except Exception as exc:  # one odd record must not end the rebuild
+            ROLLUP_SKIPPED["records"] += 1
+            if ROLLUP_SKIPPED["records"] == 1:
+                print(f"warning: an audit record was skipped while rebuilding {USAGE_PATH.name} "
+                      f"({type(exc).__name__}); later ones are only counted", file=sys.stderr)
+
+
+ROLLUP_IDLE = threading.Event()  # clear while a rollup rebuild runs; the quota-rate worker waits for it
+ROLLUP_IDLE.set()
+
+
+def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
+    """Run a planned rebuild in a thread; the records are added on the event loop, a batch at a
+    time, so live requests and the rebuild never touch the totals at once."""
+    global ROLLUP_REBUILD
+    stop, plan, ROLLUP_REBUILD = threading.Event(), ROLLUP_REBUILD, None
+    if plan is None:
+        return stop
+    ROLLUP_IDLE.clear()
+
+    async def add(batch, flags):
+        started = time.perf_counter()
+        apply_rollup_batch(batch, flags)
+        return time.perf_counter() - started
+
+    def finish():
+        global ROLLUP_DIRTY
+        ROLLUP.pop("rebuilding", None)
+        ROLLUP_DIRTY = True
+
+    def run():
+        try:
+            rebuild_rollup(plan, lambda batch, flags: asyncio.run_coroutine_threadsafe(
+                add(batch, flags), loop).result(), stop)
+        except Exception as exc:  # loop closed at shutdown, or a bug: the next start rebuilds again
+            print(f"warning: rebuilding {USAGE_PATH.name} stopped ({type(exc).__name__})", file=sys.stderr)
+            return
+        finally:
+            ROLLUP_IDLE.set()
+        if not stop.is_set():
+            loop.call_soon_threadsafe(finish)
+
+    threading.Thread(target=run, name="rollup-rebuild", daemon=True).start()
+    return stop
+
+
+load_rollup(background=True)
 
 
 def save_rollup() -> None:
@@ -3725,6 +4162,10 @@ def save_rollup() -> None:
     for kind in ("accounts", "providers", "quota", "blocked", "api_keys"):
         for day in [d for d in ROLLUP.get(kind, {}) if d < cutoff]:
             del ROLLUP[kind][day]
+    if ROLLUP.get("rebuilding"):
+        # Partial until the rebuild ends: the file from before it stays, so a restart redoes the
+        # same rebuild (what came in meanwhile is in the audit log).
+        return
     try:
         providers.write_private(USAGE_PATH, json.dumps(ROLLUP), backup=False)
         ROLLUP_DIRTY = False
@@ -3752,7 +4193,7 @@ def usage_periods() -> dict:
     trend = {dev: [round(ROLLUP["days"].get(d, {}).get("device", {}).get(dev, {}).get("cost_usd", 0), 2)
                    for d in days] for dev in ROLLUP["total"]["device"]}
     return {"since": ROLLUP["since"], "7d": total(days[-7:]), "30d": total(days),
-            "all": ROLLUP["total"], "trend": trend}
+            "all": ROLLUP["total"], "trend": trend, "rebuilding": bool(ROLLUP.get("rebuilding"))}
 
 
 def api_key_periods() -> dict:
@@ -3957,7 +4398,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px}
  .key.band.anthropic{background:repeating-linear-gradient(135deg,var(--anthropic) 0 1.5px,transparent 1.5px 5px)}
  .key.band.openai{background:repeating-linear-gradient(45deg,var(--openai) 0 1.5px,transparent 1.5px 5px)}
- .wk svg{display:block;touch-action:pan-y} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
+ .wk svg{display:block;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:grab} .wk:focus-visible{outline:1px solid var(--ink2);outline-offset:2px} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
  .wk text.lbl{fill:var(--ink);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
  .tip{position:absolute;z-index:1;pointer-events:none;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0008;border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;min-width:170px;max-width:calc(100% - 16px);display:none}
  .tip .row{display:flex;justify-content:space-between;gap:12px} .tip .v{color:var(--ink);font-weight:600}
@@ -3975,6 +4416,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .info[aria-expanded="true"]{background:var(--grid);color:var(--ink)} .info:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
  .help{margin:-4px 0 12px;max-width:80ch}
  .seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-left:auto}
+ #wk-since{margin-left:auto;font-weight:400} #wk-since:not(:empty)+.seg{margin-left:0}
  .seg button{background:none;border:0;color:var(--ink2);padding:4px 12px;font:inherit;font-size:12px;cursor:pointer} .seg button.on{background:var(--grid);color:var(--ink);font-weight:600}
  .split{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
  .timeline div{display:flex;gap:12px;padding:6px 0;border-bottom:1px solid var(--grid);color:var(--ink2)} .timeline div:last-child{border-bottom:0}
@@ -4015,8 +4457,8 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
 <section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart">i</button>
- <span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
- <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.</div>
+ <span class="muted small" id="wk-since"></span><span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
+ <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%. Drag to move back in time, scroll or pinch to zoom, double-click or double-tap to return to the range; with the chart focused, the arrow keys move and + and - zoom.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
 <section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
  <div class="help muted small" id="h-rates" hidden>Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.</div>
@@ -4104,7 +4546,9 @@ const RANGES={'3 d':3,'7 d':7,'14 d':14,'30 d':30};
 let range=null;  // the weekly chart's range; null picks by width
 try{const stored=localStorage.getItem('claude-rotate.weekly-range'); range=Object.hasOwn(RANGES,stored)?stored:null}catch(err){}
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
-let quotaHistory=null, quotaHistoryFailed=false;
+// The weekly chart's window after a pan or zoom, [from, to]; null shows the range. wantDays: history asked for beyond it.
+let view=null, wantDays=0, moreTimer=null, moreDays=0;
+let quotaHistory=null, quotaHistoryFailed=false, quotaSent=0, quotaShown=0;  // as refreshSent and refreshShown
 let quotaRateComputedAt=null;
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmt(n){n=n||0;return n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+'M':n>=1e3?(n/1e3).toFixed(n>=1e4?0:1)+'k':''+Math.round(n)}
@@ -4212,12 +4656,12 @@ $('unlock-ok').onclick=async()=>{
 $('unlock-pin').onkeydown=e=>{if(e.key==='Enter'&&!e.repeat)$('unlock-ok').onclick()};
 async function refreshQuotaHistory(){
   try{
-    const response=await panelFetch('/rotate/quota-history'+daysQuery());
+    const sent=++quotaSent, response=await panelFetch('/rotate/quota-history'+daysQuery());
     if(!response.ok) throw new Error('history request failed');
     const data=await response.json();
     if(!Number.isFinite(data.as_of)||!data.providers||typeof data.providers!=='object') return;
-    if(quotaHistory&&data.as_of<quotaHistory.as_of) return;
-    quotaHistory=data;
+    if(sent<quotaShown||quotaHistory&&data.as_of<quotaHistory.as_of) return;  // an older answer, maybe for fewer days
+    quotaShown=sent; quotaHistory=data;
   }catch(err){
     if(quotaHistory) return;
     quotaHistoryFailed=true;
@@ -4304,7 +4748,8 @@ function billing(b, providers){
         +`<td data-l="$ equiv">${money(u.cost_usd)}<span class="sub">${p.price?((u.cost_usd||0)/p.price).toFixed(1)+'&times; the price':''}</span></td>`
         +(openai?'':`<td data-l="All accounts">${p.pool_used==null?'&ndash;':pct(p.pool_used)+(p.pool_used>100?' &#9888;':'')+' &middot; busiest week '+pct(p.pool_peak)+(p.whatif||[]).map(w=>`<span class="sub">on ${esc(w.plan)} (${w.price<0?'&minus;':'+'}$${esc(Math.abs(w.price))}/mo): ${pct(w.pool_used)} &middot; ${pct(w.pool_peak)}${w.pool_used>100?' &#9888;':''}</span>`).join('')}</td>`)+'</tr>'}
     return h+'</table>'}).join('')}
-const GAP=2*H;  // a sample farther than this from a time does not stand for it
+const GAP=2*H;  // a sample farther than this from a time does not stand for it; for archived ones, 1.5 archive steps
+const gapAt=(l,t)=>t<l.archiveUntil?l.gap:GAP;
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
 function oaiSentence(name,p,line){
@@ -4330,27 +4775,46 @@ function weeklyLines(){
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length){const projection=(wk.projection||[]).filter(q=>q[2]>0).map(pct);
-    lines.push({key:'anthropic',label:'Anthropic',cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
+    lines.push({key:'anthropic',label:'Anthropic',gap:Math.max(GAP,1.5*(wk.archive_step||0)),archiveUntil:wk.archive_until??-Infinity,cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
   for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]), w=ST.providers[n].weight;
-    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',gap:Math.max(GAP,1.5*(quotaHistory.archive_step||0)),archiveUntil:s.archive_until??-Infinity,cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
       limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
-function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
+function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within its gap
   const p=l.projection;
   if(p.length>1&&t>p[0][0]){
     for(let k=1;k<p.length;k++) if(t<=p[k][0]){const a=p[k-1],b=p[k]; return b[0]===a[0]?b[i]:a[i]+(b[i]-a[i])*(t-a[0])/(b[0]-a[0])}
     return null}
   if(t>now) return null;  // only a projection speaks for times after now
   let best=null;
-  for(const q of l.points) if(Math.abs(q[0]-t)<=GAP&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
+  for(const q of l.points) if(Math.abs(q[0]-t)<=gapAt(l,q[0])&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
   return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 const rangeShown=()=>range||(($('weekly').clientWidth||600)<600?'3 d':'7 d');
-// The chart's history requests ask for its range plus a day, so a line reaches the left edge.
-const daysQuery=()=>'?days='+(RANGES[rangeShown()]+1);
+// The chart's history requests ask for its range plus a day, so a line reaches the left edge, or more once a pan or
+// zoom reaches past that.
+const MAX_DAYS=365, MIN_SPAN=3*H;
+const loadedDays=()=>Math.min(MAX_DAYS,Math.max(RANGES[rangeShown()]+1,wantDays));
+const daysQuery=()=>'?days='+loadedDays();
+// Window maths: a window [x0,x1] kept inside [lo,hi] (the oldest reading to the end of the projection), at least
+// MIN_SPAN wide. A zoom by k keeps time t where it is on screen.
+function clampWindow([x0,x1],lo,hi){
+  const span=Math.min(Math.max(x1-x0,MIN_SPAN),hi-lo);
+  x0=Math.min(Math.max(x0,lo),hi-span);
+  return [x0,x0+span]}
+const panWindow=([x0,x1],dt,lo,hi)=>clampWindow([x0+dt,x1+dt],lo,hi);
+function zoomWindow([x0,x1],k,t,lo,hi){
+  const span=Math.min(Math.max((x1-x0)*k,MIN_SPAN),hi-lo), a=t-(t-x0)/(x1-x0)*span;
+  return clampWindow([a,a+span],lo,hi)}
+// Days to ask for so a window starting at x0 has its history, or 0 when the loaded days cover it or nothing older
+// exists. Asks at least twice the loaded days, so a pan into the past fetches seldom.
+function daysNeeded(x0,now,loaded,from){
+  const covered=now-(loaded-1)*D;
+  if(x0>=covered||from>=covered||loaded>=MAX_DAYS) return 0;
+  return Math.min(MAX_DAYS,Math.max(Math.ceil((now-x0)/D)+1,2*loaded))}
 // Band heights in px for capacities `caps` sharing `room`: proportional, none under `min`. Each band raised to
 // the floor shrinks the others, which can push another under it, so repeat until none is. If the floors alone
 // fill the room every band gets an equal share.
@@ -4365,16 +4829,23 @@ function bandHeights(caps,room,min){
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
   const W=$('weekly').clientWidth||600, narrow=W<600, shown=rangeShown(), days=RANGES[shown];
-  for(const [r,d] of Object.entries(RANGES)){const b=$('wk-r'+d); b.className=r===shown?'on':''; b.setAttribute('aria-pressed',String(r===shown))}
+  for(const [r,d] of Object.entries(RANGES)){const on=!view&&r===shown, b=$('wk-r'+d); b.className=on?'on':''; b.setAttribute('aria-pressed',String(on))}
   let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
-  // Fit the container: the chosen range back, and the projection up to that range or 7.5 days ahead.
+  // Fit the container: the chosen range back from the first reading on, and the projection up to that range or 7.5
+  // days ahead; or the panned and zoomed window, kept between the first reading and the end of the projection.
   const Hh=narrow?240:320, L=40, R=narrow?8:12, T=24, B=26, SEP=14;
   const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, projected=lines.filter(l=>l.projection.length>1),
     end=Math.max(now,...projected.map(l=>l.projection.at(-1)[0]));
-  const x0=now-days*D, x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
+  const from=Math.min(...[wk.history_from,quotaHistory?.history_from,...lines.map(l=>l.points[0][0])].filter(Number.isFinite));
+  const lo=Math.min(now-H,Math.max(from,now-(MAX_DAYS-1)*D)), hi=Math.max(now+1,Math.min(end,now+7.5*D));
+  $('wk-range').title='History since '+day(from);
+  const [x0,x1]=view?clampWindow(view,lo,hi):[Math.max(now-days*D,lo),Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D))];
+  if(view) view=[x0,x1];  // clamped stays clamped: a later, longer projection does not move it back
+  // Shown, not only as a hover title, when the history is shorter than the range.
+  $('wk-since').textContent=!view&&from>now-days*D+H?'since '+day(from):'';
   // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
   // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
   // Too many bands for 24 px each and the gaps: floors and gaps shrink together.
@@ -4386,10 +4857,10 @@ function weekly(){
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
-  if(projected.length) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
-  WK={W,L,R,X,x0,x1,now,days,lines,times:[...times].sort((a,b)=>a-b)};
-  if(showTable){  // the chart's range, in rows coarser for longer ranges; Anthropic also in absolute terms
-    const step={3:3,7:6,14:12,30:24}[days]*H;
+  if(projected.length) for(let t=Math.ceil(Math.max(now,x0)/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
+  WK={W,L,R,X,x0,x1,lo,hi,from,now,days,lines,times:[...times].sort((a,b)=>a-b)};
+  if(showTable){  // the chart's window, in rows coarser for longer ones; Anthropic also in absolute terms
+    const back=(Math.min(x1,now)-x0)/D, step=(back<=3.01?3:back<=7.01?6:back<=14.01?12:24*Math.ceil(back/31.01))*H;
     const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
       +(l===anth?`<td>${u==null?'–':pctText(u)+' of '+pctText(weeklyAt(l,t,now,4))}</td>`:'');
     let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`+(l===anth?'<th>Anthropic used</th>':'')).join('')+'</tr>';
@@ -4404,26 +4875,30 @@ function weekly(){
   let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota, one band per provider">`
     +`<defs><clipPath id="wk-clip"><rect x="${L}" y="0" width="${W-L-R}" height="${Hh}"/></clipPath>`
     +pattern('anthropic',45)+pattern('openai',135)+'</defs>'
-    +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
+    +(now<x1?`<rect x="${f(Math.max(L,X(now)))}" y="${T}" width="${f(X(x1)-Math.max(L,X(now)))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`:'');
   // Each band: its baseline, 50% when there is room, and its limit in the provider's colour.
   // A band squeezed under 24 px labels only its limit, so labels stay 12 px apart.
   for(const l of stack) for(const v of l.h>=40?[0,50,100]:[0,100]){const y=f(Y(v,l));
     s+=`<line class="${v===100?'limit':v?'grid':'base'} ${l.key}" x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${v===100?`var(--${l.key})`:`var(${v?'--grid':'--axis'})`}"${v===100?' opacity=".7"':''}/>`
       +(v===100||l.h>=23.9?`<text x="${L-6}" y="${f(Y(v,l)+4)}" text-anchor="end">${v}%</text>`:'')}
-  // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
-  const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R))), d=new Date(x0*1000); d.setHours(24,0,0,0);
-  for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
-    if(x>=L&&x<=W-22) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(day(d/1000))}</text>`}
-  s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
-    +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`
-    +(X(x1)-X(now)>90?`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`:'');
-  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=GAP)?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
+  // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side. Under two days, hours.
+  const hours=x1-x0<2*D&&[1,2,3,6,12].find(h=>h*H*(W-L-R)/(x1-x0)>=64), d=new Date(x0*1000);
+  const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R)));
+  if(hours) d.setMinutes(60,0,0); else d.setHours(24,0,0,0);
+  for(;d/1000<x1;hours?d.setHours(d.getHours()+1):d.setDate(d.getDate()+step)){const x=X(d/1000);
+    if(hours&&d.getHours()%hours) continue;
+    const label=d.getHours()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):day(d/1000);
+    if(x>=L&&x<=W-22) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(label)}</text>`}
+  if(now>=x0&&now<=x1) s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
+    +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`;
+  if(X(x1)-Math.max(L,X(now))>90) s+=`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`;
+  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=gapAt(l,pts[i-1][0]))?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
   s+='<g clip-path="url(#wk-clip)">'+bands;
   for(const l of lines){
-    const pts=l.points.filter(q=>q[0]>=x0-GAP&&q[0]<=x1), c=`var(--${l.key})`;
+    const pts=l.points.filter(q=>q[0]>=x0-l.gap&&q[0]<=x1+l.gap), c=`var(--${l.key})`;
     s+=`<path class="line ${l.key}" d="${path(pts,l)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    // a reading with no neighbour within GAP draws no line: give it a dot
-    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=GAP)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=GAP)))
+    // a reading with no neighbour within its gap draws no line: give it a dot
+    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=gapAt(l,pts[i-1][0]))&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=gapAt(l,q[0]))))
       s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1],l))}" r="3" fill="${c}"/>`;
     if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,l,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
@@ -4433,7 +4908,7 @@ function weekly(){
   // that would fall below its band goes top-right. The legend names the lines. A weekly window that passed since its
   // last reading shows no stale value.
   const ends=[];
-  for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
+  for(const l of lines){const q=l.points.at(-1); if(q[0]<x0||q[0]>x1) continue;
     const x=X(q[0]), y=Y(q[1],l), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
     if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16,floor:l.bottom,ceil:l.top+11})}
@@ -4447,7 +4922,8 @@ function weekly(){
   if(projected.length) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');
   if(hatched('anthropic')) keys.push('<span><span class="key band anthropic"></span>Every Anthropic account at its limit</span>');
   if(hatched('openai')) keys.push(`<span><span class="key band openai"></span>${names.length>1?'An OpenAI provider':'OpenAI'} at 100%</span>`);
-  return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')+`<div class="wk" id="wk-plot">${s}</div>`}
+  return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')
+    +`<div class="wk" id="wk-plot" tabindex="0" aria-label="Weekly chart: left and right arrows move, + and - zoom">${s}</div>`}
 function sentence(p,now){
   const rate=p.rate_per_day==null?'':`at the current rate (${p.rate_per_day}% of a weekly quota per day), `;
   if(p.eta) return `<div class="sentence">Anthropic: ${rate}every account ${p.eta<=now+60?'is at 100% now':'is spent at <b>'+esc(when(p.eta))+'</b>'}; quota returns at ${esc(when(p.back))} when ${esc(p.back_account)} resets.</div>`;
@@ -4504,11 +4980,13 @@ function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   return ()=>selection;
 }
 function refreshWeekly(){
-  const selected=weeklySelection&&weeklySelection(), tip=$('tip');
+  const selected=weeklySelection&&weeklySelection(), tip=$('tip'), focused=document.activeElement?.id==='wk-plot';
   WK=null;
   $('weekly').innerHTML=weekly();
   const plot=$('wk-plot');
   if(!plot||!WK){tip.style.display='none'; weeklySelection=null; return}
+  if(focused) plot.focus({preventScroll:true});  // the redraw replaced it: keep the keys working, not the scroll
+  askMore();
   const {W,L,R,X,x0,x1,now,lines,times}=WK;
   weeklySelection=bindTooltip(plot,plot.querySelector('.crosshair'),tip,(x,y,t)=>{
     // the pointer's time, or a restored selection's, moves to the nearest time with readings
@@ -4519,7 +4997,69 @@ function refreshWeekly(){
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
 $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
-  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly(); refresh(); refreshQuotaHistory()}};
+  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} resetView(); refresh(); refreshQuotaHistory()}};
+// A window reaching past the loaded history asks for more, once it has been still for 400 ms; meanwhile it draws
+// what it has.
+function askMore(){
+  const need=daysNeeded(WK.x0,WK.now,loadedDays(),WK.from);
+  if(!need) return;
+  moreDays=need; clearTimeout(moreTimer);  // each move starts the 400 ms again
+  moreTimer=setTimeout(()=>{wantDays=Math.max(wantDays,moreDays); moreDays=0; refresh(); refreshQuotaHistory()},400)}
+// Pan and zoom, no inertia: a drag (mouse or one finger) pans, the wheel or a pinch zooms around the pointer, a double
+// click or tap returns to the range; with the chart focused the arrow keys pan and + and - zoom. Bound once on the
+// container, which redraws keep, with the pointer captured on it once a drag starts.
+let drawQueued=false;
+function setView(w){view=w; if(drawQueued) return; drawQueued=true;
+  (window.requestAnimationFrame||(f=>f()))(()=>{drawQueued=false; refreshWeekly()})}
+function resetView(){view=null; wantDays=moreDays=0; clearTimeout(moreTimer); refreshWeekly()}
+const shown=()=>view||[WK.x0,WK.x1];
+const plotX=x=>{const r=$('wk-plot').querySelector('svg').getBoundingClientRect(); return x-r.left};
+const timeAt=(x,[x0,x1]=shown())=>x0+(plotX(x)-WK.L)*(x1-x0)/(WK.W-WK.L-WK.R);
+const touches=new Map();
+let drag=null, pinch=null, lastTap=null;
+function onPlot(e){return WK&&e.target?.closest?.('#wk-plot')}
+$('weekly').addEventListener('pointerdown',e=>{
+  if(!onPlot(e)||e.button>0) return;
+  touches.set(e.pointerId,e.clientX);
+  drag=touches.size===1?{id:e.pointerId,x:e.clientX,w:shown(),moved:false}:null;
+  if(touches.size===2) for(const id of touches.keys()) try{$('weekly').setPointerCapture(id)}catch(err){}
+  pinch=null});
+$('weekly').addEventListener('pointermove',e=>{
+  if(!touches.has(e.pointerId)) return;
+  if(e.pointerType==='mouse'&&!e.buttons){touches.delete(e.pointerId); drag=null; return}  // released outside the page
+  touches.set(e.pointerId,e.clientX);
+  if(touches.size>=2){  // the time under the fingers' midpoint stays under it; their spread sets the zoom
+    const [a,b]=[...touches.values()], mid=(a+b)/2, spread=Math.max(20,Math.abs(a-b));
+    if(pinch){const w=shown(), t=timeAt(pinch.mid,w), span=(w[1]-w[0])*pinch.spread/spread;
+      const start=t-(plotX(mid)-WK.L)*span/(WK.W-WK.L-WK.R); setView(clampWindow([start,start+span],WK.lo,WK.hi))}
+    pinch={mid,spread}; return}
+  if(!drag||e.pointerId!==drag.id) return;
+  if(!drag.moved){if(Math.abs(e.clientX-drag.x)<=8) return;
+    drag.moved=true; try{$('weekly').setPointerCapture(e.pointerId)}catch(err){}
+    weeklySelection=null; $('tip').style.display='none'}
+  const [x0,x1]=drag.w;
+  setView(panWindow(drag.w,-(e.clientX-drag.x)*(x1-x0)/(WK.W-WK.L-WK.R),WK.lo,WK.hi))});
+for(const type of ['pointerup','pointercancel']) $('weekly').addEventListener(type,e=>{
+  if(!touches.delete(e.pointerId)) return;
+  if(touches.size<2) pinch=null;
+  if(type==='pointerup'&&e.pointerType!=='mouse'&&drag&&!drag.moved&&e.pointerId===drag.id){  // a tap: a second one soon after resets
+    if(lastTap&&e.timeStamp-lastTap.t<350&&Math.abs(e.clientX-lastTap.x)<30){lastTap=null; resetView()}
+    else lastTap={t:e.timeStamp,x:e.clientX}}
+  if(!drag||e.pointerId===drag.id) drag=null});
+$('weekly').addEventListener('dblclick',e=>{if(onPlot(e)) resetView()});
+$('weekly').addEventListener('wheel',e=>{
+  if(!onPlot(e)) return;
+  e.preventDefault();
+  const unit=e.deltaMode===1?16:e.deltaMode===2?400:1, dx=e.deltaX*unit, dy=e.deltaY*unit, w=shown();
+  if(Math.abs(dx)>Math.abs(dy)) setView(panWindow(w,dx*(w[1]-w[0])/(WK.W-WK.L-WK.R),WK.lo,WK.hi));
+  else setView(zoomWindow(w,Math.exp(dy*0.002),timeAt(e.clientX,w),WK.lo,WK.hi))},{passive:false});
+$('weekly').addEventListener('keydown',e=>{
+  if(!WK||e.target.id!=='wk-plot'||e.altKey||e.ctrlKey||e.metaKey) return;
+  const w=shown(), span=w[1]-w[0], move={ArrowLeft:-0.1,ArrowRight:0.1}[e.key], zoom={'+':0.8,'=':0.8,'-':1.25,'_':1.25}[e.key];
+  if(move) setView(panWindow(w,move*span,WK.lo,WK.hi));
+  else if(zoom) setView(zoomWindow(w,zoom,(w[0]+w[1])/2,WK.lo,WK.hi));
+  else return;
+  e.preventDefault()});
 // (i) buttons: each shows or hides its section's explanation, which is also its hover title.
 for(const k of ['weekly','rates','billing','costs','resets','keys','gateway']){let open=false; const b=$('i-'+k);
   b.title=$('h-'+k).textContent;
@@ -4767,7 +5307,8 @@ async function refresh(){
   $('pills').innerHTML=Object.entries(active).map(([f,n])=>`<span class="pill">${familyLabel(f)}: ${esc(n||'no route')}</span>`).join('')
     +`<button class="linkbtn" data-sw="${esc(nxt)}"${nxt?'':' disabled title="no other account is eligible"'}>Rotate</button> <span class="pill">${esc(st.strategy)} &middot; ${accts.length} accounts &middot; ${Object.keys(stats.devices||{}).length} devices</span>`
     +Object.entries(st.providers||{}).map(([n,p])=>`<span class="pill" title="${esc(p.reason||p.unsaved||p.last_error||p.kind)}"><span class="dot" style="background:var(--${['down','unavailable'].includes(p.state)?'crit':p.state!=='ok'||p.unsaved||p.last_error?'warn':'good'})"></span>${esc(n)}</span>`).join('');
-  $('alerts').innerHTML=(stats.alerts||[]).map(a=>`<div class="banner ${a.level==='warn'?'warn':''}">&#9888; <span><b>${a.level==='warn'?'Warning':'Note'}</b> ${esc(a.text)}</span></div>`).join('');
+  $('alerts').innerHTML=(stats.alerts||[]).map(a=>`<div class="banner ${a.level==='warn'?'warn':''}">&#9888; <span><b>${a.level==='warn'?'Warning':'Note'}</b> ${esc(a.text)}</span></div>`).join('')
+    +(per.rebuilding?'<div class="banner">&#9888; <span><b>Note</b> Usage totals are being rebuilt from the audit log: the 7 d, 30 d, all-time and trend columns, billing and API key costs are partial until it ends.</span></div>':'');
   // headline figures
   const last=(wk.series||[]).slice(-1)[0], now=last?last[0]:Date.now()/1000;
   $('hero').textContent=wk.eta?(wk.eta<=now+60?'now':dur(wk.eta-now)):wk.rate_per_day!=null?'> 7.5 days':'–';

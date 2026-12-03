@@ -61,12 +61,6 @@ def plan_at(timeline, ts):
     return None
 
 
-def monthly_plan_prices(cfg, ts):
-    plans, timelines, _ = load_billing(cfg.get("plans"), cfg["accounts"], providers=cfg.get("providers"))
-    return {(kind, name): plans[plan_at(timeline, ts)[2]]["price"]
-            for kind, entries in timelines.items() for name, timeline in entries.items()}
-
-
 def token_count(value) -> int:
     return value if type(value) is int and 0 <= value < 10**15 else 0
 
@@ -174,14 +168,19 @@ def price_pattern_matches(pattern: str, model: str) -> bool:
                                  or re.search(re.escape(pattern) + r"(?![0-9])", model) is not None)
 
 
+def price_pattern(model: str, prices: dict) -> str | None:
+    """The longest pattern of the table found in the model id, or None."""
+    return max((pat for pat in prices if (
+        price_pattern_matches(pat, model) if pat in BUILTIN_PRICES else pat in model
+    )), key=len, default=None)
+
+
 def price_for(model: str | None, prices: dict, default=DEFAULT_PRICE) -> list[float] | None:
     """The entry of the longest pattern found in the model id, so gpt-5.4-mini is not
     priced as gpt-5.4 whatever the order of the table."""
     if not isinstance(model, str):
         return default
-    pattern = max((pat for pat in prices if (
-        price_pattern_matches(pat, model) if pat in BUILTIN_PRICES else pat in model
-    )), key=len, default=None)
+    pattern = price_pattern(model, prices)
     return prices[pattern] if pattern else default
 
 

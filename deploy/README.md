@@ -74,8 +74,8 @@ space, restart counts and `storage_errors`.
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | Copy of `deploy/claude-rotate.service` |
 | `/etc/claude-rotate/`, `tokens/` | `root:claude-rotate 0750` | `config.json`, account and static bearer tokens (`0640 root:claude-rotate`); before migration, API keys `tokens/api-key.KEY.token` (service user, `0600`) |
 | `/etc/claude-rotate/pre-access-TIME-ID/` | root `0700` | Left by `migrate-access`: `config.json` as it was before the copy, and after `--finish` the `tokens/api-key.*.token` files it moved; `access-migration.json` (root `0600`) records it between the copy and `--finish`. `pre-revert-TIME-ID/` holds `config.json` before a `--revert`. |
-| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
-| `/var/log/claude-rotate/` | `claude-rotate 0700` | `audit.jsonl` and its rotations |
+| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `quota_rate_cache.json.gz` (quota-rate stretches), `history/` (`0700`: the chart's history older than 31 days, gzip day files), `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
+| `/var/log/claude-rotate/` | `claude-rotate 0700` | `audit.jsonl` and its rotations, compressed and kept as `audit-STAMP.jsonl.gz` (`audit_keep_days` caps them) |
 
 The service reads config and tokens through its group and writes only its state
 and log directories, `access.json` and the API keys included, which is how the
@@ -98,7 +98,7 @@ Backups: [OPERATIONS.md](../OPERATIONS.md#backups).
 | Buffered response | `CLAUDE_ROTATE_MAX_RESPONSE_BYTES=8388608` (8 MiB) |
 | Proxy requests in flight | `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS=48` |
 | Audit cache | `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS=10000`, `CLAUDE_ROTATE_AUDIT_CACHE_BYTES=8388608` |
-| Audit rotation | `CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608`, `CLAUDE_ROTATE_AUDIT_BACKUPS=4` |
+| Audit rotation | `CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608` |
 | Memory | `MemoryHigh=512M`, `MemoryMax=768M`, `MemorySwapMax=128M` |
 | Tasks, files | `TasksMax=64`, `LimitNOFILE=4096` |
 
@@ -206,6 +206,12 @@ systemctl start claude-rotate.service
 
 State and config compatibility must be checked per release:
 
+- Before compressed history and audit logs: an older release ignores
+  `history/` in the state directory and `audit-*.jsonl.gz` in the log directory
+  (its charts end at 31 days and its quota-rate and rebuild read only
+  `audit.jsonl` and `audit.jsonl.N`). Nothing needs moving to roll back; the
+  newer release reads them again after an upgrade.
+
 - Before family routing and device pins: the upgrade migrates `state.json` one
   way. Copy `state.json` and `config.json` before it; to roll back, stop, restore
   both and switch `current`. The older release rejects `account_pin`.
@@ -246,7 +252,7 @@ State and config compatibility must be checked per release:
 
 ```sh
 sudo ./uninstall.sh                     # keeps /etc/claude-rotate, state, logs and the service user
-sudo ./uninstall.sh --purge [--yes]     # deletes them too
+sudo ./uninstall.sh --purge [--yes]     # deletes them too, the history archive (state/history/) and compressed audit logs included
 sudo ./uninstall-legacy.sh [--purge]    # also removes the manual releases 89ec74a and 89ec74a-recovery.*
 ```
 

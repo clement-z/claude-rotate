@@ -403,7 +403,8 @@ with tempfile.TemporaryDirectory() as tmp:
               R.HISTORY[-1]["seen_at"] == {"a": now - 900})
     old = [{"ts": sample_time - days * 86400, "accounts": {"a": [0.5, now + 200000]}} for days in (32, 30)]
     with patch.object(R, "HISTORY_PATH", Path(tmp) / "usage_history.json"), patch.object(
-            R, "HISTORY", old), patch.object(R, "ROLLUP", {}), patch.object(R, "BILLING", {}):
+            R, "HISTORY", old), patch.object(R, "ROLLUP", {}), patch.object(R, "BILLING", {}), patch.object(
+            R, "WEEKLY_ARCHIVE", R.WEEKLY_ARCHIVE.at(Path(tmp) / "history")):
         R.record_history(sample_time)
         check("weekly history keeps 31 days for the panel's 30-day range",
               [s["ts"] for s in R.HISTORY] == [sample_time - 30 * 86400, sample_time])

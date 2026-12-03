@@ -96,6 +96,7 @@ class Element {
   }
   getBoundingClientRect(){const left=this.left||0;return {left,top:0,width:this.clientWidth,right:left+this.clientWidth}}
   querySelector(k){return this.nodes[k]}
+  addEventListener(type,f){(this.listeners??={})[type]=f}
   setAttribute(k,v){this[k]=v}
   append(...children){this.children.push(...children)}
   prepend(...children){this.children.unshift(...children)}
@@ -115,7 +116,7 @@ let quotaRateOK=true, quotaRate={status:'computing',computed_at:null,summary:[],
 const schedule=(f,ms)=>timers.set(ms,f);
 const replies={};  // url -> queued answers, before the default one
 const answer=(status,body)=>({ok:status<300,status,json:async()=>body});
-const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,fetch:async(full,opts)=>{
+const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,clearTimeout:()=>{},fetch:async(full,opts)=>{
   const url=full.split('?')[0];  // the chart's history requests carry ?days=N
   urls.push({url,full,opts});
   if(replies[url]?.length) return replies[url].shift();
@@ -333,8 +334,8 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   const bands=key=>[...svg().matchAll(new RegExp('class="limit-band '+key+'" x="([\\d.]+)" y="[\\d.]+" width="([\\d.]+)"[^>]*fill="url\\(#wk-hatch-'+key+'\\)"','g'))].map(m=>[+m[1],+m[1]+ +m[2]]);
   assert(bands('anthropic').some(([a])=>a>nowX()),'red hatch in projected time while every Claude account is at its limit');
   assert(bands('openai').some(([a,b])=>a>nowX()&&b>a),'blue hatch in projected time while OpenAI is at 100%');
-  // At 336 px the plot runs 40 to 328 px over now-3 d to now+3 d: 48 px a day.
-  const at=(t)=>40+288*(t-(now-3*D))/(6*D), same=(got,want)=>got.length===want.length&&got.every((r,i)=>r.every((x,j)=>Math.abs(x-want[i][j])<0.2));
+  // At 336 px the plot runs 40 to 328 px over the window: now-3 d, or the first reading if later, to now+3 d.
+  const at=t=>{const {x0,x1}=vm.runInContext('WK',context); assert.equal(x1,now+3*D); return 40+288*(t-x0)/(x1-x0)}, same=(got,want)=>got.length===want.length&&got.every((r,i)=>r.every((x,j)=>Math.abs(x-want[i][j])<0.2));
   assert(same(bands('openai'),[[at(now+D),at(now+2*D)]]),'blue hatch from the projected run-out to the reset: '+bands('openai'));
   assert(same(bands('anthropic'),[[at(now+D),at(now+2*D)]]),'red hatch from the projected run-out to the end of the projection: '+bands('anthropic'));
   const texts=[...svg().matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m=>m[1]);

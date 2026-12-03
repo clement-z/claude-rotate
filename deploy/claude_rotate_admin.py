@@ -2318,7 +2318,7 @@ def recent_rate_limits(count):
         return attempts, False, 0
     scan = {}
     _, rates = quota_rate_modules()
-    for line in rates.audit_log_lines(AUDIT_PATH, scan):
+    for line in rates.audit_log_lines(AUDIT_PATH, scan, max_bytes=rates.AUDIT_TAIL_BYTES):
         if b'"rate_limits"' not in line:
             continue
         try:
@@ -2479,10 +2479,18 @@ def print_quota_rates(report):
     out("")
     print_quota_summary(report["summary"])
     out("")
-    out(f"Audit coverage begins {fmt_time(report['audit']['from'])}"
-        + (" (scan limit reached)" if report["audit"]["limited"] else ""))
+    origin = report["computed_from"]
+    if origin["cache"]:
+        out(f"Computed from the gateway's cache (built {fmt_time(origin['built_at'])}, saved "
+            f"{fmt_time(origin['saved_at'])}) and the audit lines written since")
+    else:
+        out("Computed from a scan of the audit and history files: no gateway cache computed with these "
+            "prices, accounts and step covers these days")
+    out(f"Audit coverage begins {fmt_time(report['audit']['from'])}")
     if report["audit"]["skipped_lines"]:
         out(f"Skipped {report['audit']['skipped_lines']} unreadable or oversized audit lines")
+    if report["audit"]["late"]:
+        out(f"Left out {report['audit']['late']} readings or requests written over 2 hours after their time")
     for warning in report["warnings"]:
         out(warning)
     for row in report["series"]:
@@ -2502,6 +2510,9 @@ def print_quota_rates(report):
             out("  Audit traffic cannot be attributed to this limit")
         share = row["outside_share"]
         out(f"  {row['intervals']} intervals, {row['cost_intervals']} priced, {row['token_intervals']} with token counts")
+        if len(row.get("plans") or {}) > 1:
+            out("  Plans: " + ", ".join(f"{diagnostic_text(name)} ({count} intervals)" for name, count in row["plans"].items())
+                + f"; cost and tokens per point in {diagnostic_text(row['plan'])} points")
         if share is not None:
             out(f"  Rise without gateway traffic: {row['outside_intervals']}/{row['sampled_intervals']} ({share:.0%})")
         else:
@@ -2542,10 +2553,12 @@ def cmd_quota_rate(args) -> int:
     accounts = {account["name"] for account in cfg["accounts"]}
     providers = {name for name, spec in object_fields(cfg.get("providers")).items()
                  if object_fields(spec).get("kind") == "openai-siwc"}
-    report = rates.read_report(AUDIT_PATH, STATE_DIR / "usage_history.json", STATE_DIR / "provider_quota_history.json",
-                               accounts, providers, pricing.load_prices(cfg.get("prices_per_mtok", {})), now,
-                               monthly_prices=pricing.monthly_plan_prices(cfg, now),
-                               days=args.days, min_step=args.min_step)
+    plans, timelines, _ = pricing.load_billing(cfg.get("plans"), cfg["accounts"], providers=cfg.get("providers"))
+    sources = rates.Sources(AUDIT_PATH, STATE_DIR / "usage_history.json", STATE_DIR / "provider_quota_history.json",
+                            STATE_DIR / "history")
+    report = rates.read_report(sources, accounts, providers, pricing.load_prices(cfg.get("prices_per_mtok", {})), now,
+                               billing=(plans, timelines), days=args.days, min_step=args.min_step,
+                               cache_path=STATE_DIR / rates.CACHE_NAME)
     if args.json:
         out(json.dumps(report, indent=2))
     else:

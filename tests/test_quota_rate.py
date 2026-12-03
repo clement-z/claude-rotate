@@ -88,8 +88,8 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
                   usage=None, bytes=1000),
         audit_row(-11, **fable, util={"7d": .20, "7d_oi": .15, "learned": .20}),
         audit_row(-8, util={"7d": .90}, ratelimit={"unified-7d-reset": str(at(158))}),
-        audit_row(-1, util={"7d": .95}),
         audit_row(-4, account="b", util={"7d": .03}),
+        audit_row(-1, util={"7d": .95}),
     ])
     (state / "usage_history.json").write_text(json.dumps([
         {"ts": at(h), "accounts": {"a": [u, at(-10)]}}
@@ -166,8 +166,11 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
           math.isclose(codex["value_multiple"]["median"], .2554 * 100 / (50 * 7 / (365.25 / 12)))
           and math.isclose(images["subscription_window_usd"], 50 / (365.25 / 12))
           and images["value_multiple"] is None)
-    priced_image = dict(images, usd_per_percent={"median": .5, "q1": None, "q3": None})
-    quota_rate.add_subscription_values([priced_image], {("openai", "work"): 50})
+    work_billing = ({"chatgpt-prolite": {"price": 50}},
+                    {"claude": {}, "openai": {"work": [(0, None, "chatgpt-prolite", False)]}})
+    priced_image = quota_rate.series_figures(
+        [(at(-3), at(-2), 10, [1, 0, 0, 5.0, 0, 0, 0, 0] + [0] * 8)], [], [], None, (0, 1), now, False,
+        quota_rate.plan_lookup(work_billing, "openai", "work"), 1440)
     check("the value conversion uses the 24-hour window when given an image rate",
           math.isclose(priced_image["value_multiple"]["median"], 365.25 / 12))
     check("sparse account shows its latest utilization and plain insufficient estimates",
@@ -186,11 +189,11 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
               "samples": 6,
               "legacy_history_samples": 4,
           })
-    unpriced_codex = dict(codex)
-    quota_rate.add_subscription_values([unpriced_codex], {("claude", "work"): 50})
+    claude_billing = ({"chatgpt-prolite": {"price": 50}},
+                      {"claude": {"work": [(0, None, "chatgpt-prolite", False)]}, "openai": {}})
     check("unpriced accounts and providers do not borrow each other's billing",
           summary["b", "7d"]["value_multiple"] is None and summary["b", "7d"]["subscription_window_usd"] is None
-          and unpriced_codex["usd_per_percent"] is not None and unpriced_codex["value_multiple"] is None)
+          and quota_rate.plan_lookup(claude_billing, "openai", "work") is None)
 
     r = run()
     summary_output = r.stdout
@@ -231,8 +234,8 @@ with tempfile.TemporaryDirectory(prefix="quota-rate-test-") as scratch:
         audit_row(-10, account="b", util={"7d": .20}),
         audit_row(-10, account="b", util={"7d": .05}),
         audit_row(-8, account="b", util={"7d": .15}),
-        audit_row(-7, util_at=at(-9) + .25, util={"7d": .20}),
-        audit_row(-6, util_at=at(-9) + .1, util={"7d": .10}),
+        audit_row(-8.5, util_at=at(-9) + .25, util={"7d": .20}),
+        audit_row(-8, util_at=at(-9) + .1, util={"7d": .10}),
         audit_row(-5, util_at=at(-5) + .98, util={"7d": .20}),
     ])
     rows = rows_for()

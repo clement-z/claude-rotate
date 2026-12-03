@@ -1,4 +1,5 @@
-"""History retention for the panel's 30-day range: 31 days kept, older than 14 days thinned to 30 minutes."""
+"""History retention for the panel's 30-day range: 31 days kept (to the start of that UTC day), older than 14 days
+thinned to 30 minutes."""
 import json
 import sys
 from pathlib import Path
@@ -35,7 +36,8 @@ history.prune(NOW)
 points = [p[0] for p in history.snapshot(NOW)[0]["points"]]
 recent = [t for t in points if t >= NOW - 14 * D]
 older = [t for t in points if t < NOW - 14 * D]
-check("points older than 31 days are dropped", min(points) >= NOW - 31 * D)
+check("points before the UTC day 31 days back leave (for the archive)",
+      min(points) >= P.history_cutoff(NOW) > NOW - 32 * D and min(points) < NOW - 31 * D + P.QUOTA_BUCKET_S)
 check("the last 14 days keep every 5-minute reading",
       len(recent) == 14 * D // P.QUOTA_BUCKET_S + 1)
 slots = [t // 1800 for t in older]

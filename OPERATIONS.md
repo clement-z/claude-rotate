@@ -83,7 +83,8 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
 | `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
 | `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 256 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
-| `audit_max_bytes`, `audit_backups` | 16 MiB, 4 | Audit log rotation; `audit_max_bytes` is at least 4096. |
+| `audit_max_bytes` | 16 MiB | Audit log rotation size, at least 4096. Rotated files are compressed and kept; see [Audit log](#audit-log-and-rate-limit-headers). `audit_backups` from older releases is accepted and ignored. |
+| `audit_keep_days` | 0 (keep all) | Deletes compressed audit files rotated more than this many days ago. |
 | `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
 
 Each limit from `max_request_bytes` to `audit_cache_bytes`, and `refresh_idle_s`,
@@ -92,7 +93,7 @@ with a `CLAUDE_ROTATE_` prefix, for example `CLAUDE_ROTATE_MAX_REQUEST_BYTES`,
 `CLAUDE_ROTATE_MAX_RESPONSE_BYTES`, `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS`,
 `CLAUDE_ROTATE_MAX_IMAGE_REQUEST_BYTES`, `CLAUDE_ROTATE_MAX_IMAGE_BYTES_IN_FLIGHT`,
 `CLAUDE_ROTATE_MAX_CONCURRENT_IMAGES`, `CLAUDE_ROTATE_AUDIT_MAX_BYTES`,
-`CLAUDE_ROTATE_AUDIT_BACKUPS`, `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
+`CLAUDE_ROTATE_AUDIT_KEEP_DAYS`, `CLAUDE_ROTATE_AUDIT_BACKUPS` (ignored), `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
 `CLAUDE_ROTATE_AUDIT_CACHE_BYTES` and `CLAUDE_ROTATE_REFRESH_IDLE_S`. The
 Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults)).
 `CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
@@ -272,17 +273,29 @@ the address bar and polls with headers, so a reload needs the original link.
   for time when every Anthropic account is at its limit, blue hatching (135°) an
   OpenAI band for time when that provider's weekly window is at 100%, past or
   projected. The switch in the title picks the range: 3, 7, 14 or 30 days back,
-  and the projection up to that many days ahead (at most 7.5). The default is
-  7 days, 3 when the chart is under 600 px wide; a choice is remembered in the
-  browser's local storage. Tap or hover for values. **Table** covers the same
-  range with a row every 3, 6, 12 or 24 hours: a % column per provider, and an
+  from the first reading at the earliest, and the projection up to that many
+  days ahead (at most 7.5); its hover title says since when there is history,
+  and so does a note by the buttons when the history is shorter than the range.
+  The default is 7 days, 3 when the chart is under 600 px wide; a choice is
+  remembered in the browser's local storage. Tap or hover for values. Drag the
+  chart (mouse or one finger) to move through time; the wheel or a two-finger
+  pinch zooms around the pointer, down to 3 hours; a double click or double tap,
+  or a range button, returns to the range. With the chart focused the left and
+  right arrows move a tenth of the window and + and - zoom. The window stays
+  between the oldest reading, archive included, and the end of the projection.
+  When it reaches past the loaded history, the panel asks both endpoints for
+  more (`?days=` at least doubled, up to 365) once the window has been still for
+  400 ms, and draws what it has meanwhile. There is no inertia. A vertical swipe
+  on a phone still scrolls the page. **Table** covers the same
+  window with a row every 3, 6, 12 or 24 hours (longer beyond 31 days): a % column per provider, and an
   "Anthropic used" column with the summed usage of the combined limit, such as
   "140% of 200%". After now only the projections have values; the tooltip and
   the cells of a line without one show "–". With several OpenAI providers the table can
   scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
-  sampled every 30 minutes into `usage_history.json` and kept 31 days. Its
+  sampled every 30 minutes into `usage_history.json` and kept 31 days, then
+  moved to the [history archive](#history-archive). Its
   projection spends the last 24 h rate consume-first and drops at each projected
   reset. The OpenAI lines come from `/rotate/quota-history`, where the Codex
   weekly window (`limit` `codex`, `minutes` 10080) also carries `projection`
@@ -335,9 +348,19 @@ the address bar and polls with headers, so a reload needs the original link.
 The 24 h figures come from the audit log, priced at read time. Longer periods
 come from `device_usage.json` (daily totals per device and model for 31 days,
 per account for 400 days, and all-time totals), updated with every request,
-saved every minute and priced when recorded. If the file is missing at startup,
-the gateway rebuilds it from the audit logs it still has and from
-`usage_history.json`, at current prices.
+saved every minute and priced when recorded. If the file is missing or unusable
+at startup, the gateway rebuilds it from the audit logs and from
+`usage_history.json`, at current prices. Up to about 32 MB of logs this happens
+before it starts; with more (a year of compressed logs can take minutes), it
+starts at once and rebuilds in a thread: 500 records at a time on the event
+loop, then a pause as long as that took. Meanwhile a panel banner says the 7 d,
+30 d, all-time and trend figures, billing and API key costs are partial,
+`/rotate/stats` has `periods.rebuilding`, and the journal gets a warning every 5
+minutes. Nothing is saved until the rebuild ends, so a stop in between leaves
+the file as it was and the next start does the same rebuild again; a record the
+rebuild cannot add is skipped and counted (one warning). The rebuild costs time
+and loses nothing the logs still hold, but do not delete the file to refresh
+prices or counts.
 
 ### JSON endpoints
 
@@ -345,10 +368,10 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them. |
+| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included, and with archived history `weekly.archive_step` the thinning step in seconds and `weekly.archive_until` the first live sample: points before it come from the archive. |
 | `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
 | `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
-| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses all of them. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null; with archived points, `archive_step` is their thinning step in seconds and each entry's `archive_until` its first live point. |
 | `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
 ### Panel PIN code
@@ -714,10 +737,46 @@ route requests count against that `codex` limit is not documented; watch the
 weekly figure move with Codex traffic before relying on it. Up to 16 series per
 provider are kept in `provider_quota_history.json` for 31 days: the latest reading
 per UTC five-minute bucket for the last 14 days, one per 30 minutes before that,
-saved during maintenance and on shutdown. `/rotate/quota-history` serves the
+saved during maintenance and on shutdown. Older readings move to the
+[history archive](#history-archive). `/rotate/quota-history` serves the
 same; a 30-day demo history of the 5-hour and weekly Codex windows is about
 345 KB (290 KB with 14 days kept, 620 KB for 31 days unthinned). The panel asks
 both endpoints for its chart range plus a day (`?days=N`).
+
+### History archive
+
+History that leaves the 31-day live window is kept, compressed, in `history/` in
+the state directory (`0700`, files `0600`, owned by the service user): one gzip
+JSON-lines file per kind and UTC day, `weekly-YYYY-MM-DD.jsonl.gz` for the
+samples of `usage_history.json` and `quota-YYYY-MM-DD.jsonl.gz` for the
+`provider_quota_history.json` readings (`[provider, limit, minutes, reading]`).
+The live files keep history from the start of the UTC day 31 days back; once a
+day, at the first maintenance after midnight UTC, the day before that moves to
+the archive. The day file is written first and renamed into place, then the live
+file; a crash in between leaves the day in both, and it reads back once. If the
+archive cannot be written (`history_archive` or `quota_history_archive` in
+`storage_errors`), or a request is reading it, the history stays in the live
+files until the next maintenance can. Readings the live file cannot keep go to
+the archive too: those of a provider removed from the configuration (at the
+first save after startup) and series beyond the 16 kept per provider.
+
+Nothing reads the archive at startup or for a request of 31 days or less. A
+request for more (`?days=N` up to 365 on `/rotate/status` and
+`/rotate/quota-history`) reads the day files it needs in a thread of its own, keeps
+the latest reading per series every 30 minutes, coarser beyond about 31 days of
+archive so a year is about 1,500 points per series (300 KB for three OpenAI
+series), and caches the result until the next archive write. A damaged file
+gives what still reads (lines that are not JSON, or a truncated end, are
+skipped) and counts as `history_archive_damaged` in `storage_errors`; when its
+day is written again, that content is kept and the file itself set aside with a
+`.damaged` suffix. A file that cannot be read (an I/O error) is skipped the same
+way but not cached, so the next request tries again.
+
+A month of the demo data (two Claude accounts; one OpenAI provider with three
+series) is 30 KB of weekly files and 33 KB of quota files, about 240 KB on disk
+with 4 KB blocks: about 3 MB a year. Files are kept until deleted. Deleting old
+files is safe at any time: the chart then starts later, and `history_from`
+follows after the next archive write or restart.
 
 ## API key sets
 
@@ -830,14 +889,56 @@ charges are not covered.
 
 `claude-rotate-admin quota-rate [--days N] [--min-step POINTS] [--json]`
 estimates the API-equivalent dollars and tokens behind one quota percentage
-point, per limit. It scans the newest 32 MiB of audit logs and the last N days
-of weekly and OpenAI history; defaults are 14 days and a 5-point step. `--days`
-accepts 1 to 365, but the gateway keeps 31 days of history, so more reads nothing
-older. `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
-past 14 days); intervals that start before the oldest scanned audit record have
-no requests to price and are skipped. Readings form
-intervals that end once usage rose by the step; a drop or reported reset starts
-a new segment.
+point, per limit. Readings form stretches: intervals between readings that end
+once usage rose by the step (default 5 points); a drop or reported reset starts
+a new segment. The audit's requests between a stretch's start and end give its
+cost and tokens. A report covers the stretches that start in the last N days
+(default 14, 1 to 365).
+
+What is read: the audit log (the live file and the rotated files, compressed or
+not), the weekly samples of `usage_history.json`, the OpenAI readings of
+`provider_quota_history.json`, and the [history archive](#history-archive) for
+samples older than 31 days (OpenAI readings older than 14 days are one per 30
+minutes). Stretches that start before the oldest audit record have no requests
+to price and are skipped.
+
+The gateway keeps the stretches in `quota_rate_cache.json.gz` in the state
+directory (`0600`) and reads each audit line once. Its worker thread runs 2
+seconds after start, once a rebuild of `device_usage.json` (which reads the same
+files) has finished, then every 10 minutes: it reads only the audit lines and
+history samples written since the last run, folds those over 2 hours old into
+the stretches and reports 14 days to the panel. It saves the file after a build
+and then hourly, so a restart reads at most an hour of audit again. The last 2 hours
+stay unfolded because a request is written when it completes, with the time its
+headers arrived; a line written over 2 hours after its time (a stream that long)
+is left out and counted (`audit.late` in `--json`). The first run builds the
+cache from the audit files and history of the last 366 days, as does the first
+run after a change of the effective price table (`prices_per_mtok` or the
+built-in one), of the accounts or OpenAI providers, or of `PARSER_VERSION` in
+`quota_rate.py`, which a release bumps when it changes what is read, folded or
+stored. A build first reads the last 15 days and reports them, so the panel
+leaves Computing… within seconds, then right away builds the whole cache. The
+worker rests about as long as it reads (15 ms at a time), so a build takes about
+twice its CPU time and the event loop keeps the GIL half of it. A damaged or partly written cache file, a rotated audit file
+gone from among the ones read, or a live audit file replaced without a rotation
+also rebuilds it. Rotated files removed from the old end (`audit_keep_days`)
+keep the stretches read from them, but a later rebuild cannot recover those, so
+with `audit_keep_days` set the history a report can reach shrinks to the
+retention after a rebuild. Deleting the file is safe: the next run
+rebuilds it. A failed save shows `quota_rate_cache` in `storage_errors`; the
+report still updates.
+
+The command answers from the gateway's cache when it was computed with the same
+`prices_per_mtok`, accounts, providers, step and release and covers the N days
+(built from that far back, or from the oldest audit record), adding the lines
+written since in memory; it leaves the file alone. Otherwise, or with the cache
+missing or damaged, it scans the audit files that reach into the N days and the
+history since then, a line at a time, oldest first: about half a second of CPU
+per day of audit at 3 MB a day on a desktop CPU, more on a small VPS. The two
+can differ in the first segment of each limit: the cache started its reading
+filter at its oldest reading, a scan at the oldest line it read, so the first
+stretches until a reset or drop can start at other readings. The first output line says which; `--json` has it in
+`computed_from`.
 
 The summary shows each limit's latest use, Value ($/$) (API-equivalent dollars
 at full use of the window per subscription dollar, which needs `billing`),
@@ -849,6 +950,19 @@ dollar relative to other models. The panel's Quota rates card shows the same
 with default settings, computed in a worker thread after startup and every
 10 minutes.
 
+With `billing`, each stretch is valued against the plan in force at its end (a
+plan change inside a stretch counts from the stretch's end). Value is the median
+over stretches of each one's API-equivalent dollars per subscription dollar of
+its plan; stretches before the first billing entry use the first plan. On the
+weekly limits (7d, Fable 7d, an OpenAI 7-day window), cost and tokens per point,
+dollars left and the Fable fit are in points of the current plan: a stretch on a
+plan of weight w counts current weight / w times, so after an upgrade from Max
+to Ultra a Max point counts as half an Ultra point. `weight` is weekly quota, so
+the 5-hour and other limits are not scaled: their figures mix points of each
+plan, and only their Value is matched to the plan. An OpenAI plan without a
+`weight` is not scaled. When a series' stretches span plans, the details list
+them.
+
 Caveats: usage outside the gateway raises readings too; unobserved resets skew
 estimates; whole-point readings, common on OpenAI, can leave too few intervals.
 OpenAI series use Responses and Chat Completions requests; that Sign in with
@@ -859,7 +973,23 @@ carry no token counts.
 
 The audit log (`audit.jsonl`) has one JSON record per request, including
 non-message answers. It rotates by size ([limits](#configuration)), analytics read
-it incrementally, and the panel warns when totals are partial. Fields of note:
+it incrementally, and the panel warns when totals are partial.
+
+A full `audit.jsonl` is renamed `audit-STAMP.jsonl`, STAMP its rotation time in
+UTC to the microsecond (`audit-20261203T040000.123456Z.jsonl`), so names sort in
+time order. A thread then compresses it to `audit-STAMP.jsonl.gz` (`0600`): it
+writes a temporary `.audit-STAMP.jsonl.gz.tmp`, syncs it, renames it into place
+and only then removes the plain file. Readers take the `.gz` when both exist, so
+a crash at any point loses nothing and counts nothing twice; the next start
+finishes the job, and also renames the `audit.jsonl.N` copies of earlier
+releases (from their modification times, order kept) and compresses them. A
+failed compression keeps the plain file and shows `audit_compress` in
+`storage_errors`. Nothing is deleted unless `audit_keep_days` is set, which
+removes compressed files rotated before then. An 8 MiB file of typical records
+(about 490 bytes each) compresses to about 0.93 MiB at gzip level 6; at 3 MB a
+day that is about 130 MB a year. A damaged `.gz` is skipped with a warning by every reader: the
+`quota-rate` scan, `ratelimits` (which scans the newest 32 MiB, uncompressed)
+and the rebuild of `device_usage.json`. Fields of note:
 
 - `rate_limits`: upstream 429s, retried ones included, with arrival time,
   account, verdict, `Retry-After`, rate-limit headers and error type; the first
@@ -893,9 +1023,16 @@ old host again.
 
 The rest of the state directory is rebuildable. `state.json` comes back from
 upstream answers, minus the events history. `device_usage.json` is rebuilt from
-the audit logs, losing all-time totals, billing-period use and the paid API
-ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` and
-`provider_quota_history.json` only feed charts and meters.
+the audit logs (in a thread when they are large; see [the panel](#the-panel)),
+losing all-time totals, billing-period use and the paid API ledger older than
+the oldest log. `usage_history.json`, `provider_quotas.json` and
+`provider_quota_history.json` only feed charts and meters. `quota_rate_cache.json.gz`
+is rebuilt from the audit files and history when missing. `history/`, the
+[history archive](#history-archive), holds the chart's history older than 31
+days and is not rebuildable: copy it if you want to keep that history. The
+same goes for the compressed audit files in `/var/log/claude-rotate`
+(`audit-*.jsonl.gz`): they hold every request since the install and rebuild
+`device_usage.json`.
 
 ## Troubleshooting
 
