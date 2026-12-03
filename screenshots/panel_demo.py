@@ -96,10 +96,15 @@ def demo(now: float) -> dict:
                           "expires_at": now + 2 * D, "status": "pending", "note": "from support"}],
         "reset_targets": {"demo-1": "claude", "demo-2": "claude", "openai": "openai-siwc"},
         "panel_pin_configured": True, "reset_reminders_enabled": True,
+        "grantable_providers": ["anthropic", "openai", "openrouter"], "restart_available": True,
+        "api_key_sets": {"router-paid": {"provider": "openrouter", "upstream": "https://openrouter.ai/api",
+                                         "keys": ["router-1", "router-2"], "state": "ok", "unavailable": [], "rejected": []}},
     }
     stats = {
-        "devices": {"laptop": {"online": True, "last_seen_min": 1, "key_suffix": "9f3a", "last_model": "claude-opus-5-5", "providers": ["anthropic"]},
-                    "phone": {"online": False, "last_seen_min": 95, "key_suffix": "27bc", "last_model": "gpt-5.5", "providers": ["openai"]}},
+        "devices": {"laptop": {"online": True, "last_seen_min": 1, "key_suffix": "9f3a", "last_model": "claude-opus-5-5", "providers": ["anthropic"],
+                               "api_key_pins": {}, "account_pin": None},
+                    "phone": {"online": False, "last_seen_min": 95, "key_suffix": "27bc", "last_model": "gpt-5.5", "providers": ["openai", "openrouter"],
+                              "api_key_pins": {"openrouter": "router-paid"}, "account_pin": None}},
         "by_device": {"laptop": usage(310, 41.2), "phone": usage(40, 3.1)},
         "by_model": {"claude-opus-5-5": usage(250, 38.0), "gpt-5.5": usage(100, 6.3)},
         "by_account": {"demo-1": usage(210, 30.5), "demo-2": usage(100, 10.7)},
