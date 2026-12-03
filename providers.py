@@ -1207,7 +1207,10 @@ class StreamUsage:
         if self.kind == "sse":
             self.sse.feed(chunk)
         elif self.doc is not None:
-            self.doc = None if len(self.doc) + len(chunk) > SSE_LINE_MAX else self.doc + chunk
+            if len(self.doc) + len(chunk) > SSE_LINE_MAX:
+                self.doc = None
+            else:
+                self.doc += chunk  # in place: a copy per chunk is quadratic in the answer
 
     @property
     def usage(self) -> dict | None:
@@ -1230,39 +1233,52 @@ class SseUsage:
         self.decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
         self.claude = claude
         self.charged = charged
-        self.buf, self.skip, self.usage = "", False, None
+        # The unfinished line as pieces, joined once at its newline: concatenating per
+        # chunk would be quadratic in a multi-MB image line.
+        self.pieces, self.size, self.skip, self.usage = [], 0, False, None
         self.terminal, self.ended = False, False
 
     def feed(self, chunk: bytes) -> None:
-        lines = (self.buf + self.decode(chunk)).split("\n")
-        self.buf = lines.pop()
-        for line in lines:
+        text, start = self.decode(chunk), 0
+        while (end := text.find("\n", start)) >= 0:
             if self.skip:  # the tail of an oversized line
                 self.skip = False
-                continue
-            line = line.rstrip("\r")
-            if not line:
-                self.ended, self.terminal = self.ended or self.terminal, False
-            elif line.startswith("event:"):
-                self.terminal = self.terminal or line[6:].strip() in TERMINAL
-            elif line.startswith("data:"):
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    self.terminal = True
-                    continue
-                if '"usage"' not in data and not any(name in data for name in TERMINAL):
-                    continue
-                try:
-                    event = json.loads(data)
-                except (ValueError, RecursionError):
-                    continue
-                kind = event.get("type") if isinstance(event, dict) else None
-                if isinstance(kind, str) and kind in TERMINAL:
-                    self.terminal = True
-                usage = usage_of(event, claude=self.claude, charged=self.charged)
-                if usage:
-                    if self.usage is None:
-                        self.usage = {}
-                    merge_usage(self.usage, usage)
-        if len(self.buf) > SSE_LINE_MAX:
-            self.buf, self.skip = "", True
+            elif self.pieces:
+                self.pieces.append(text[start:end])
+                line = "".join(self.pieces)
+                self.pieces, self.size = [], 0
+                self.read_line(line)
+            else:
+                self.read_line(text[start:end])
+            start = end + 1
+        if start < len(text) and not self.skip:
+            self.pieces.append(text[start:])
+            self.size += len(text) - start
+            if self.size > SSE_LINE_MAX:
+                self.pieces, self.size, self.skip = [], 0, True
+
+    def read_line(self, line: str) -> None:
+        line = line.rstrip("\r")
+        if not line:
+            self.ended, self.terminal = self.ended or self.terminal, False
+        elif line.startswith("event:"):
+            self.terminal = self.terminal or line[6:].strip() in TERMINAL
+        elif line.startswith("data:"):
+            data = line[5:].strip()
+            if data == "[DONE]":
+                self.terminal = True
+                return
+            if '"usage"' not in data and not any(name in data for name in TERMINAL):
+                return
+            try:
+                event = json.loads(data)
+            except (ValueError, RecursionError):
+                return
+            kind = event.get("type") if isinstance(event, dict) else None
+            if isinstance(kind, str) and kind in TERMINAL:
+                self.terminal = True
+            usage = usage_of(event, claude=self.claude, charged=self.charged)
+            if usage:
+                if self.usage is None:
+                    self.usage = {}
+                merge_usage(self.usage, usage)

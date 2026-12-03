@@ -134,4 +134,146 @@ for label, body in (("30 MiB image body", image_body(30)), ("10 MiB chat body", 
     check(f"{label}: same model, and request_model's peak memory is at most 1.2x the body plus 1 MiB",
           old[0] == new[0] and new[0] and new[2] <= 1.2 * len(body) + 2**20)
 
+
+# --- the usage meters ---
+P = R.providers
+
+
+class OldSseUsage:
+    """SseUsage.feed as it was (concatenating its line buffer per chunk), the reference
+    for what the linear one must read."""
+
+    def __init__(self, *, claude=False, charged=False):
+        import codecs
+        self.decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+        self.claude, self.charged = claude, charged
+        self.buf, self.skip, self.usage = "", False, None
+        self.terminal, self.ended = False, False
+
+    def feed(self, chunk: bytes) -> None:
+        lines = (self.buf + self.decode(chunk)).split("\n")
+        self.buf = lines.pop()
+        for line in lines:
+            if self.skip:
+                self.skip = False
+                continue
+            line = line.rstrip("\r")
+            if not line:
+                self.ended, self.terminal = self.ended or self.terminal, False
+            elif line.startswith("event:"):
+                self.terminal = self.terminal or line[6:].strip() in P.TERMINAL
+            elif line.startswith("data:"):
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    self.terminal = True
+                    continue
+                if '"usage"' not in data and not any(name in data for name in P.TERMINAL):
+                    continue
+                try:
+                    event = json.loads(data)
+                except (ValueError, RecursionError):
+                    continue
+                kind = event.get("type") if isinstance(event, dict) else None
+                if isinstance(kind, str) and kind in P.TERMINAL:
+                    self.terminal = True
+                usage = P.usage_of(event, claude=self.claude, charged=self.charged)
+                if usage:
+                    if self.usage is None:
+                        self.usage = {}
+                    P.merge_usage(self.usage, usage)
+        if len(self.buf) > P.SSE_LINE_MAX:
+            self.buf, self.skip = "", True
+
+
+def random_stream(claude: bool) -> bytes:
+    parts = []
+    for _ in range(rng.randint(1, 12)):
+        eol = rng.choice(["\n", "\r\n"])
+        kind = rng.choice(["response.output_text.delta", "response.image_generation_call.partial_image",
+                           "message_delta", "response.completed", "message_stop", "ping", ""])
+        payload = {"type": kind}
+        if rng.random() < 0.5:
+            payload["usage"] = ({"input_tokens": rng.randint(0, 900), "output_tokens": rng.randint(0, 900),
+                                 "cache_read_input_tokens": rng.randint(0, 50)} if claude else
+                                {"input_tokens": rng.randint(0, 900), "output_tokens": rng.randint(0, 900),
+                                 "input_tokens_details": {"cached_tokens": rng.randint(0, 50)}})
+        if rng.random() < 0.4:  # sometimes past the (lowered) line limit
+            payload["partial_image_b64"] = "QUJD" * rng.choice([5, 40, 70, 300])
+        if rng.random() < 0.3:
+            payload["text"] = "é中\U0001f600"
+        lines = ([f"event: {kind}"] if kind and rng.random() < 0.7 else []) + [
+            "data: " + (json.dumps(payload, ensure_ascii=False) if rng.random() < 0.9 else
+                        rng.choice(["[DONE]", '{"usage": broken', "x" * 500]))]
+        if rng.random() < 0.1:
+            lines.append(": comment")
+        parts.append(eol.join(lines) + eol + (eol if rng.random() < 0.85 else ""))
+    return "".join(parts).encode()
+
+
+def split(data: bytes) -> list[bytes]:
+    cuts = sorted(rng.sample(range(1, len(data)), min(len(data) - 1, rng.randint(0, 40)))) if len(data) > 1 else []
+    return [data[a:b] for a, b in zip([0] + cuts, cuts + [len(data)])]
+
+
+saved_max, P.SSE_LINE_MAX = P.SSE_LINE_MAX, 600  # lines of a few hundred bytes exercise the oversize skip
+diverged, oversized = [], 0
+for i in range(4000):
+    claude = rng.random() < 0.5
+    data = random_stream(claude)
+    old, new = OldSseUsage(claude=claude), P.SseUsage(claude=claude)
+    for chunk in split(data):
+        old.feed(chunk)
+        new.feed(chunk)
+        if (old.usage, old.ended, old.terminal) != (new.usage, new.ended, new.terminal):
+            diverged.append(data)
+            break
+    oversized += any(len(text) > P.SSE_LINE_MAX for text in data.decode().split("\n"))
+P.SSE_LINE_MAX = saved_max
+check(f"SseUsage reads the same usage, terminal and ended state as before on 4000 randomly split streams "
+      f"with CRLF, split UTF-8, [DONE], broken JSON and oversized lines ({oversized} streams)",
+      not diverged and oversized > 500 or print(diverged[0][:300]))
+
+saved_max, P.SSE_LINE_MAX = P.SSE_LINE_MAX, 100
+for label, chunks in (
+        ("an oversized line spanning chunks is skipped up to its newline, then reading resumes",
+         [b'data: {"usage":{"input_tokens":1,"output_tokens":', b"9" * 150, b'}}\n',
+          b'data: {"usage":{"input_tokens":2,"output_tokens":3}}\n\n']),
+        ("an oversized line whose newline comes alone", [b"data: " + b"x" * 200, b"\n", b"event: message_stop\n\n"]),
+        ("a complete long line inside one chunk is still read",
+         [b'data: {"usage":{"input_tokens":4,"output_tokens":5},"pad":"' + b"x" * 200 + b'"}\n\n'])):
+    old, new = OldSseUsage(), P.SseUsage()
+    for chunk in chunks:
+        old.feed(chunk)
+        new.feed(chunk)
+    check(label, (old.usage, old.ended) == (new.usage, new.ended))
+P.SSE_LINE_MAX = saved_max
+
+
+def feed_time(meter, data: bytes, size: int) -> float:
+    started = time.perf_counter()
+    for i in range(0, len(data), size):
+        meter.feed(data[i:i + size])
+    return time.perf_counter() - started
+
+
+line = (b'event: response.image_generation_call.partial_image\ndata: {"type":"response.image_generation_call'
+        b'.partial_image","partial_image_b64":"' + b"QUJD" * (6 * 2**18) + b'"}\n\n')
+meter = P.SseUsage()
+elapsed = feed_time(meter, line + b'data: {"type":"response.completed","response":{"usage":{"input_tokens":3,'
+                                   b'"output_tokens":4}}}\n\n', 4096)
+print(f"     SseUsage: a 6 MiB SSE line in 4 KiB chunks takes {elapsed * 1000:.0f} ms")
+check("a 6 MiB SSE line in 4 KiB chunks is read in linear time (under 0.3 s; quadratic took 1.9-3.1 s)",
+      elapsed < 0.3 and meter.ended and meter.usage["output_tokens"] == 4)
+
+doc = (b'{"object":"response","data":[{"b64_json":"' + b"QUJD" * (int(7.5 * 2**18)) + b'"}],'
+       b'"usage":{"input_tokens":5,"output_tokens":7}}')
+meter = P.StreamUsage()
+elapsed = feed_time(meter, doc, 4096)
+print(f"     StreamUsage: a 7.5 MiB JSON answer in 4 KiB chunks takes {elapsed * 1000:.0f} ms")
+check("a 7.5 MiB JSON answer in 4 KiB chunks is kept in linear time (under 0.1 s; quadratic took 0.6 s) "
+      "and its usage read", elapsed < 0.1 and meter.usage and meter.usage["output_tokens"] == 7)
+meter = P.StreamUsage()
+feed_time(meter, b"{" + b" " * P.SSE_LINE_MAX + b"}", 2**20)
+check("a JSON answer past SSE_LINE_MAX is dropped for usage", meter.doc is None and meter.usage is None)
+
 print(f"\nall {PASS} checks passed")
