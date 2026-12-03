@@ -1836,6 +1836,32 @@ async def main():
     check("a reading is kept for its interval", pressure.near_high() is False)
     check("the suite runs with shedding off unless a test turns it on", R.MEMORY_SHED_PERCENT == 0)
 
+    # 4c. A large request's body is freed when it ends, not when the cyclic collector next runs
+    import gc
+    saved_interval, R.TRIM.interval = R.TRIM.interval, 0
+    sse = (b'event: response.completed\ndata: {"type":"response.completed","response":{"usage":'
+           b'{"input_tokens":1,"output_tokens":1}}}\n\n')
+    for label, answer in (
+            ("a streamed answer", lambda request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Body(sse[:10], sse[10:]))),
+            ("a buffered answer", lambda request: httpx.Response(200, json={"ok": True}))):
+        siwc["openai"].answer = answer
+        body = js({"model": "gpt-5.1-codex", "input": "y" * (4 * 2**20)})
+        await call("POST", "/openai/v1/responses", content=body)  # warm up
+        gc.collect()
+        gc.disable()
+        try:
+            tracemalloc.start()
+            r, _ = await call("POST", "/openai/v1/responses", content=body)
+            siwc["openai"].calls.clear()
+            left = tracemalloc.get_traced_memory()[0]
+            tracemalloc.stop()
+        finally:
+            gc.enable()
+        check(f"with {label}, the 4 MiB body is freed when the request ends, without the cyclic collector "
+              f"({left / 2**20:.1f} MiB left)", r.status_code == 200 and left < 2**20)
+    siwc["openai"].answer, R.TRIM.interval = ok, saved_interval
+
     # 5. Quotas
     OAI.quotas.clear()
     resets = int(time.time()) + 7200

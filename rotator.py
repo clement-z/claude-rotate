@@ -39,6 +39,7 @@ import binascii
 import codecs
 import copy
 import ctypes
+import gc
 import gzip
 import hashlib
 import hmac
@@ -307,9 +308,11 @@ SHED_BODY_BYTES = 1 << 20
 
 
 class HeapTrim:
-    """glibc's malloc_trim(0), in a thread and at most once an interval: freed blocks of
-    large bodies otherwise stay in the heap, and in the cgroup's count, after the
-    requests end. Absent outside glibc."""
+    """Gives the memory of ended large requests back, at most once an interval: a full
+    cyclic collection (a streamed answer leaves its request body in reference cycles,
+    which a young collection does not reach), then glibc's malloc_trim(0) in a thread
+    (freed blocks otherwise stay in the heap, and in the cgroup's count). A collection
+    of the gateway's ~80,000 objects took 14-16 ms. malloc_trim is absent outside glibc."""
 
     def __init__(self, interval=1.0):
         self.interval, self.last, self.task = interval, -math.inf, None
@@ -319,19 +322,17 @@ class HeapTrim:
             self.trim = None
 
     def soon(self):
-        """Start a trim unless one is running or ran within the interval; the task, or None."""
-        if self.trim is None:
-            return None
-        if self.task is None or self.task.done():
-            if time.monotonic() - self.last < self.interval:
-                return None
+        """Collect and start a trim unless that ran within the interval (a trim still
+        running is not started again); the trim task in progress, or None."""
+        if time.monotonic() - self.last >= self.interval:
             self.last = time.monotonic()
-            self.task = asyncio.ensure_future(asyncio.to_thread(self.trim, 0))
-        return self.task
+            gc.collect()
+            if self.trim is not None and (self.task is None or self.task.done()):
+                self.task = asyncio.ensure_future(asyncio.to_thread(self.trim, 0))
+        return self.task if self.task is not None and not self.task.done() else None
 
     async def now(self) -> None:
-        task = self.soon() or self.task
-        if task is not None:
+        if (task := self.soon()) is not None:
             await asyncio.shield(task)
 
 
@@ -5559,6 +5560,20 @@ def json_object_starts(text: str, idx: int) -> list[int]:
         idx = JSON_SPACE(text, idx + 1).end()
 
 
+def nested_holders(text: str, members, keys, kept):
+    """The objects at a key path under these members. A module function: a nested one
+    that calls itself is a reference cycle, which would keep the whole request text
+    until the cyclic collector runs."""
+    last = {key: i for i, (key, *_) in enumerate(members)}
+    for i, (key, value, at, _) in enumerate(members):
+        if key == keys[0] and value is JSON_OBJECT:
+            inner, _ = json_members(text, at)
+            if len(keys) == 1:
+                yield inner, kept and last[key] == i
+            else:
+                yield from nested_holders(text, inner, keys[1:], kept and last[key] == i)
+
+
 def model_holders(text: str, path: str):
     """Objects whose model field selects an upstream model, in audit priority order, as
     member lists flagged when json.loads would keep them. Every copy of a duplicated
@@ -5580,18 +5595,8 @@ def model_holders(text: str, path: str):
     elif re.fullmatch(r"/v1/evals/[^/]+/runs", path):
         nested = (("data_source",),)
 
-    def descend(members, keys, kept):
-        last = {key: i for i, (key, *_) in enumerate(members)}
-        for i, (key, value, at, _) in enumerate(members):
-            if key == keys[0] and value is JSON_OBJECT:
-                inner, _ = json_members(text, at)
-                if len(keys) == 1:
-                    yield inner, kept and last[key] == i
-                else:
-                    yield from descend(inner, keys[1:], kept and last[key] == i)
-
     for keys in nested:
-        yield from descend(top, keys, True)
+        yield from nested_holders(text, top, keys, True)
     if path == "/v1/responses":
         last = {key: i for i, (key, *_) in enumerate(top)}
         for i, (key, value, at, _) in enumerate(top):

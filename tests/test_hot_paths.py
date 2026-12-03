@@ -269,6 +269,25 @@ except R.JsonTooWide:
     refused = True
 check("and stops on an array of too many tools", refused)
 
+# A parse must not leave its text to the cyclic collector: under load that collection
+# comes late, and each 28 MiB request's text stayed in memory until then.
+import gc  # noqa: E402
+
+big_ascii = json.dumps({"model": "sol-big", "tools": [{"type": "image_generation", "model": "sol-big"}],
+                        "input": "x" * (8 * 2**20)}).encode()
+for path in ("/v1/responses", "/v1/realtime/client_secrets"):
+    gc.collect()
+    gc.disable()
+    try:
+        tracemalloc.start()
+        R.rewrite_variant_models(big_ascii, path, VARIANTS, set())
+        left = tracemalloc.get_traced_memory()[0]
+        tracemalloc.stop()
+    finally:
+        gc.enable()
+    check(f"a variant parse on {path} frees its text when it returns, without the cyclic collector "
+          f"({left / 2**20:.1f} MiB left)", left < 2**20)
+
 # --- the usage meters ---
 P = R.providers
 

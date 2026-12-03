@@ -108,8 +108,9 @@ system (glibc's `malloc_trim`) and reads again; if still above, a request whose
 body is over 1 MiB, or of undeclared length, gets 503 with `Retry-After: 5`
 before its body is read, audited with `refused: "memory pressure"`. Smaller
 requests and the panel keep working, and with no large body in flight nothing
-is refused, since refusing would free nothing. The heap is also trimmed after
-each large request (at most once a second). Past `MemoryHigh` the kernel slows
+is refused, since refusing would free nothing. After each large request (at
+most once a second) the gateway also runs a full garbage collection and trims
+the heap, so memory follows what is in use. Past `MemoryHigh` the kernel slows
 every allocation of the process and the event loop can stall until the watchdog
 kills it, cutting every stream. Where the cgroup files cannot be read (no cgroup
 v2, macOS) this is off, and the journal says so once at start.
