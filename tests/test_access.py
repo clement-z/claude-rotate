@@ -258,6 +258,26 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((BASE / "api-keys" / "api-key.k.token").exists())
         self.assertFalse(any(secret in text for text in self.answers for secret in SECRETS))
 
+    async def test_no_lockout_from_the_panel(self):
+        admin = await self.admin()
+        await self.act(admin, {"action": "grant", "device": "laptop", "providers": ["openrouter"]})
+        for body in ({"action": "remove_device", "device": "laptop", "confirm": True},
+                     {"action": "ungrant", "device": "laptop", "providers": ["anthropic"], "confirm": True}):
+            answer = await self.act(admin, body, 409)
+            self.assertEqual(answer["reason"], "own_device")
+        await self.act(admin, {"action": "remove_device", "device": "pinned", "confirm": True})
+        await self.act(admin, {"action": "ungrant", "device": "desk", "providers": ["anthropic"], "confirm": True})
+        # A tailnet user: the last device with the anthropic grant stays.
+        with patch.object(R, "PANEL_TAILNET", True):
+            tailnet = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy",
+                                        headers={"tailscale-user-login": "fake@example.com"})
+            self.clients.append(tailnet)
+            r = await tailnet.post("/rotate/unlock", content=json.dumps({"pin": PIN}), headers=JSON)
+            self.assertEqual(r.status_code, 200)
+            answer = await self.act(tailnet, {"action": "remove_device", "device": "laptop", "confirm": True}, 409)
+            self.assertEqual(answer["reason"], "last_admin")
+        self.assertIn("laptop", R.CFG["devices"])
+
     async def test_restart_answers_then_shuts_down(self):
         admin = await self.admin()
         shutdown = Mock()

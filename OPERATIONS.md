@@ -21,8 +21,9 @@ The device and API key commands (`add-user`, `remove-user`, `grant`, `revoke`,
 not `config.json`. With the service running and a panel PIN code set, they ask
 for the [panel PIN code](#panel-pin-code) and go through the gateway, which applies
 the change at once, without a restart, and they print `gateway updated: ... is
-live`; `--no-restart` changes nothing there. Otherwise they write the files as the
-service user and restart as above. On a host not yet migrated they run
+live`, or the gateway's message when nothing changed; `--no-restart` changes
+nothing there. Otherwise, or with `--offline`, they write the files as the service
+user and restart as above. On a host not yet migrated they run
 `migrate-access` first, which copies and leaves `config.json` as it is.
 
 | Command | What it does |
@@ -361,6 +362,11 @@ NAME}` or `{"auto": true}`), `POST /rotate/device-pin` (`{"device", "account_pin
 | `add_api_key` | `set`, `api_key` (the name), `secret`, optional `provider` and `upstream` for a new set and `position` (0 first); replacing an existing key's secret needs `"confirm": true` |
 | `remove_api_key` | `set`, `api_key`, `"confirm": true` |
 
+The panel never revokes the key or the `anthropic` grant of the device it runs as,
+nor takes that grant from the last device holding it: both get 409 with `"reason":
+"own_device"` or `"last_admin"`. The admin commands do it from the host, with a
+warning.
+
 The rules are the admin's: a refusal is 400 with the reason and changes nothing,
 a missing confirmation adds `"reason": "confirm"`, and a failed write is 500 with
 `"reason": "storage"`. Answers carry names, never a secret. Each change is audited
@@ -380,7 +386,10 @@ from all identities together, everyone is. A lockout is logged, recorded as a
 `panel_pin_locked` event, and each failure is audited. Unlocks and lockouts live
 in memory: a restart clears both. The admin's reset, device and API key commands
 unlock as the first device with the `anthropic` grant, so a lockout of that device
-blocks them too. Writes accept only same-origin JSON.
+blocks the reset commands too. The device and API key commands do not wait for it:
+when the gateway refuses unlocking, they say so, write the files and restart the
+service, and `--offline` does that without asking the gateway; root can always
+revoke a key. Writes accept only same-origin JSON.
 
 ## Runway
 

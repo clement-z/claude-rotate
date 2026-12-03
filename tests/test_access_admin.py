@@ -276,11 +276,19 @@ class FakeGateway:
                 posts.append((self.path, body))
                 if self.path == "/rotate/unlock":
                     status, answer = ((200, {}) if body.get("pin") == "246810"
+                                      else (429, {"error": "Too many wrong PIN codes; try again in 15 min.",
+                                                  "reason": "throttled"}) if body.get("pin") == "111111"
                                       else (401, {"error": "wrong PIN code"}))
                 elif self.headers.get("Cookie") != "claude_rotate_unlock=fake-token":
                     status, answer = 401, {"error": "locked"}
                 elif body.get("device") == "nobody":
                     status, answer = 400, {"error": "no device 'nobody' with a usable key; nothing changed"}
+                elif body.get("device") == "laptop" and body["action"] == "remove_device":
+                    status, answer = 409, {"error": "the panel cannot revoke the device it runs as",
+                                           "reason": "own_device"}
+                elif body.get("device") == "pinned" and body["action"] == "grant":
+                    status, answer = 200, {"message": "device 'pinned' already reaches anthropic; nothing changed",
+                                           "changed": False}
                 else:
                     status, answer = 200, {"message": f"did {body['action']}", "changed": True}
                     if body["action"] == "add_device":
@@ -351,15 +359,34 @@ def test_commands_through_a_running_gateway():
         r = f.run("grant", "laptop", "openai", input="000000\n")
         check("a wrong PIN code changes nothing", r.returncode == 1 and "wrong PIN code" in r.stderr
               and gateway.posts[-1][0] == "/rotate/unlock", r)
+        r = f.run("grant", "pinned", "anthropic", input="246810\n")
+        check("an unchanged answer from the gateway says so",
+              r.returncode == 0 and "nothing changed" in r.stdout and "is live" not in r.stdout, r)
+        # Root is not held back by the panel: a PIN lockout, --offline, or a refusal of the panel's own rules.
+        count = len(gateway.posts)
+        f.reset_calls()
+        r = f.run("grant", "laptop", "openrouter", input="111111\n")
+        check("a PIN lockout: the change is written here and the service restarted, and it says so",
+              r.returncode == 0 and "lockout" in r.stdout and "restarted" in r.stdout
+              and "openrouter" in f.view()["devices"]["laptop"]["providers"] and len(gateway.posts) == count + 1, r)
+        f.reset_calls()
+        r = f.run("revoke", "laptop", "openrouter", "--offline")
+        check("--offline writes the files and restarts without asking the gateway",
+              r.returncode == 0 and "--offline" in r.stdout and "restarted" in r.stdout
+              and f.view()["devices"]["laptop"] == "dev-laptop-0123456789abcdef"
+              and len(gateway.posts) == count + 1 and any("restart" in c for c in f.calls()), r)
+        r = f.run("remove-user", "laptop", input="246810\n")
+        check("a device the panel may not revoke (its own) is revoked here, with a warning",
+              r.returncode == 0 and "warning" in r.stdout and "laptop" not in f.view()["devices"], r)
         # Without a panel PIN code the change is stored here and the service restarted, as before.
         cfg = f.cfg()
         del cfg["panel_pin_hash"]
         f.config.write_text(json.dumps(cfg))
         count = len(gateway.posts)
-        r = f.run("grant", "laptop", "openai")
+        r = f.run("grant", "paid", "openai")
         check("with no panel PIN code: stored in access.json and the service restarted",
               r.returncode == 0 and "restarted" in r.stdout and len(gateway.posts) == count
-              and f.view()["devices"]["laptop"]["providers"] == ["anthropic", "openai"], r)
+              and f.view()["devices"]["paid"]["providers"] == ["anthropic", "openrouter", "openai"], r)
     finally:
         gateway.server.shutdown()
         f.cleanup()

@@ -2999,6 +2999,20 @@ def use_access(cfg: dict, sets: dict) -> None:
         del DEVICE_PIN_OVERRIDES[device]
 
 
+def lockout_refusal(request: Request, devices: dict) -> JSONResponse | None:
+    """The panel keeps a way back in: it never takes the Claude grant from the device it runs as,
+    nor from the last device that has it. Root's claude-rotate-admin can."""
+    admins = {name for name, entry in devices.items() if ANTHROPIC in (api_key_config.device_providers(entry) or ())}
+    me = device_from_request(request)
+    if me is not None and me not in admins:
+        return access_refusal(f"the panel cannot revoke the key or Claude grant of '{me}', the device it runs as; "
+                              "use another device or claude-rotate-admin on the host", 409, "own_device")
+    if not admins:
+        return access_refusal("that would leave no device with the anthropic grant, and no way into the panel; "
+                              "use claude-rotate-admin on the host", 409, "last_admin")
+    return None
+
+
 def access_refusal(error: str, status: int = 400, reason: str | None = None) -> JSONResponse:
     return JSONResponse({"error": error} | ({"reason": reason} if reason else {}), status_code=status)
 
@@ -3033,6 +3047,8 @@ async def rotate_access(request: Request):
                                       "with \"confirm\": true", reason="confirm")
             if not result["changed"]:
                 return {"message": result["message"], "changed": False}
+            if action in ("remove_device", "ungrant") and (refusal := lockout_refusal(request, cfg["devices"])):
+                return refusal
             doc = api_key_config.access_doc(cfg)
             checked_access(doc, keys_dir)
             if not keys_dir.is_dir():

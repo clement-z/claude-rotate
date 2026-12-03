@@ -98,6 +98,10 @@ class Refused(Exception):
     """Nothing was changed; the message explains why."""
 
 
+class Throttled(Refused):
+    """The gateway refuses unlocking for now: too many wrong panel PIN codes."""
+
+
 def _print(stream, parts):
     try:
         print(*parts, file=stream, flush=True)
@@ -1056,28 +1060,46 @@ def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, 
         if not ACCESS.exists():
             api_key_config.apply(load_config(), dict(body))  # a refusal writes nothing, not even the copy
             migrate_access()  # a copy: config.json keeps its entries until migrate-access --finish
-        cfg = load_config()
-        if live_admin(cfg):
+        cfg, secret = load_config(), None
+        if args.offline:
+            out("--offline: the files are written here and the service restarted to load them")
+        elif live_admin(cfg):
             pin = read_line("Panel PIN code: ", secret=True)
             secret = read_secret() if read_secret else None
-            cookie = unlock_cookie(cfg, pin)
-            status, payload, _ = gateway_post(cfg, "/rotate/access", body | {"confirm": True}
-                                              | ({"secret": secret} if secret is not None else {}), cookie)
-            if status != 200 or not isinstance(payload.get("message"), str):
-                raise Refused(f"{payload.get('error') or f'the gateway answered HTTP {status}'}")
-            return payload | {"live": True}, None
+            payload, why = live_change(cfg, body, pin, secret)
+            if why is None:
+                return payload | {"live": True}, None
+            # Root is not bound by the panel's PIN throttle or its own rules: do it here instead.
+            out(f"warning: {why}; the files are written here and the service restarted instead")
         result = api_key_config.apply(cfg, body)
         if not result["changed"]:
             return result, None
-        secret = read_secret() if read_secret else None
+        if secret is None and read_secret:
+            secret = read_secret()
         store_access(api_key_config.access_doc(cfg), {result["api_key"]: secret} if secret else None,
                      [result["api_key"]] if body["action"] == "remove_api_key" else ())
         return result | {"cfg": cfg}, -1
 
 
+def live_change(cfg: dict, body: dict, pin: str, secret) -> tuple[dict | None, str | None]:
+    """The gateway's answer, or why the change should be made here instead."""
+    try:
+        cookie = unlock_cookie(cfg, pin)
+    except Throttled as exc:
+        return None, f"the gateway refuses panel PIN codes for now (PIN lockout: {exc})"
+    status, payload, _ = gateway_post(cfg, "/rotate/access", body | {"confirm": True}
+                                      | ({"secret": secret} if secret is not None else {}), cookie)
+    if status == 409 and payload.get("reason") in ("own_device", "last_admin"):
+        return None, f"the panel refuses this ({payload.get('error')})"
+    if status != 200 or not isinstance(payload.get("message"), str):
+        raise Refused(f"{payload.get('error') or f'the gateway answered HTTP {status}'}")
+    return payload, None
+
+
 def finish_access(args, result: dict, code, what: str) -> int:
     if result.get("live"):
-        out(f"gateway updated: {what} is live")
+        out(f"gateway updated: {what} is live" if result.get("changed") is not False
+            else result["message"] + " (no change)")
         return EXIT_OK
     if code is None:
         return EXIT_OK
@@ -1690,6 +1712,8 @@ def unlock_cookie(cfg: dict, pin: str | None = None) -> str:
     if pin is None:
         pin = read_line("Panel PIN code: ", secret=True)
     status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": pin})
+    if status == 429:
+        raise Throttled(f"{payload.get('error') or 'locked out'}")
     if status != 200:
         raise Refused(f"{payload.get('error') or f'unlock refused (HTTP {status})'}; nothing changed")
     jar = http.cookies.SimpleCookie()
@@ -2501,20 +2525,24 @@ def build_parser():
     p.add_argument("--providers", help="comma-separated providers the key may reach "
                    "(default: anthropic, the Claude accounts)")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     for name, func, help_text in (("grant", cmd_grant, "let an existing device key reach more providers"),
                                   ("revoke", cmd_revoke, "stop an existing device key reaching providers")):
         p = add(name, func, help_text + "; the key is unchanged")
         p.add_argument("name", metavar="NAME")
         p.add_argument("providers", metavar="PROVIDERS", help="comma-separated provider names")
         p.add_argument("--no-restart", action="store_true")
+        p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("pin-device", cmd_pin_device, "pin a device to a Claude account")
     p.add_argument("name", metavar="NAME")
     p.add_argument("account", metavar="ACCOUNT")
     p.add_argument("--mode", choices=("strict", "fallback"), required=True)
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("unpin-device", cmd_unpin_device, "remove a device's configured account pin")
     p.add_argument("name", metavar="NAME")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("add-api-key", cmd_add_api_key, "add or replace a key in an ordered API key set")
     p.add_argument("set_name", metavar="SET")
     p.add_argument("name", metavar="KEY")
@@ -2522,19 +2550,23 @@ def build_parser():
     p.add_argument("--upstream", help="HTTP(S) base URL for an OpenAI-compatible provider")
     p.add_argument("--token-file", help="read the key from this file instead of stdin")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("remove-api-key", cmd_remove_api_key, "remove a key from an API key set")
     p.add_argument("set_name", metavar="SET")
     p.add_argument("name", metavar="KEY")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("pin-api-key-set", change_api_key_pin, "strictly pin a device to an API key set on its provider path")
     p.add_argument("name", metavar="DEVICE")
     p.add_argument("set_name", metavar="SET")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("unpin-api-key-set", lambda args: change_api_key_pin(args, remove=True),
             "remove a device's API key pin for one provider")
     p.add_argument("name", metavar="DEVICE")
     p.add_argument("provider", metavar="PROVIDER")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("install-credential", cmd_install_credential,
             "install a Sign in with ChatGPT credential made by siwc_login.py (from --file or stdin); "
             "restarts the service")
@@ -2545,6 +2577,7 @@ def build_parser():
     p = add("remove-user", cmd_remove_user, "revoke a device key", aliases=("remove-device",))
     p.add_argument("name", metavar="NAME")
     p.add_argument("--no-restart", action="store_true")
+    p.add_argument("--offline", action="store_true", help="write the files here and restart, without the gateway or the panel PIN code")
     p = add("remove-token", cmd_remove_token, "remove an account and delete its token file", aliases=("remove-account",))
     p.add_argument("name", metavar="NAME")
     p.add_argument("--no-restart", action="store_true")
