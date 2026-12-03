@@ -25,3 +25,4 @@ provider_quota_history.json
 *-credential.json
 *-credential.json.prev
 credentials/
+/history/

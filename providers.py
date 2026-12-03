@@ -73,11 +73,11 @@ CODEX_REFRESH_FALLBACK_S = 8 * 86400  # Codex's age rule, for a token without a 
 # no model call. The Sign in with ChatGPT route carries no quota headers on /responses.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 USAGE_POLL_S = 300
-HISTORY_DAYS = 31  # the panel's longest range is 30 days
+HISTORY_DAYS = 31  # the panel's longest range is 30 days; older history goes to history_archive
 QUOTA_BUCKET_S = 300
 THIN_AFTER_DAYS, THIN_BUCKET_S = 14, 1800  # older readings keep one per 30 minutes
 QUOTA_MAX_SERIES = 16
-QUOTA_MAX_POINTS = HISTORY_DAYS * 86400 // QUOTA_BUCKET_S + 1  # a memory bound; prune() thins what is kept and served
+QUOTA_MAX_POINTS = (HISTORY_DAYS + 1) * 86400 // QUOTA_BUCKET_S + 1  # a memory bound; prune() thins what is kept and served
 QUOTA_SOURCES = {"usage", "images", "inference"}
 QUOTA_ID = re.compile(r"[a-z0-9_]{1,48}")
 QUOTA_RESET_MAX = 253402300800  # the end of year 9999
@@ -324,6 +324,12 @@ class APIKeySet:
             await upstream.aclose()
 
 
+def history_cutoff(now: float) -> int:
+    """Where live history starts: the UTC day HISTORY_DAYS back, so older history leaves it for the
+    archive a whole day at a time."""
+    return int(now - HISTORY_DAYS * 86400) // 86400 * 86400
+
+
 class QuotaHistory:
     def __init__(self):
         self.series: dict = {}  # (limit, minutes) -> UTC bucket -> observation
@@ -355,8 +361,15 @@ class QuotaHistory:
                 del self.series[key]
             self.dirty = True
 
-    def prune(self, now: float) -> None:
-        cutoff, thin = now - HISTORY_DAYS * 86400, now - THIN_AFTER_DAYS * 86400
+    def expired(self, cutoff: float) -> list:
+        """(limit, minutes, point) for the readings before cutoff: what prune drops next."""
+        return [(limit, minutes, point) for (limit, minutes), points in sorted(self.series.items())
+                for point in sorted(points.values()) if point[0] < cutoff]
+
+    def prune(self, now: float, cutoff: float | None = None) -> None:
+        """Drop readings before cutoff (by default history_cutoff) or after now; thin the older ones."""
+        cutoff = history_cutoff(now) if cutoff is None else cutoff
+        thin = now - THIN_AFTER_DAYS * 86400
         for key, points in list(self.series.items()):
             latest = {}  # 30-minute slot -> latest reading in it, for readings older than `thin`
             for bucket, point in sorted(points.items(), key=lambda item: item[1][0], reverse=True):
@@ -369,9 +382,8 @@ class QuotaHistory:
 
     def snapshot(self, now: float) -> list:
         out = []
-        cutoff = now - HISTORY_DAYS * 86400
         for (limit, minutes), buckets in sorted(self.series.items()):
-            points = [p for p in sorted(buckets.values()) if cutoff <= p[0] <= now]
+            points = [p for p in sorted(buckets.values()) if p[0] <= now]
             if points:
                 out.append({"limit": limit, "minutes": minutes, "points": points})
         return out
@@ -1084,13 +1096,13 @@ def earliest_refresh(rec: dict) -> int:
     return int(value) if number(value) else 0
 
 
-def write_private(path: Path, text: str, *, backup: bool = True) -> None:
+def write_private(path: Path, text: str | bytes, *, backup: bool = True) -> None:
     """Atomic owner-only write. By default the old file is kept as <name>.prev."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.unlink(missing_ok=True)  # left by a crash of an earlier process with this pid
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb" if isinstance(text, bytes) else "w") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

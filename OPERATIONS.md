@@ -282,7 +282,8 @@ the address bar and polls with headers, so a reload needs the original link.
   scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
-  sampled every 30 minutes into `usage_history.json` and kept 31 days. Its
+  sampled every 30 minutes into `usage_history.json` and kept 31 days, then
+  moved to the [history archive](#history-archive). Its
   projection spends the last 24 h rate consume-first and drops at each projected
   reset. The OpenAI lines come from `/rotate/quota-history`, where the Codex
   weekly window (`limit` `codex`, `minutes` 10080) also carries `projection`
@@ -714,10 +715,33 @@ route requests count against that `codex` limit is not documented; watch the
 weekly figure move with Codex traffic before relying on it. Up to 16 series per
 provider are kept in `provider_quota_history.json` for 31 days: the latest reading
 per UTC five-minute bucket for the last 14 days, one per 30 minutes before that,
-saved during maintenance and on shutdown. `/rotate/quota-history` serves the
+saved during maintenance and on shutdown. Older readings move to the
+[history archive](#history-archive). `/rotate/quota-history` serves the
 same; a 30-day demo history of the 5-hour and weekly Codex windows is about
 345 KB (290 KB with 14 days kept, 620 KB for 31 days unthinned). The panel asks
 both endpoints for its chart range plus a day (`?days=N`).
+
+### History archive
+
+History that leaves the 31-day live window is kept, compressed, in `history/` in
+the state directory (`0700`, files `0600`, owned by the service user): one gzip
+JSON-lines file per kind and UTC day, `weekly-YYYY-MM-DD.jsonl.gz` for the
+samples of `usage_history.json` and `quota-YYYY-MM-DD.jsonl.gz` for the
+`provider_quota_history.json` readings (`[provider, limit, minutes, reading]`).
+The live files keep history from the start of the UTC day 31 days back; once a
+day, at the first maintenance after midnight UTC, the day before that moves to
+the archive. The day file is written first and renamed into place, then the live
+file; a crash in between leaves the day in both, and it reads back once. If the
+archive cannot be written (`history_archive` or `quota_history_archive` in
+`storage_errors`), the history stays in the live files until it can.
+
+Nothing reads the archive at startup.
+
+A month of the demo data (two Claude accounts; one OpenAI provider with three
+series) is 30 KB of weekly files and 33 KB of quota files, about 240 KB on disk
+with 4 KB blocks: about 3 MB a year. Files are kept until deleted. Deleting old
+files is safe at any time: the chart then starts later, and `history_from`
+follows after the next archive write or restart.
 
 ## API key sets
 
@@ -878,7 +902,9 @@ The rest of the state directory is rebuildable. `state.json` comes back from
 upstream answers, minus the events history. `device_usage.json` is rebuilt from
 the audit logs, losing all-time totals, billing-period use and the paid API
 ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` and
-`provider_quota_history.json` only feed charts and meters.
+`provider_quota_history.json` only feed charts and meters. `history/`, the
+[history archive](#history-archive), holds the chart's history older than 31
+days and is not rebuildable: copy it if you want to keep that history.
 
 ## Troubleshooting
 

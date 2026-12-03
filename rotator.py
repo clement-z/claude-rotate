@@ -66,6 +66,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 
 import api_key_config
+import history_archive
 import pricing
 import providers
 import quota_rate
@@ -1941,6 +1942,35 @@ def save_quotas() -> None:
 QUOTA_HISTORY_PATH = STATE_PATH.with_name("provider_quota_history.json")
 QUOTA_HISTORY_VERSION = 1
 QUOTA_HISTORY_CLEANUP = False
+ARCHIVE_DIR = STATE_PATH.with_name("history")
+
+
+def quota_record_ok(r) -> bool:
+    return (isinstance(r, list) and len(r) == 4 and isinstance(r[0], str) and isinstance(r[1], str)
+            and type(r[2]) is int and isinstance(r[3], list) and len(r[3]) == 4 and providers.number(r[3][0]))
+
+
+def weekly_record_ok(r) -> bool:
+    return (isinstance(r, dict) and providers.number(r.get("ts")) and isinstance(r.get("accounts"), dict)
+            and all(isinstance(v, list) and len(v) == 2 and all(providers.number(x) for x in v)
+                    for v in r["accounts"].values()))
+
+
+# [provider, limit, minutes, reading] and usage_history.json's samples, once older than the live window.
+QUOTA_ARCHIVE = history_archive.Archive(ARCHIVE_DIR, "quota", lambda r: r[3][0], lambda r: tuple(r[:3]), quota_record_ok)
+WEEKLY_ARCHIVE = history_archive.Archive(ARCHIVE_DIR, "weekly", lambda r: r["ts"], lambda r: "", weekly_record_ok)
+
+
+def archive_records(store: history_archive.Archive, records: list, operation: str) -> bool:
+    """Append records that leave the live window; False (and a storage error) if they must stay in it."""
+    try:
+        damaged = store.append(records)
+    except OSError as exc:
+        storage_error(operation, exc)
+        return False
+    for _, exc in damaged:
+        storage_error("history_archive_damaged", exc)
+    return True
 
 
 def quota_histories() -> dict:
@@ -1967,7 +1997,6 @@ def load_quota_history() -> None:
         print(f"warning: ignoring {QUOTA_HISTORY_PATH} (unsupported history format)", file=sys.stderr)
         return
     now = time.time()
-    cutoff = now - HISTORY_DAYS * 86400
     for name, history in quota_histories().items():
         series = saved["providers"].get(name)
         if not isinstance(series, list):
@@ -1976,8 +2005,8 @@ def load_quota_history() -> None:
             if not isinstance(entry, dict) or not isinstance(entry.get("points"), list):
                 continue
             for point in entry["points"]:
-                if (isinstance(point, list) and len(point) == 4
-                        and providers.number(point[0]) and cutoff <= point[0] <= now):
+                # Readings older than the live window stay until the next save archives them.
+                if isinstance(point, list) and len(point) == 4 and providers.number(point[0]) and point[0] <= now:
                     history.add(entry.get("limit"), entry.get("minutes"), point)
         history.cap_series()
         history.dirty = False
@@ -1986,9 +2015,17 @@ def load_quota_history() -> None:
 
 def save_quota_history(now: float) -> None:
     global QUOTA_HISTORY_CLEANUP
-    histories = quota_histories().values()
+    by_name = quota_histories()
+    histories = by_name.values()
     for history in histories:
-        history.prune(now)
+        history.prune(now, float("-inf"))  # thin first: the archive gets what the live file kept
+    cutoff = providers.history_cutoff(now)
+    expired = [[name, limit, minutes, point] for name, history in by_name.items()
+               for limit, minutes, point in history.expired(cutoff)]
+    if expired and not archive_records(QUOTA_ARCHIVE, expired, "quota_history_archive"):
+        cutoff = float("-inf")
+    for history in histories:
+        history.prune(now, cutoff)
     if not QUOTA_HISTORY_CLEANUP and not any(h.dirty for h in histories):
         return
     tmp = None
@@ -2045,7 +2082,7 @@ def weekly_snapshot() -> dict:
 
 
 def record_history(now: float) -> None:
-    """One weekly-usage snapshot of every enabled account per SAMPLE_S, kept HISTORY_DAYS."""
+    """One weekly-usage snapshot of every enabled account per SAMPLE_S, kept HISTORY_DAYS, then archived."""
     if HISTORY and now - HISTORY[-1]["ts"] < SAMPLE_S:
         return
     snapshot = weekly_snapshot()
@@ -2055,12 +2092,32 @@ def record_history(now: float) -> None:
               "seen_at": {name: claim_reading(name, "7d").get("seen_at") for name in snapshot}}
     ledger_sample(HISTORY[-1] if HISTORY else None, sample)
     HISTORY.append(sample)
-    while HISTORY[0]["ts"] < now - HISTORY_DAYS * 86400:
-        HISTORY.pop(0)
+    cutoff = providers.history_cutoff(now)
+    old = next((i for i, s in enumerate(HISTORY) if s["ts"] >= cutoff), len(HISTORY))
+    if old and archive_records(WEEKLY_ARCHIVE, HISTORY[:old], "history_archive"):
+        del HISTORY[:old]
     try:
         providers.write_private(HISTORY_PATH, json.dumps(HISTORY), backup=False)
     except OSError as exc:
         storage_error("history_write", exc)
+
+
+def sample_levels(sample: dict):
+    """(name, weight then, weekly use, reset) for each account of a history sample still enabled."""
+    for name, (u, reset) in sample["accounts"].items():
+        if name in ACCOUNTS and not disabled(name):
+            # the plan in force then: an upgrade steps capacity
+            yield name, weight(name, sample["ts"]), u, reset
+
+
+def archived_series(samples: list) -> list:
+    """weekly_series's [ts, used, capacity] for archived samples."""
+    out = []
+    for sample in samples:
+        levels = list(sample_levels(sample))
+        out.append([round(sample["ts"]), round(sum(w * u for _, w, u, _ in levels) * 100, 1),
+                    round(sum(w for _, w, _, _ in levels) * 100, 1)])
+    return out
 
 
 def weekly_series(now: float) -> list:
@@ -2071,10 +2128,7 @@ def weekly_series(now: float) -> list:
     points, spent, seen = [], 0.0, {}
     for sample in HISTORY + [{"ts": now, "accounts": weekly_snapshot()}]:
         used = cap = 0.0
-        for name, (u, reset) in sample["accounts"].items():
-            if name not in ACCOUNTS or disabled(name):
-                continue
-            w = weight(name, sample["ts"])  # the plan in force then: an upgrade steps capacity
+        for name, w, u, reset in sample_levels(sample):
             last_reset, last_u = seen.get(name, (reset, u))  # first sight is a baseline
             if reset > last_reset + 3600:  # a new weekly window: all of it is new usage
                 spent += w * u

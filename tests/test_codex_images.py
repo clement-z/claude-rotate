@@ -480,8 +480,13 @@ async def history_checks():
             "lan": [valid], "removed": [valid]}}))
         R.load_quota_history()
         check("mixed history loads only configured OpenAI series and valid, sorted, deduplicated points",
-              R.quota_history_snapshot(now) == {"openai": [{
-                  "limit": "codex", "minutes": 300, "points": [good, [start + 300, 20, reset, "usage"]]}]})
+              R.quota_history_snapshot(now) == {"openai": [{"limit": "codex", "minutes": 300, "points": [
+                  [now - 32*86400, 70, None, "usage"], good, [start + 300, 20, reset, "usage"]]}]})
+        R.save_quota_history(now)
+        check("a loaded reading older than the live window goes to the archive at the next save",
+              R.quota_history_snapshot(now)["openai"][0]["points"] == [good, [start + 300, 20, reset, "usage"]]
+              and R.QUOTA_ARCHIVE.window(now - 40 * 86400, now)[0] == [
+                  ["openai", "codex", 300, [now - 32*86400, 70, None, "usage"]]])
         OAI.record_quotas({"short": {"primary": {"window_minutes": 0, "used_percent": 10, "resets_at": reset}},
                            "overflow": {"primary": {"window_minutes": 300, "used_percent": 101, "resets_at": reset}}},
                           "usage", now)
@@ -500,8 +505,8 @@ async def history_checks():
         check("orderly shutdown flushes pending observations",
               json.loads(path.read_text())["providers"] == R.quota_history_snapshot(now))
         # A later clock for this check only: past 30 days the fixture's refresh token has expired.
-        R.save_quota_history(now + P.HISTORY_DAYS * 86400 + 1)
-        check("idle maintenance prunes expired observations from memory and disk",
+        R.save_quota_history(now + (P.HISTORY_DAYS + 1) * 86400 + 1)
+        check("idle maintenance moves expired observations from memory and disk to the archive",
               not OAI.quota_history.series and not json.loads(path.read_text())["providers"])
 
         poll = {"additional_rate_limits": [

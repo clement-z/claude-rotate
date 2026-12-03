@@ -74,7 +74,7 @@ space, restart counts and `storage_errors`.
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | Copy of `deploy/claude-rotate.service` |
 | `/etc/claude-rotate/`, `tokens/` | `root:claude-rotate 0750` | `config.json`, account and static bearer tokens (`0640 root:claude-rotate`); before migration, API keys `tokens/api-key.KEY.token` (service user, `0600`) |
 | `/etc/claude-rotate/pre-access-TIME-ID/` | root `0700` | Left by `migrate-access`: `config.json` as it was before the copy, and after `--finish` the `tokens/api-key.*.token` files it moved; `access-migration.json` (root `0600`) records it between the copy and `--finish`. `pre-revert-TIME-ID/` holds `config.json` before a `--revert`. |
-| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
+| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `history/` (`0700`: the chart's history older than 31 days, gzip day files), `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
 | `/var/log/claude-rotate/` | `claude-rotate 0700` | `audit.jsonl` and its rotations |
 
 The service reads config and tokens through its group and writes only its state
@@ -246,7 +246,7 @@ State and config compatibility must be checked per release:
 
 ```sh
 sudo ./uninstall.sh                     # keeps /etc/claude-rotate, state, logs and the service user
-sudo ./uninstall.sh --purge [--yes]     # deletes them too
+sudo ./uninstall.sh --purge [--yes]     # deletes them too, the history archive (state/history/) included
 sudo ./uninstall-legacy.sh [--purge]    # also removes the manual releases 89ec74a and 89ec74a-recovery.*
 ```
 
