@@ -631,15 +631,11 @@ class QuotaCache:
         live = None
         try:
             _, _, pattern = audit_name(path.name)
+            live, names = self.list_audit(directory, path.name)
             files = []
-            for name, ended in reversed(rotated_audit_files(path.name, os.listdir(directory))):
+            for name, ended in reversed(rotated_audit_files(path.name, names)):
                 m = pattern.fullmatch(name)
                 files.append((m[1] if m else name, name, ended))
-            try:
-                # Opened before the rotated files are read: a rotation meanwhile leaves this one readable.
-                live = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            except FileNotFoundError:
-                pass
             if live is not None and not stat.S_ISREG(os.fstat(live).st_mode):
                 raise CacheStale("the live audit file is not a regular file")
             if self.audit_hw is None:
@@ -666,6 +662,35 @@ class QuotaCache:
             if live is not None:
                 os.close(live)
             os.close(directory)
+
+    @staticmethod
+    def list_audit(directory, live_name, attempts=5):
+        """(fd of the live file or None, directory listing) that agree: the live file is opened first,
+        then the directory listed, then the name checked to still be that file. A rotation in between
+        would otherwise leave the file it renamed in neither. A rotation after the check is harmless:
+        the open file stays readable, and the next update finds it among the rotated ones."""
+        for _ in range(attempts):
+            try:
+                live = os.open(live_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                live = None
+            try:
+                names = os.listdir(directory)
+                try:
+                    now = os.stat(live_name, dir_fd=directory, follow_symlinks=False)
+                    current = now.st_dev, now.st_ino
+                except FileNotFoundError:
+                    current = None
+                opened = None if live is None else (os.fstat(live).st_dev, os.fstat(live).st_ino)
+            except BaseException:
+                if live is not None:
+                    os.close(live)
+                raise
+            if opened == current:
+                return live, names
+            if live is not None:
+                os.close(live)
+        raise CacheStale("the audit file kept rotating while it was listed")
 
     def rotated_lines(self, directory, name, offset, stop, since=None):
         try:

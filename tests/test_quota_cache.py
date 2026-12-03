@@ -181,6 +181,33 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     saved.write_bytes(gzip.compress(json.dumps(document | {"version": Q.CACHE_VERSION - 1}).encode()))
     check("a cache from an older version is not loaded", Q.load_cache(saved, ACCOUNTS, PROVIDERS, PRICES) is None)
 
+    # A rotation between the directory listing and the opening of audit.jsonl (L4).
+    racy = S.generate(NOW - DAY, NOW - 600, per_day=600, seed=8)
+    install = S.Install(root / "racy", *racy, rotate_every=10_000)
+    real_listdir = os.listdir
+
+    def rotating_listdir(path):
+        names = real_listdir(path)
+        if not rotated_once:
+            rotated_once.append(True)
+            install.rotate(clock_now[0])
+        return names
+
+    rotated_once, clock_now = [], [NOW - DAY / 2]
+    install.at(clock_now[0])
+    with patch.object(Q.os, "listdir", rotating_listdir):
+        cache = build(install, clock_now[0])
+    clock_now[0] = NOW - DAY / 4
+    install.at(clock_now[0])
+    rotated_once.clear()
+    with patch.object(Q.os, "listdir", rotating_listdir):
+        cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, clock_now[0])
+    install.at(NOW)
+    cache, rebuilt_after = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+    check("a rotation between listing the audit files and opening the live one loses nothing and rebuilds nothing",
+          len(rotated_once) == 1 and len(list(install.logs.glob("audit-*"))) == 2
+          and not rebuilt and not rebuilt_after and cache.report(NOW) == build(install, NOW).report(NOW))
+
     # A request written more than MARGIN_S after its headers arrived is late for both.
     late = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=9, max_duration=60)[0]
     stream = dict(late[len(late) // 2])
