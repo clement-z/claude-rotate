@@ -36,6 +36,7 @@ A device key given as a string reaches the Claude accounts only; an object
 import asyncio
 import base64
 import binascii
+import codecs
 import copy
 import gzip
 import hashlib
@@ -5289,14 +5290,35 @@ def request_model(request: Request, body: bytes) -> str | None:
     if not body or request.method != "POST":
         return None
     try:
-        text = body.decode(json.detect_encoding(body), "surrogatepass")
+        text, bytewise = json_text(body)
         members, end = json_members(text, JSON_SPACE(text, 0).end(), LENIENT_JSON)
         if JSON_SPACE(text, end).end() != len(text):
             return None
     except (ValueError, RecursionError):
         return None
-    model = next((shape for key, shape, _, _ in reversed(members) if key == "model"), None)
+    model, start, end = next(((shape, start, end) for key, shape, start, end in reversed(members)
+                              if key == "model"), (None, 0, 0))
+    if bytewise and isinstance(model, str) and not model.isascii():
+        model = json.loads(body[start:end])
     return model if isinstance(model, str) else None
+
+
+def json_text(body: bytes) -> tuple[str, bool]:
+    """A JSON body as text for the scanners, and whether its offsets are byte offsets.
+    Python keeps a str at up to 4 bytes a character, so one emoji would make the text
+    of a 28 MiB body 112 MiB. A UTF-8 body is checked as json.loads would decode it,
+    then read as Latin-1: one character per byte. Structure is ASCII either way, but
+    its non-ASCII strings then hold their UTF-8 bytes as characters, so a string
+    that is used is decoded again from its bytes."""
+    encoding = json.detect_encoding(body)
+    if encoding != "utf-8" or body.isascii():
+        return body.decode(encoding, "surrogatepass"), encoding == "utf-8"
+    check = codecs.getincrementaldecoder("utf-8")("surrogatepass").decode
+    view = memoryview(body)
+    for at in range(0, len(view), 1 << 20):
+        check(view[at:at + (1 << 20)])
+    check(b"", final=True)
+    return body.decode("latin-1"), True
 
 
 def json_shape(key: str, value):
@@ -5396,17 +5418,10 @@ def model_holders(text: str, path: str):
                         yield members, last[key] == i
 
 
-def utf8_length(text: str, start: int, end: int) -> int:
-    """Bytes of text[start:end] in UTF-8, encoded a slice at a time."""
-    return sum(len(text[at:min(at + (1 << 20), end)].encode("utf-8", "surrogatepass"))
-               for at in range(start, end, 1 << 20))
-
-
 def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: set):
     """Replace variant slugs in the model selectors of a JSON body; every other byte
     of a UTF-8 body is kept. Returns (payload or None, audited slug, its base)."""
-    encoding = json.detect_encoding(body)
-    text = body.decode(encoding, "surrogatepass")
+    text, bytewise = json_text(body)
     model = primary_base = None
     spans = []
     for members, kept in model_holders(text, path):
@@ -5414,6 +5429,8 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
         for i, (slug, start, end) in enumerate(models):
             if not isinstance(slug, str):
                 continue
+            if bytewise and not slug.isascii():
+                slug = json.loads(body[start:end])  # read as Latin-1; variant slugs are ASCII
             variant = None if slug in collisions else variants.get(slug)
             base = variant["base"] if variant else None
             if kept and i == len(models) - 1 and model is None:
@@ -5423,7 +5440,7 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
     if not spans:
         return None, model, primary_base
     spans.sort()
-    if encoding != "utf-8":
+    if not bytewise:
         # A BOM or a UTF-16/32 body: send UTF-8, with lone surrogates as JSON escapes.
         pieces, done = [], 0
         for start, end, base in spans:
@@ -5432,13 +5449,10 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
         pieces.append(text[done:])
         return "".join(pieces).encode("utf-8", "backslashreplace"), model, primary_base
     # Splice the original bytes, so the only new copy is the payload itself.
-    ascii_only, wire = body.isascii(), memoryview(body)
-    pieces, done, offset = [], 0, 0
+    wire, pieces, offset = memoryview(body), [], 0
     for start, end, base in spans:
-        head = start - done if ascii_only else utf8_length(text, done, start)
-        pieces += (wire[offset:offset + head], json.encoder.encode_basestring(base).encode())
-        offset += head + (end - start if ascii_only else utf8_length(text, start, end))
-        done = end
+        pieces += (wire[offset:start], json.encoder.encode_basestring(base).encode())
+        offset = end
     pieces.append(wire[offset:])
     return b"".join(pieces), model, primary_base
 

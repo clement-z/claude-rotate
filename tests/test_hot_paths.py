@@ -139,6 +139,101 @@ for label, body in (("30 MiB image body", image_body(30)), ("10 MiB chat body", 
           old[0] == new[0] and new[0] and new[2] <= 1.2 * len(body) + 2**20)
 
 
+
+def utf8_length(text: str, start: int, end: int) -> int:
+    return sum(len(text[at:min(at + (1 << 20), end)].encode("utf-8", "surrogatepass"))
+               for at in range(start, end, 1 << 20))
+
+
+def old_rewrite(body: bytes, path: str, variants: dict, collisions: set):
+    """rewrite_variant_models as it was: the body decoded to text at up to 4 bytes a
+    character, the reference for the bytewise reading."""
+    encoding = json.detect_encoding(body)
+    text = body.decode(encoding, "surrogatepass")
+    model = primary_base = None
+    spans = []
+    for members, kept in R.model_holders(text, path):
+        models = [(value, start, end) for key, value, start, end in members if key == "model"]
+        for i, (slug, start, end) in enumerate(models):
+            if not isinstance(slug, str):
+                continue
+            variant = None if slug in collisions else variants.get(slug)
+            base = variant["base"] if variant else None
+            if kept and i == len(models) - 1 and model is None:
+                model, primary_base = slug, base
+            if base:
+                spans.append((start, end, base))
+    if not spans:
+        return None, model, primary_base
+    spans.sort()
+    if encoding != "utf-8":
+        pieces, done = [], 0
+        for start, end, base in spans:
+            pieces += (text[done:start], json.encoder.encode_basestring(base))
+            done = end
+        pieces.append(text[done:])
+        return "".join(pieces).encode("utf-8", "backslashreplace"), model, primary_base
+    ascii_only, wire = body.isascii(), memoryview(body)
+    pieces, done, offset = [], 0, 0
+    for start, end, base in spans:
+        head = start - done if ascii_only else utf8_length(text, done, start)
+        pieces += (wire[offset:offset + head], json.encoder.encode_basestring(base).encode())
+        offset += head + (end - start if ascii_only else utf8_length(text, start, end))
+        done = end
+    pieces.append(wire[offset:])
+    return b"".join(pieces), model, primary_base
+
+
+def outcome(fn, *args):
+    try:
+        return fn(*args)
+    except (ValueError, RecursionError) as exc:
+        return type(exc).__name__ if not isinstance(exc, UnicodeDecodeError) else "ValueError"
+
+
+VARIANTS = {"sol-big": {"base": "gpt-6.2-sol"}, "astra-big": {"base": "gpt-6.2-astra"}, "caf\u00e9": {"base": "x"}}
+slugs = ["sol-big", "astra-big", "gpt-6.2-sol", "caf\u00e9", "\u00e9t\u00e9 \U0001f98a", "s\u006fl-big"]
+mismatch = []
+for i in range(3000):
+    doc = {"input": [value() for _ in range(rng.randint(0, 3))], "model": rng.choice(slugs)}
+    if rng.random() < 0.5:
+        doc["text"] = {"format": {"type": "text"}, "model": rng.choice(slugs)}
+    text = json.dumps(doc, ensure_ascii=rng.random() < 0.3)
+    if rng.random() < 0.3:
+        text = text.replace("sol-big", "s\\u006fl-big")  # an escaped slug
+    body = text.encode()
+    if rng.random() < 0.05:
+        body = b"\xef\xbb\xbf" + body
+    elif rng.random() < 0.05:
+        body = text.encode(rng.choice(["utf-16", "utf-16-le", "utf-32"]))
+    elif rng.random() < 0.15:
+        cut = rng.randrange(len(body) + 1)
+        body = body[:cut] + rng.choice([b"\xff", b"\xc3", b"\xed\xa0\x80", b"}", b'"']) + body[cut + 1:]
+    path = rng.choice(["/v1/responses", "/v1/realtime/client_secrets", "/v1/chat/completions"])
+    if outcome(R.rewrite_variant_models, body, path, VARIANTS, {"astra-big"}) != outcome(
+            old_rewrite, body, path, VARIANTS, {"astra-big"}):
+        mismatch.append(body)
+    if R.request_model(POST, body) != loads_model(body):
+        mismatch.append(body)
+check("rewrite_variant_models and request_model answer as before on 3000 random UTF-8, UTF-16/32, BOM, "
+      "escaped and damaged bodies with non-ASCII text and slugs", not mismatch or print(mismatch[:2]))
+
+big = json.dumps({"model": "sol-big", "input": [{"type": "message", "role": "user", "content": [
+    {"type": "input_text", "text": "the fox \U0001f98a, again"}] + [
+    {"type": "input_image", "image_url": "data:image/png;base64," + "QUJD" * (7 * 2**18)}] * 4}]},
+    ensure_ascii=False).encode()
+for name, fn in (("request_model", lambda: R.request_model(POST, big)),
+                 ("rewrite_variant_models", lambda: R.rewrite_variant_models(big, "/v1/responses", VARIANTS, set()))):
+    tracemalloc.start()
+    started = time.perf_counter()
+    answer = fn()
+    elapsed, peak = time.perf_counter() - started, tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    print(f"     {name} on a {len(big) / 2**20:.0f} MiB body with one emoji: {elapsed * 1000:.0f} ms, "
+          f"peak {peak / 2**20:.0f} MiB (text at 4 bytes a character took 140 MiB)")
+    check(f"{name}: one emoji in a 28 MiB body no longer quadruples the text (peak under 2.3x the body)",
+          peak < 2.3 * len(big) and (answer == "sol-big" or answer[1] == "sol-big"))
+
 # --- the usage meters ---
 P = R.providers
 
