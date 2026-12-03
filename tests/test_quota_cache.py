@@ -278,6 +278,35 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
           build(install, NOW).late == 0 and build(install, NOW).report(NOW)["series"]
           == build(clean, NOW).report(NOW)["series"])
 
+    # Read errors (L3): a damaged rotation of the live file read last rebuilds; an unreadable audit
+    # directory still gives a report, with an audit source error.
+    install = S.Install(root / "damaged", *S.generate(NOW - DAY, NOW - 600, per_day=600, seed=23), rotate_every=10_000)
+    install.at(NOW - DAY / 2)
+    cache = build(install, NOW - DAY / 2)
+    install.at(NOW - DAY / 4)
+    install.rotate(NOW - DAY / 4)
+    rotated = install.rotated[-1]
+    rotated.with_name(rotated.name + ".gz").write_bytes(gzip.compress(rotated.read_bytes())[:300])
+    rotated.unlink()
+    install.at(NOW)
+    try:
+        cache, rebuilt = Q.refresh(cache, sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+        raised = None
+    except Exception as exc:
+        raised, rebuilt = exc, False
+    check("a damaged rotation of the live file read last rebuilds the cache, which skips that file with a warning",
+          raised is None and rebuilt and any("is damaged" in e for e in cache.report(NOW)["source_errors"]["audit"]))
+    install.logs.chmod(0)
+    try:
+        report = Q.read_report(sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+        unreadable = Q.build(sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW)
+    finally:
+        install.logs.chmod(0o700)
+    check("an unreadable audit directory gives the history's report with an audit source error",
+          report["source_errors"]["audit"] == ["logs directory could not be read"]
+          and keyed(report["series"])["claude", "a", "7d", None]["latest"] is not None
+          and unreadable.incomplete)
+
     # A request written more than MARGIN_S after its headers arrived is late for both.
     late = S.generate(NOW - DAY, NOW - 600, per_day=400, seed=9, max_duration=60)[0]
     stream = dict(late[len(late) // 2])
@@ -336,6 +365,16 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         gateway.at(clock[0])
         R.compute_quota_rate(stop)
         check("a damaged cache file is rebuilt from the archive", R.QUOTA_CACHE[1].built_at == clock[0])
+        R.QUOTA_CACHE = None
+        path.unlink()
+        gateway.logs.chmod(0)
+        try:
+            payload, errors, write_error = R.compute_quota_rate(stop)
+        finally:
+            gateway.logs.chmod(0o700)
+        check("a build without the audit reports its error but is neither kept nor saved",
+              errors["audit"] == ["logs directory could not be read"] and R.QUOTA_CACHE is None
+              and not path.exists() and json.loads(payload)["status"] == "ready")
         stop.set()
         R.QUOTA_CACHE = None
         try:
@@ -447,5 +486,13 @@ with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
           and (saved.write_bytes(b"junk") or True)
           and not json.loads(admin("--json").stdout)["computed_from"]["cache"]
           and "from a scan of the audit and history files" in admin().stdout)
+    logs.chmod(0)
+    try:
+        result = admin("--json")
+    finally:
+        logs.chmod(0o700)
+    check("quota-rate with an unreadable audit directory reports the error, without a traceback",
+          result.returncode == 0 and "Traceback" not in result.stderr
+          and json.loads(result.stdout)["source_errors"]["audit"] == ["claude-rotate directory could not be read"])
 
 print(f"all {PASS} checks passed")

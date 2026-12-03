@@ -308,6 +308,7 @@ class QuotaCache:
         self.weekly_hw = None
         self.provider_hw = {}
         self.errors = {}
+        self.incomplete = False  # a build that could not read the audit: report it, do not keep it
         self.updated_at = None
         self.built_at = None
 
@@ -647,29 +648,42 @@ class QuotaCache:
 
     def new_audit(self, path, stop, since=None):
         """(arrival time, "a", record) for audit lines past the high-water mark, oldest first. A build
-        (no mark yet) reads every rotated file that ends after `since`, then the live file. Raises
-        CacheStale, before yielding anything, when the files do not continue what was read."""
+        (no mark yet) reads every rotated file that ends after `since`, then the live file. An update
+        raises CacheStale, before yielding anything, when the files do not continue what was read or
+        cannot be read; a build that cannot read the audit records the error, reads the history
+        alone and is marked `incomplete`."""
+        building = self.audit_hw is None
         try:
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            if self.audit_hw is not None and (self.audit_hw["files"] or self.audit_hw["live"]["offset"]):
+            if not building and (self.audit_hw["files"] or self.audit_hw["live"]["offset"]):
                 raise CacheStale("the audit directory is gone") from None
             self.audit_hw = {"files": [], "live": live_mark(None, 0, b"")}
             return
         except OSError:
-            self.error("audit", f"{path.name} directory could not be read")
+            self.error("audit", f"{path.parent.name} directory could not be read")
+            if building:
+                self.incomplete = True
+                return
             raise CacheStale("the audit directory could not be read") from None
         live = None
         try:
             _, _, pattern = audit_name(path.name)
-            live, names = self.list_audit(directory, path.name)
+            try:
+                live, names = self.list_audit(directory, path.name)
+                if live is not None and not stat.S_ISREG(os.fstat(live).st_mode):
+                    raise CacheStale("the live audit file is not a regular file")
+            except (CacheStale, OSError) as exc:
+                if not building:
+                    raise CacheStale(str(exc)) from None
+                self.error("audit", f"{path.name} could not be read ({exc})")
+                self.incomplete = True
+                return
             files = []
             for name, ended in reversed(rotated_audit_files(path.name, names)):
                 m = pattern.fullmatch(name)
                 files.append((m[1] if m else name, name, ended))
-            if live is not None and not stat.S_ISREG(os.fstat(live).st_mode):
-                raise CacheStale("the live audit file is not a regular file")
-            if self.audit_hw is None:
+            if building:
                 plan = [(name, 0, ended is None) for _, name, ended in files
                         if not (since is not None and ended is not None and ended < since)]
                 ingested = [ident for ident, _, _ in files]
@@ -685,9 +699,15 @@ class QuotaCache:
                 info = os.fstat(live)
                 with os.fdopen(os.dup(live), "rb") as stream:
                     stream.seek(live_offset)
-                    live_offset = yield from self.audit_lines(stream, live_offset, stop, live=True)
-                    stream.seek(0)
-                    head = stream.read(min(live_offset, HEAD_BYTES))
+                    try:
+                        live_offset = yield from self.audit_lines(stream, live_offset, stop, live=True)
+                        stream.seek(0)
+                        head = stream.read(min(live_offset, HEAD_BYTES))
+                    except OSError as exc:
+                        # Lines folded so far stay; the cache is not kept, so the next run starts over.
+                        self.error("audit", f"{path.name} could not be read ({type(exc).__name__})")
+                        self.incomplete = True
+                        return
             self.audit_hw = {"files": ingested, "live": live_mark(info, live_offset, head)}
         finally:
             if live is not None:
@@ -771,6 +791,8 @@ class QuotaCache:
             with opened[0] as stream:
                 if not head_matches(stream, last):
                     raise CacheStale("the newest rotated audit file is not the live file read last")
+            if not plain_readable(directory, name, last["offset"]):
+                raise CacheStale("the rotated live audit file is damaged before the point read last")
             plan = [(name, last["offset"], False)] + [(name, 0, False) for _, name in new[1:]]
             return plan, kept + [ident for ident, _ in new], 0
         if last["offset"]:
@@ -1097,9 +1119,26 @@ def live_mark(info, offset, head):
 
 
 def head_matches(stream, mark):
-    stream.seek(0)
-    head = stream.read(mark["head_len"])
+    """Whether the stream starts with the bytes the mark recorded; False when it cannot be read."""
+    try:
+        stream.seek(0)
+        head = stream.read(mark["head_len"])
+    except (OSError, EOFError, zlib.error):
+        return False
     return len(head) == mark["head_len"] and hashlib.sha256(head).hexdigest() == mark["head"]
+
+
+def plain_readable(directory, name, offset):
+    """Whether a rotated audit file can be read up to `offset` (a damaged .gz cannot seek there)."""
+    try:
+        opened = open_audit_file(directory, name)
+        if opened is None:
+            return False
+        with opened[0] as stream:
+            stream.seek(offset)
+        return True
+    except (OSError, EOFError, zlib.error):
+        return False
 
 
 class AuditFile:
@@ -1549,8 +1588,11 @@ def read_report(sources, accounts, providers, prices, now, *, billing=None, days
     if cache is not None and cache.covers(now, days):
         try:
             cache.extend(sources, now, stop)
-        except CacheStale:
+        except (CacheStale, OSError):
             cache = None
+        else:
+            if cache.incomplete:
+                cache = None
     else:
         cache = None
     origin = {"cache": cache is not None, "built_at": cache and cache.built_at, "saved_at": saved_at if cache else None}

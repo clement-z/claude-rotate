@@ -3521,13 +3521,14 @@ def compute_quota_rate(stop):
         saved_at = cache and cache.updated_at
     cache, rebuilt = quota_rate.refresh(cache, sources, accounts, provider_names, PRICES, now, stop=stop)
     write_error = None
-    if rebuilt or saved_at is None or not now - QUOTA_CACHE_SAVE_S < saved_at <= now:
+    if not cache.incomplete and (rebuilt or saved_at is None or not now - QUOTA_CACHE_SAVE_S < saved_at <= now):
         try:
             providers.write_private(QUOTA_CACHE_PATH, cache.dumps(), backup=False)
             saved_at = now
         except OSError as exc:
             write_error = exc
-    QUOTA_CACHE = sources, cache, saved_at
+    if not cache.incomplete:  # one built without the audit is reported, then built again next run
+        QUOTA_CACHE = sources, cache, saved_at
     plans, timelines, _ = pricing.load_billing(CFG.get("plans"), CFG["accounts"], providers=CFG.get("providers"))
     report = cache.report(now, billing=(plans, timelines), stop=stop)
     fits = [dict(row["fable_fit"], account=row["name"]) for row in report["series"]
