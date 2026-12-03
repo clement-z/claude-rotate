@@ -153,6 +153,14 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   const small=band('openai');
   assert(Math.abs(small.h-24)<0.1,'a 0.05 provider gets the 24 px floor: '+small.h);
   plotChecks('weight 0.05');
+  // In a 24 px band a label flipped above its dot stays inside the band.
+  const lastCodex=codex.at(-1)[1];
+  codex.at(-1)[1]=60; quotaHistory.as_of+=1;
+  await p.timers.get(60000)(); await tick();
+  const flipped=+[...svg().matchAll(/<text class="lbl" x="[\d.]+" y="([\d.]+)"/g)].at(-1)[1], thin=band('openai');
+  assert(flipped-11>=thin.top-0.1&&flipped<=thin.bottom,'the label stays in its band: '+flipped+' '+thin.top+'-'+thin.bottom);
+  codex.at(-1)[1]=lastCodex; quotaHistory.as_of+=1;
+  await p.timers.get(60000)(); await tick();
   status.providers.openai.weight=0.9;
   const extra=['b','c','d','e','f'];
   for(const k of extra){status.providers['openai-'+k]={kind:'openai-siwc',state:'ok',weight:1,quotas:{}};
