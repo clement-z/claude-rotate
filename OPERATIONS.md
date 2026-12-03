@@ -352,11 +352,15 @@ saved every minute and priced when recorded. If the file is missing or unusable
 at startup, the gateway rebuilds it from the audit logs and from
 `usage_history.json`, at current prices. Up to about 32 MB of logs this happens
 before it starts; with more (a year of compressed logs can take minutes), it
-starts at once and rebuilds in a thread, the totals marked "rebuilding" on the
-panel and in `/rotate/stats` (`periods.rebuilding`), a warning in the journal
-every 5 minutes. A file saved during a rebuild is rebuilt again at the next
-start. The rebuild costs time and loses nothing the logs still hold, but do not
-delete the file to refresh prices or counts.
+starts at once and rebuilds in a thread: 500 records at a time on the event
+loop, then a pause as long as that took. Meanwhile a panel banner says the 7 d,
+30 d, all-time and trend figures, billing and API key costs are partial,
+`/rotate/stats` has `periods.rebuilding`, and the journal gets a warning every 5
+minutes. Nothing is saved until the rebuild ends, so a stop in between leaves
+the file as it was and the next start does the same rebuild again; a record the
+rebuild cannot add is skipped and counted (one warning). The rebuild costs time
+and loses nothing the logs still hold, but do not delete the file to refresh
+prices or counts.
 
 ### JSON endpoints
 

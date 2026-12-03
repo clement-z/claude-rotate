@@ -140,7 +140,7 @@ with patch.object(R, "AUDIT_PATH", bg), patch.object(R, "USAGE_PATH", usage), \
         f.write(json.dumps(late) + "\n")
     R.roll_up(late, late["ts"][:10])
     R.save_rollup()
-    check("totals saved while rebuilding are marked", json.loads(usage.read_text())["rebuilding"] is True)
+    check("partial totals are not saved while rebuilding", not usage.exists())
 
     async def rebuild():
         R.start_rollup_rebuild(asyncio.get_running_loop())
@@ -159,8 +159,51 @@ with patch.object(R, "AUDIT_PATH", bg), patch.object(R, "USAGE_PATH", usage), \
     usage.write_text(json.dumps(dict(R.ROLLUP, rebuilding=True)))
     R.ROLLUP = copy.deepcopy(EMPTY_ROLLUP)  # a fresh process
     R.load_rollup()
-    check("totals saved by an interrupted rebuild are rebuilt again at the next start",
+    check("totals an earlier build saved while rebuilding are rebuilt again at the next start",
           requests() == before + 1 and "rebuilding" not in R.ROLLUP)
+
+# An interrupted partial rebuild (a usable file missing a ledger) leaves the file as it was: the next
+# start redoes the same rebuild instead of rebuilding everything from the audit alone.
+partial_dir = base / "partial"
+shutil.copytree(packed_dir, partial_dir)
+partial, saved_usage = partial_dir / "audit.jsonl", partial_dir / "device_usage.json"
+prior = dict(copy.deepcopy(EMPTY_ROLLUP), since="2025-01-01")
+prior["total"]["device"]["laptop"] = {"requests": 1000, "cost_usd": 50.0}
+del prior["quota"]  # an older file: the ledger is rebuilt, the totals kept
+saved_usage.write_text(json.dumps(prior))
+with patch.object(R, "AUDIT_PATH", partial), patch.object(R, "USAGE_PATH", saved_usage), \
+        patch.object(R, "ROLLUP", copy.deepcopy(EMPTY_ROLLUP)), patch.object(R, "HISTORY", []), \
+        patch.object(R, "ROLLUP_SYNC_BYTES", 0):
+    R.load_rollup(background=True)
+    R.save_rollup()
+    check("nothing is saved while rebuilding: the file before the rebuild stays",
+          json.loads(saved_usage.read_text()) == prior and R.ROLLUP["rebuilding"] is True)
+    R.ROLLUP = copy.deepcopy(EMPTY_ROLLUP)  # a restart
+    R.load_rollup()
+    check("the next start keeps the all-time totals and builds the ledger",
+          R.ROLLUP["total"]["device"]["laptop"]["requests"] == 1000 and "quota" in R.ROLLUP
+          and R.ROLLUP["since"] == "2025-01-01")
+    R.save_rollup()
+    check("once rebuilt it is saved", "quota" in json.loads(saved_usage.read_text()))
+
+# One record that cannot be rolled up is skipped, counted and warned about once; the rest are added.
+stderr = io.StringIO()
+with patch.object(R, "ROLLUP", copy.deepcopy(EMPTY_ROLLUP)), contextlib.redirect_stderr(stderr):
+    good, bad = row(1, NOW), dict(row(2, NOW), usage="not a dict")
+    R.apply_rollup_batch([bad, good, bad], (False, False, False, False, True))
+    check("a bad record is skipped, the batch goes on",
+          R.ROLLUP["total"]["device"]["laptop"]["requests"] == 1 and stderr.getvalue().count("skipped") == 1)
+
+# The thread waits after each batch about as long as the batch held the event loop.
+check("batches are small", R.ROLLUP_BATCH <= 500)
+sources = [(base / "packed" / "audit.jsonl", None, None)]
+calls = []
+started = time.monotonic()
+with patch.object(R, "ROLLUP_BATCH", 1):
+    R.rebuild_rollup({"sources": sources, "flags": None}, lambda batch, flags: calls.append(len(batch)) or 0.02,
+                     __import__("threading").Event())
+check("and paced: each batch is followed by a pause as long as it took",
+      calls and time.monotonic() - started >= 0.02 * len(calls) * 0.9)
 
 # A crash between the .gz rename and removing the plain file: both exist, readers count it once,
 # and the next start removes the plain one. A leftover temporary file is removed.

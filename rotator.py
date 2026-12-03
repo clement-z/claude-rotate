@@ -3896,7 +3896,8 @@ def ledger_sample(prev: dict | None, cur: dict) -> None:
 
 
 ROLLUP_REBUILD: dict | None = None  # a rebuild from the audit logs not yet run, from load_rollup
-ROLLUP_BATCH = 2000  # records parsed in the rebuild thread per step on the event loop
+ROLLUP_BATCH = 500  # records parsed in the rebuild thread per step on the event loop
+ROLLUP_SKIPPED = {"records": 0}  # records the rebuild could not add
 ROLLUP_WARN_S = 300
 ROLLUP_SYNC_BYTES = 32 * 1024 * 1024  # less audit than this (uncompressed, about) is rebuilt before startup
 
@@ -4013,8 +4014,10 @@ def rebuild_rollup(plan: dict, apply, stop: threading.Event | None = None) -> No
                     if isinstance(rec, dict) and isinstance(rec.get("ts"), str) and "admin" not in rec:
                         batch.append(rec)
                     if len(batch) >= ROLLUP_BATCH:
-                        apply(batch, flags)
+                        held = apply(batch, flags)  # seconds the batch held the event loop, if known
                         batch = []
+                        if held:  # as long again for everything else on the loop
+                            (stop.wait if stop is not None else time.sleep)(held)
                         if stop is not None and stop.is_set():
                             break
                         if time.monotonic() - started > warned + ROLLUP_WARN_S:
@@ -4032,13 +4035,19 @@ def rebuild_rollup(plan: dict, apply, stop: threading.Event | None = None) -> No
 def apply_rollup_batch(batch: list, flags: tuple) -> None:
     ledger_only, provider_only, api_keys_only, separate, rebuild_api_keys = flags
     for rec in batch:
-        if "api_key_set" in rec:
-            if rebuild_api_keys:
-                roll_up(rec, rec["ts"][:10])
-            if separate:
-                separate_api_key(rec, rec["ts"][:10])
-        elif not api_keys_only:
-            roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+        try:
+            if "api_key_set" in rec:
+                if rebuild_api_keys:
+                    roll_up(rec, rec["ts"][:10])
+                if separate:
+                    separate_api_key(rec, rec["ts"][:10])
+            elif not api_keys_only:
+                roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
+        except Exception as exc:  # one odd record must not end the rebuild
+            ROLLUP_SKIPPED["records"] += 1
+            if ROLLUP_SKIPPED["records"] == 1:
+                print(f"warning: an audit record was skipped while rebuilding {USAGE_PATH.name} "
+                      f"({type(exc).__name__}); later ones are only counted", file=sys.stderr)
 
 
 def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
@@ -4050,7 +4059,9 @@ def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
         return stop
 
     async def add(batch, flags):
+        started = time.perf_counter()
         apply_rollup_batch(batch, flags)
+        return time.perf_counter() - started
 
     def finish():
         global ROLLUP_DIRTY
@@ -4087,6 +4098,10 @@ def save_rollup() -> None:
     for kind in ("accounts", "providers", "quota", "blocked", "api_keys"):
         for day in [d for d in ROLLUP.get(kind, {}) if d < cutoff]:
             del ROLLUP[kind][day]
+    if ROLLUP.get("rebuilding"):
+        # Partial until the rebuild ends: the file from before it stays, so a restart redoes the
+        # same rebuild (what came in meanwhile is in the audit log).
+        return
     try:
         providers.write_private(USAGE_PATH, json.dumps(ROLLUP), backup=False)
         ROLLUP_DIRTY = False
@@ -5192,7 +5207,8 @@ async function refresh(){
   $('pills').innerHTML=Object.entries(active).map(([f,n])=>`<span class="pill">${familyLabel(f)}: ${esc(n||'no route')}</span>`).join('')
     +`<button class="linkbtn" data-sw="${esc(nxt)}"${nxt?'':' disabled title="no other account is eligible"'}>Rotate</button> <span class="pill">${esc(st.strategy)} &middot; ${accts.length} accounts &middot; ${Object.keys(stats.devices||{}).length} devices</span>`
     +Object.entries(st.providers||{}).map(([n,p])=>`<span class="pill" title="${esc(p.reason||p.unsaved||p.last_error||p.kind)}"><span class="dot" style="background:var(--${['down','unavailable'].includes(p.state)?'crit':p.state!=='ok'||p.unsaved||p.last_error?'warn':'good'})"></span>${esc(n)}</span>`).join('');
-  $('alerts').innerHTML=(stats.alerts||[]).map(a=>`<div class="banner ${a.level==='warn'?'warn':''}">&#9888; <span><b>${a.level==='warn'?'Warning':'Note'}</b> ${esc(a.text)}</span></div>`).join('');
+  $('alerts').innerHTML=(stats.alerts||[]).map(a=>`<div class="banner ${a.level==='warn'?'warn':''}">&#9888; <span><b>${a.level==='warn'?'Warning':'Note'}</b> ${esc(a.text)}</span></div>`).join('')
+    +(per.rebuilding?'<div class="banner">&#9888; <span><b>Note</b> Usage totals are being rebuilt from the audit log: the 7 d, 30 d, all-time and trend columns, billing and API key costs are partial until it ends.</span></div>':'');
   // headline figures
   const last=(wk.series||[]).slice(-1)[0], now=last?last[0]:Date.now()/1000;
   $('hero').textContent=wk.eta?(wk.eta<=now+60?'now':dur(wk.eta-now)):wk.rate_per_day!=null?'> 7.5 days':'–';
@@ -5228,7 +5244,7 @@ async function refresh(){
   refreshApiKeyCosts(stats.api_keys||{});
   // devices: configured ones, then removed ones that still have history
   const roster=stats.devices||{}, gone=Object.keys((per.all||{}).device||{}).filter(n=>!(n in roster)&&n!=='?');
-  let dh=`<tr><th>Device</th><th class="l">Status</th><th class="l">Last model</th><th>24 h</th><th>7 d</th><th>30 d</th><th>All time${per.since?' <span class="muted">since '+esc(per.since)+'</span>':''}${per.rebuilding?' <span class="muted">(rebuilding from the audit log)</span>':''}</th><th>30-day trend</th></tr>`;
+  let dh=`<tr><th>Device</th><th class="l">Status</th><th class="l">Last model</th><th>24 h</th><th>7 d</th><th>30 d</th><th>All time${per.since?' <span class="muted">since '+esc(per.since)+'</span>':''}</th><th>30-day trend</th></tr>`;
   for(const name of Object.keys(roster).concat(gone)){const d=roster[name], removed=!d;
     const status=removed?'removed':d.online?'<span class="dot" style="background:var(--good)"></span>online':'<span class="dot" style="background:var(--muted)"></span>idle';
     const pins=st.device_pins||{}, pin=d&&Object.hasOwn(pins,name)?pins[name]:null;

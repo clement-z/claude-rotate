@@ -91,6 +91,7 @@ class Element {
   close(){this.open=false}
 }
 const asked=[];  // every URL the panel fetched
+const stats={};  // /rotate/stats
 let hold=false, release=null;  // hold the next status answer until release(body)
 const store=new Map(), localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
 function load(width){
@@ -107,7 +108,7 @@ function load(width){
     clearTimeout:id=>{for(const [ms,t] of timerIds) if(t===id){timers.delete(ms); timerIds.delete(ms)}},
     fetch:async full=>{const url=full.split('?')[0]; asked.push(full);
       if(hold&&url===(hold===true?'/rotate/status':hold)){hold=false; return new Promise(r=>{release=body=>r({ok:true,json:async()=>body})})}
-      return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}}}});
+      return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():url==='/rotate/stats'?stats:{}}}});
   vm.runInContext(script,context,{timeout:1000});
   return {elements,timers,context,run:code=>vm.runInContext(code,context)};
 }
@@ -365,6 +366,12 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   await p.timers.get(10000)(); assert.equal(lastAsk('/rotate/status'),'/rotate/status?days=8','and to its days');
   delete status.weekly.history_from;
   store.clear();
+  // While device_usage.json is rebuilt, one banner says which figures are partial.
+  stats.periods={rebuilding:true}; await p.timers.get(10000)(); await tick();
+  assert(/banner[^>]*>.*rebuilt from the audit log/.test(p.elements.alerts.innerHTML),'a rebuilding banner: '+p.elements.alerts.innerHTML);
+  stats.periods={rebuilding:false}; await p.timers.get(10000)(); await tick();
+  assert(!p.elements.alerts.innerHTML.includes('rebuilt from the audit log'),'gone once rebuilt');
+  delete stats.periods;
   // Images: the meter and the quota-rate row show only above 5%; the badge stays.
   for(const [u,shown,passed] of [[0,false],[5,false],[6,true],[null,false],[40,false,true]]){
     setImages(u,passed);
