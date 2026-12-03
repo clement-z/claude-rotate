@@ -1,4 +1,6 @@
-"""History older than the live window goes to compressed day files in the state directory."""
+"""History older than the live window goes to compressed day files in the state directory and is
+served from there for ?days= beyond 31."""
+import asyncio
 import gzip
 import json
 import os
@@ -9,6 +11,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 
 PASS = 0
 D = 86400
@@ -20,6 +23,13 @@ def check(name, cond):
     if not cond:
         sys.exit(1)
     PASS += 1
+
+
+async def no_network(self, request):
+    raise AssertionError(f"real network request to {request.url.host}")
+
+
+httpx.AsyncHTTPTransport.handle_async_request = no_network
 
 NOW = int(time.time())
 DESK = "dev-desk-fake-key"
@@ -152,4 +162,33 @@ R.save_quota_history(NOW)
 check("an older reading loaded after a stop is archived, not dropped",
       R.QUOTA_ARCHIVE.window(cutoff - 10 * D, cutoff)[0][0][3] == [cutoff - 5 * D, 10, cutoff, "usage"])
 
+
+# --- serving ---
+async def serve():
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy")
+    get = lambda path: client.get(path, headers={"authorization": f"Bearer {DESK}"})  # noqa: E731
+    with patch.object(A.Archive, "window", side_effect=AssertionError("archive read")):
+        short = (await get("/rotate/status?days=31")).json()["weekly"]
+        quota_short = (await get("/rotate/quota-history?days=31")).json()
+    check("31 days or less never reads the archive, and says where history starts",
+          short["history_from"] == old[0]["ts"] and short["series"][0][0] >= cutoff - 1800
+          and quota_short["history_from"] == cutoff - 5 * D)
+    long = (await get("/rotate/status?days=60")).json()["weekly"]
+    check("more than 31 days adds the archived samples before the live ones",
+          [p[0] for p in long["series"]] == [s["ts"] for s in moved] + [s["ts"] for s in R.HISTORY] + [long["series"][-1][0]]
+          and long["series"][0][1:] == [25.0, 100.0])
+    entry = (await get("/rotate/quota-history?days=60")).json()["providers"]["openai"][0]
+    live = R.quota_history_snapshot(NOW)["openai"][0]["points"]
+    check("and the archived quota readings before the live ones, the projection from the live part",
+          entry["points"][0] == [cutoff - 5 * D, 10, cutoff, "usage"] and entry["points"][-len(live):] == live
+          and len(entry["points"]) == len(live) + 1 + 2 * 48 and "projection" in entry)
+    R.WEEKLY_ARCHIVE.path(A.utc_day(moved[0]["ts"])).write_bytes(b"damaged")
+    R.WEEKLY_ARCHIVE.append([])  # a write: the cache is dropped
+    long = (await get("/rotate/status?days=60")).json()
+    check("a damaged archive file is skipped with a storage warning",
+          "history_archive_damaged" in long["storage_errors"] and long["weekly"]["series"][0][0] >= moved[0]["ts"] + D)
+    await client.aclose()
+
+
+asyncio.run(serve())
 print(f"\nall {PASS} checks passed")

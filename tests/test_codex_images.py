@@ -431,9 +431,11 @@ async def history_checks():
                   quiet["points"] == silent[1:] and quiet["projection"]
                   and quiet["projection"] == R.codex_projection(silent, now, 10080)["projection"])
             status_full, status_day = (await get("/rotate/status")).json(), (await get("/rotate/status?days=1")).json()
+            year = (await get("/rotate/status?days=365")).json()["weekly"]
             check("?days=N trims the weekly series in status and keeps the projection",
-                  status_full["weekly"] == outlook and status_day["weekly"]["series"] == outlook["series"][1:]
-                  and (await get("/rotate/status?days=365")).json()["weekly"] == outlook
+                  status_full["weekly"].pop("history_from") and status_full["weekly"] == outlook
+                  and status_day["weekly"]["series"] == outlook["series"][1:]
+                  and year.pop("history_from") and year == outlook
                   and status_day["weekly"]["projection"] == outlook["projection"])
             for bad in ("0", "366", "x", "1.5", "-1", "", "\u0661", "9" * 5000):
                 replies = [await get(f"/rotate/{path}?days={bad}") for path in ("status", "quota-history")]

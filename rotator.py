@@ -1973,6 +1973,13 @@ def archive_records(store: history_archive.Archive, records: list, operation: st
     return True
 
 
+async def read_archived(store: history_archive.Archive, start: float, end: float) -> list:
+    records, damaged = await asyncio.to_thread(store.window, start, end)
+    for _, exc in damaged:
+        storage_error("history_archive_damaged", exc)
+    return records
+
+
 def quota_histories() -> dict:
     return {name: p.quota_history for name, p in PROVIDERS.items()
             if isinstance(p, providers.OpenAISiwc)}
@@ -2508,6 +2515,11 @@ async def rotate_status(request: Request):
     weekly = weekly_outlook(now)
     if days:
         weekly["series"] = since(weekly["series"], now - days * 86400)
+    live = HISTORY[0]["ts"] if HISTORY else now
+    if days and days > HISTORY_DAYS:  # the older part from the archive
+        samples = await read_archived(WEEKLY_ARCHIVE, now - days * 86400, providers.history_cutoff(now))
+        weekly["series"] = archived_series([s for s in samples if s["ts"] < live]) + weekly["series"]
+    weekly["history_from"] = min(t for t in (WEEKLY_ARCHIVE.oldest(), live) if t is not None)
     accounts = {}
     for name in ACCOUNTS:
         info = dict(STATE["accounts"].get(name, {}))
@@ -2589,13 +2601,33 @@ async def rotate_quota_history(request: Request):
         return JSONResponse(DAYS_REFUSED, status_code=400)
     now = time.time()
     snapshot = quota_history_snapshot(now)
+    oldest = [QUOTA_ARCHIVE.oldest()] + [entry["points"][0][0] for series in snapshot.values() for entry in series]
     for series in snapshot.values():
         for entry in series:
             if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
                 entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
-            if days:  # after the projection, which needs the whole window
+    if days and days > HISTORY_DAYS:  # the older part from the archive, for providers still configured
+        older: dict = {}
+        names = quota_histories()
+        for name, limit, minutes, point in await read_archived(QUOTA_ARCHIVE, now - days * 86400,
+                                                               providers.history_cutoff(now)):
+            if name in names:
+                older.setdefault((name, limit, minutes), []).append(point)
+        for (name, limit, minutes), points in older.items():
+            series = snapshot.setdefault(name, [])
+            entry = next((e for e in series if e["limit"] == limit and e["minutes"] == minutes), None)
+            if entry is None:
+                entry = {"limit": limit, "minutes": minutes, "points": []}
+                series.append(entry)
+                series.sort(key=lambda e: (e["limit"], e["minutes"]))
+            first = entry["points"][0][0] if entry["points"] else float("inf")
+            entry["points"] = [p for p in points if p[0] < first] + entry["points"]
+    if days:  # after the projection, which needs the whole window
+        for series in snapshot.values():
+            for entry in series:
                 entry["points"] = since(entry["points"], now - days * 86400)
-    return {"as_of": now, "providers": snapshot}
+    return {"as_of": now, "providers": snapshot,
+            "history_from": min((t for t in oldest if t is not None), default=None)}
 
 
 @app.get("/rotate/quota-rate")

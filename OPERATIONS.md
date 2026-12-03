@@ -346,10 +346,10 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them. |
+| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included. |
 | `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
 | `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
-| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses all of them. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null. |
 | `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
 ### Panel PIN code
@@ -735,7 +735,14 @@ file; a crash in between leaves the day in both, and it reads back once. If the
 archive cannot be written (`history_archive` or `quota_history_archive` in
 `storage_errors`), the history stays in the live files until it can.
 
-Nothing reads the archive at startup.
+Nothing reads the archive at startup or for a request of 31 days or less. A
+request for more (`?days=N` up to 365 on `/rotate/status` and
+`/rotate/quota-history`) reads the day files it needs in a worker thread, keeps
+the latest reading per series every 30 minutes, coarser beyond about 31 days of
+archive so a year is about 1,500 points per series (300 KB for three OpenAI
+series), and caches the result until the next archive write. A damaged file is
+skipped and counted as `history_archive_damaged` in `storage_errors`; when its
+day is written again it is kept aside with a `.damaged` suffix.
 
 A month of the demo data (two Claude accounts; one OpenAI provider with three
 series) is 30 KB of weekly files and 33 KB of quota files, about 240 KB on disk
