@@ -712,7 +712,12 @@ request in its thread, so under such a provider a body may reach
 `max_image_request_bytes`, and bodies above `max_request_bytes` share
 `max_image_bytes_in_flight` (503 with `Retry-After` beyond it, decided from the
 `Content-Length` before the body is read, audited with
-`refused: "large requests in flight"`). Search uses `max_request_bytes`;
+`refused: "large requests in flight"`; a body of undeclared length reserves
+`max_image_request_bytes` until it is read). An upload holding such a share that
+sends nothing for 30 seconds gets 408, audited as `refused: "request body stalled"`.
+A `Content-Length` above the limit gets 413 without the body being read, and a
+body with more than 4,096 members in one object or array gets 413 when the
+provider maps model variants. Search uses `max_request_bytes`;
 its replies are buffered up to 4 MiB or `max_response_bytes`, whichever is lower,
 and audited as `route: "codex-search"` without the query or results. Image
 answers are audited as `route: "codex-images"` with duration and bytes. To turn it

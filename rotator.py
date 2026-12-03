@@ -3288,10 +3288,26 @@ def shed_audit(scope, size: int | None) -> None:
     audit(rec)
 
 
-async def bounded_body(request: Request, limit: int | None = None) -> bytes:
-    """Bound actual bytes, including bodies without a Content-Length header."""
+# Seconds an upload holding a share of the large-body budget may send nothing.
+BODY_IDLE_S = 30
+
+
+async def bounded_body(request: Request, limit: int | None = None, idle: float | None = None) -> bytes:
+    """Bound actual bytes, including bodies without a Content-Length header; a declared
+    length over the limit is refused unread. With `idle`, a body that sends nothing for
+    that long gets 408."""
     body, limit = bytearray(), limit or MAX_REQUEST_BYTES
-    async for chunk in request.stream():
+    declared = declared_body(request.scope)
+    if declared is not None and declared > limit:
+        raise HTTPException(status_code=413, detail="request body too large")
+    chunks = request.stream().__aiter__()
+    while True:
+        try:
+            chunk = await (asyncio.wait_for(anext(chunks), idle) if idle else anext(chunks))
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=408, detail="request body stalled") from None
         if len(body) + len(chunk) > limit:
             raise HTTPException(status_code=413, detail="request body too large")
         body.extend(chunk)
@@ -5672,8 +5688,8 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
             if aliases and variant_slug_named(body, aliases):
                 raise HTTPException(status_code=413, detail="request JSON is nested too deeply to map its model")
         except JsonTooWide:
-            if aliases and variant_slug_named(body, aliases):
-                raise HTTPException(status_code=413, detail="request JSON has too many members to map its model")
+            # Neither the model nor a variant slug can be read from it; refused whichever it names.
+            raise HTTPException(status_code=413, detail="request JSON has too many members to map its model")
         except ValueError:
             pass
     return body, {"model": model if isinstance(model, str) and (not codex or not large) else None}
@@ -5736,21 +5752,33 @@ async def provider_proxy(request: Request, prov):
     search = request.method == "POST" and path == providers.SEARCH_PATH
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
 
-    def take(size: int) -> Hold:
+    def take(size: int, audited: int | None) -> Hold:
         try:
             return LARGE_BODIES.take(size)
         except HTTPException:
             audit({"device": device, "provider": prov.name, "path": prov.prefix + path, "method": request.method,
-                   "status": 503, "refused": "large requests in flight", "request_bytes": size})
+                   "status": 503, "refused": "large requests in flight", "request_bytes": audited})
             raise
 
     declared = declared_body(request.scope)
-    # A declared length counts before the body is read, so a request over the budget
-    # costs no memory; one of undeclared length counts once read.
-    hold = take(declared) if not search and declared is not None and MAX_REQUEST_BYTES < declared <= limit else None
+    # A share of the budget is taken before the body is read, so a request over it costs
+    # no memory: its declared length, or the whole limit for an undeclared one, cut to
+    # its size once read. While a share is held, an upload that stops gets 408.
+    hold = None
+    if not search and limit > MAX_REQUEST_BYTES and (declared is None or MAX_REQUEST_BYTES < declared <= limit):
+        hold = take(limit if declared is None else declared, declared)
     streaming = False
     try:
-        body = await bounded_body(request, limit)
+        try:
+            body = await bounded_body(request, limit, idle=BODY_IDLE_S if hold is not None else None)
+        except HTTPException as exc:
+            if exc.status_code == 408:
+                audit({"device": device, "provider": prov.name, "path": prov.prefix + path,
+                       "method": request.method, "status": 408, "refused": "request body stalled"})
+            raise
+        if declared is None and hold is not None:
+            hold.release()  # no await before the new share: it cannot be taken meanwhile
+            hold = take(len(body), len(body))
         if search and images:
             body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
             return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
@@ -5759,12 +5787,12 @@ async def provider_proxy(request: Request, prov):
         if images and request.method == "POST":
             endpoint = providers.IMAGE_PATHS.get(path)
         if hold is None:
-            hold = take(len(body))
+            hold = take(len(body), len(body))
         wire_size = len(body)
         body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=endpoint is not None)
         if len(body) > wire_size:
             hold.release()
-            hold = take(len(body))
+            hold = take(len(body), len(body))
         if endpoint:
             response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold,
                                          body_changed=changed)

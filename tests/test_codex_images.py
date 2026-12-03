@@ -247,12 +247,12 @@ async def call(method, path, content=None, headers=None, key=DESK):
 
 
 async def direct(method, path, body=b"", gone=None, cut_after_body=False, sent=None, reads=None, headers=None,
-                 key=DESK):
+                 key=DESK, partial=False):
     """Run the app with a hand-made receive and send, as Uvicorn would (ASGI spec 2.3).
     receive hands over the body, then blocks until `gone` is set and reports a
     disconnect; cut_after_body sets `gone` at the first nonempty response chunk.
     Returns (response start message, response body); `sent` collects the messages,
-    `reads` one entry per receive() call."""
+    `reads` one entry per receive() call; `partial` hands over half the body, then stalls."""
     gone = gone or asyncio.Event()
     sent, delivered = [] if sent is None else sent, False
 
@@ -262,6 +262,8 @@ async def direct(method, path, body=b"", gone=None, cut_after_body=False, sent=N
             reads.append(1)
         if not delivered:
             delivered = True
+            if partial:
+                return {"type": "http.request", "body": body[:len(body) // 2], "more_body": True}
             return {"type": "http.request", "body": body, "more_body": False}
         await gone.wait()
         return {"type": "http.disconnect"}
@@ -1101,9 +1103,10 @@ async def variant_request_bytes():
     check("a variant request with too many members to map is refused, not sent with the variant slug",
           r.status_code == 413 and "too many members" in r.text and siwc["openai"].calls[-1].content != wide)
     wide = b'{"model":' + base + b',' + b'"":0,' * 200000 + b'"input":"x"}'
+    n = len(siwc["openai"].calls)
     r, new = await call("POST", "/openai/v1/responses", content=wide)
-    check("a request with too many members and no variant still reaches upstream unchanged",
-          r.status_code == 200 and siwc["openai"].calls[-1].content == wide)
+    check("a request with too many members and no variant is refused too: its model could not be read",
+          r.status_code == 413 and len(siwc["openai"].calls) == n)
 
 
 async def variant_catalog_head():
@@ -1660,11 +1663,29 @@ async def main():
         reads, before = [], len(rows())
         start, _ = await direct("POST", "/openai/v1/responses", big, reads=reads,
                                 headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
-        check("one without a Content-Length is read, then refused and audited the same way",
-              start.get("status") == 503 and reads and one(rows()[before:]).get("refused") == "large requests in flight")
+        check("one without a Content-Length reserves max_image_request_bytes up front, so it too is refused "
+              "before it is read, audited without a size",
+              start.get("status") == 503 and reads == []
+              and one(rows()[before:]).get("refused") == "large requests in flight"
+              and one(rows()[before:]).get("request_bytes") is None)
         check("neither refusal keeps a share of the budget", R.LARGE_BODIES.held == len(big))
+        reads = []
+        start, _ = await direct("POST", "/openai/v1/responses", b"x" * 4001, reads=reads)
+        check("a declared length over max_image_request_bytes gets 413 without its body being read",
+              start.get("status") == 413 and reads == [])
         release.set()
         r, _ = await first
+        reads = []
+        start, _ = await direct("POST", "/openai/v1/responses", big, reads=reads,
+                                headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
+        check("with the budget free, one without a Content-Length goes, its reservation cut to its size once read",
+              start.get("status") == 200 and reads and R.LARGE_BODIES.held == 0)
+        before = len(rows())
+        with patch.object(R, "BODY_IDLE_S", 0.2):
+            start, _ = await direct("POST", "/openai/v1/responses", big, partial=True)
+        check("a large upload that stops sending gets 408 after BODY_IDLE_S, audited, and gives its share back",
+              start.get("status") == 408 and R.LARGE_BODIES.held == 0
+              and one(rows()[before:]).get("refused") == "request body stalled")
         check("the held request then completes and the budget is back to 0 after its stream",
               r.status_code == 200 and r.content == IMAGE and R.LARGE_BODIES.held == 0)
         sse = b'event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n'
