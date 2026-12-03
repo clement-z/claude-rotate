@@ -46,11 +46,30 @@ def week(now: float, resets: list, per_day: float, start: float, step: float = 1
     return points
 
 
-def demo(now: float) -> dict:
-    """Two Ultra accounts (weight 2 each: 400% of a Max week) and one OpenAI provider of weight 0.9, 30 days back."""
+def archive_step(days) -> dict:
+    """The archive's thinning step, as the server gives it with history beyond its 31 live days."""
+    return {"archive_step": max(1800, math.ceil((days - 31) * D / 1500 / 1800) * 1800)} if days and days > 31 else {}
+
+
+def since(points: list, days) -> list:
+    """As the server serves ?days=N: the last N days, the newest point before them, and beyond the 31 live days
+    the archive's thinning (30 minutes, coarser so a year is about 1500 points)."""
+    if not days:
+        return points
+    cutoff, live = points[-1][0] - days * D, points[-1][0] - 31 * D
+    step = archive_step(days).get("archive_step", 1800)
+    first = next((i for i, p in enumerate(points) if p[0] >= cutoff), len(points))
+    kept = points[max(first - 1, 0):]
+    return [p for i, p in enumerate(kept) if p[0] >= live or i + 1 == len(kept)
+            or kept[i + 1][0] // step != p[0] // step]
+
+
+def demo(now: float, days=None) -> dict:
+    """Two Ultra accounts (weight 2 each: 400% of a Max week) and one OpenAI provider of weight 0.9, 120 days back:
+    the 31 live days and an archive."""
     now = now // 300 * 300
     a_reset, b_reset, o_reset = now - 4 * D + 5 * H, now - 2 * D - 3 * H, now - 3 * D + 2 * H
-    start, past = now - 30 * D, lambda r: [r - k * 7 * D for k in range(5)]
+    start, past = now - 120 * D, lambda r: [r - k * 7 * D for k in range(18)]
     a = week(now, past(a_reset), 22, start)
     b = week(now, past(b_reset), 30, start)
     series = [[t, round(2 * (u + v), 1), 400] for (t, u), (_, v) in zip(a, b)]
@@ -79,8 +98,9 @@ def demo(now: float) -> dict:
     status = {
         "accounts": {"demo-1": account(.42, a[-1][1] / 100, back), "demo-2": account(.12, b[-1][1] / 100, b_reset + 7 * D)},
         "active_by_family": {"default": "demo-1", "fable": "demo-1"}, "manual_by_family": {},
-        "strategy": "drain", "weekly": {"series": series, "projection": projection, "rate_per_day": float(rate),
-                                        "eta": round(full), "back": round(back), "back_account": "demo-1", "capacity": 400},
+        "strategy": "drain", "weekly": {"series": since(series, days), "projection": projection, "rate_per_day": float(rate),
+                                        "eta": round(full), "back": round(back), "back_account": "demo-1", "capacity": 400,
+                                        "history_from": series[0][0]} | archive_step(days),
         "runway": {"anthropic": {"default": {"minutes_left": 300}}},
         "providers": {"openai": {"kind": "openai-siwc", "state": "ok", "reported_plan": "pro", "weight": 0.9, "images": {"state": "ok"},
                                  "quotas": {"codex": {"primary": {"used_percent": 22, "window_minutes": 300, "resets_at": now + 2 * H},
@@ -123,17 +143,19 @@ def demo(now: float) -> dict:
                     for name, renew, used, peak, cost in (("demo-1", 9, 44, 71, 1650), ("demo-2", 17, 61, 88, 2100))},
     }
     return {"/rotate/status": status, "/rotate/stats": stats,
-            "/rotate/quota-history": {"as_of": now, "providers": {"openai": [{"limit": "codex", "minutes": 10080, "points": codex,
-                                                                                 "projection": o_projection, "eta": round(o_full), "note": None}]}},
+            "/rotate/quota-history": {"as_of": now, "history_from": codex[0][0], "providers": {"openai": [{
+                "limit": "codex", "minutes": 10080, "points": since(codex, days), "projection": o_projection,
+                "eta": round(o_full), "note": None}]}} | archive_step(days),
             "/rotate/quota-rate": {"computed_at": now - 300, "summary": [], "fits": []}}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
+        days = next((int(v) for k, _, v in (p.partition("=") for p in query.split("&")) if k == "days" and v.isdigit()), None)
         if path == "/rotate/panel":
             body, kind = panel_html().encode(), "text/html"
-        elif path in (data := demo(time.time())):
+        elif path in (data := demo(time.time(), days)):
             body, kind = json.dumps(data[path]).encode(), "application/json"
         else:
             self.send_error(404)

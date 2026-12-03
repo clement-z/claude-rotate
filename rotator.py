@@ -2517,8 +2517,10 @@ async def rotate_status(request: Request):
         weekly["series"] = since(weekly["series"], now - days * 86400)
     live = HISTORY[0]["ts"] if HISTORY else now
     if days and days > HISTORY_DAYS:  # the older part from the archive
-        samples = await read_archived(WEEKLY_ARCHIVE, now - days * 86400, providers.history_cutoff(now))
+        start, end = now - days * 86400, providers.history_cutoff(now)
+        samples = await read_archived(WEEKLY_ARCHIVE, start, end)
         weekly["series"] = archived_series([s for s in samples if s["ts"] < live]) + weekly["series"]
+        weekly["archive_step"] = history_archive.step_for(end - start)
     weekly["history_from"] = min(t for t in (WEEKLY_ARCHIVE.oldest(), live) if t is not None)
     accounts = {}
     for name in ACCOUNTS:
@@ -2606,11 +2608,13 @@ async def rotate_quota_history(request: Request):
         for entry in series:
             if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
                 entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
+    extra = {}
     if days and days > HISTORY_DAYS:  # the older part from the archive, for providers still configured
         older: dict = {}
         names = quota_histories()
-        for name, limit, minutes, point in await read_archived(QUOTA_ARCHIVE, now - days * 86400,
-                                                               providers.history_cutoff(now)):
+        start, end = now - days * 86400, providers.history_cutoff(now)
+        extra["archive_step"] = history_archive.step_for(end - start)
+        for name, limit, minutes, point in await read_archived(QUOTA_ARCHIVE, start, end):
             if name in names:
                 older.setdefault((name, limit, minutes), []).append(point)
         for (name, limit, minutes), points in older.items():
@@ -2627,7 +2631,7 @@ async def rotate_quota_history(request: Request):
             for entry in series:
                 entry["points"] = since(entry["points"], now - days * 86400)
     return {"as_of": now, "providers": snapshot,
-            "history_from": min((t for t in oldest if t is not None), default=None)}
+            "history_from": min((t for t in oldest if t is not None), default=None)} | extra
 
 
 @app.get("/rotate/quota-rate")
@@ -4043,7 +4047,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  .key.dash{border-top-style:dashed} .key.band{height:10px;border:0;vertical-align:-1px}
  .key.band.anthropic{background:repeating-linear-gradient(135deg,var(--anthropic) 0 1.5px,transparent 1.5px 5px)}
  .key.band.openai{background:repeating-linear-gradient(45deg,var(--openai) 0 1.5px,transparent 1.5px 5px)}
- .wk svg{display:block;touch-action:pan-y} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
+ .wk svg{display:block;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:grab} .wk:focus-visible{outline:1px solid var(--ink2);outline-offset:2px} svg text{fill:var(--muted);font-size:12px;font-family:inherit}
  .wk text.lbl{fill:var(--ink);paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
  .tip{position:absolute;z-index:1;pointer-events:none;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0008;border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;min-width:170px;max-width:calc(100% - 16px);display:none}
  .tip .row{display:flex;justify-content:space-between;gap:12px} .tip .v{color:var(--ink);font-weight:600}
@@ -4102,7 +4106,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <section class="accounts" id="oai"></section>
 <section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart">i</button>
  <span class="seg" id="wk-range" role="group" aria-label="Chart range"><button id="wk-r3" data-r="3 d" aria-pressed="false">3 d</button><button id="wk-r7" data-r="7 d" aria-pressed="false">7 d</button><button id="wk-r14" data-r="14 d" aria-pressed="false">14 d</button><button id="wk-r30" data-r="30 d" aria-pressed="false">30 d</button></span><button class="linkbtn" id="tbl">Table</button></h2>
- <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.</div>
+ <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%. Drag to move back in time, scroll or pinch to zoom, double-click or double-tap to return to the range; with the chart focused, the arrow keys move and + and - zoom.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
 <section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
  <div class="help muted small" id="h-rates" hidden>Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.</div>
@@ -4188,6 +4192,8 @@ const RANGES={'3 d':3,'7 d':7,'14 d':14,'30 d':30};
 let range=null;  // the weekly chart's range; null picks by width
 try{const stored=localStorage.getItem('claude-rotate.weekly-range'); range=Object.hasOwn(RANGES,stored)?stored:null}catch(err){}
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
+// The weekly chart's window after a pan or zoom, [from, to]; null shows the range. wantDays: history asked for beyond it.
+let view=null, wantDays=0, moreTimer=null, moreDays=0;
 let quotaHistory=null, quotaHistoryFailed=false;
 let quotaRateComputedAt=null;
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -4388,7 +4394,7 @@ function billing(b, providers){
         +`<td data-l="$ equiv">${money(u.cost_usd)}<span class="sub">${p.price?((u.cost_usd||0)/p.price).toFixed(1)+'&times; the price':''}</span></td>`
         +(openai?'':`<td data-l="All accounts">${p.pool_used==null?'&ndash;':pct(p.pool_used)+(p.pool_used>100?' &#9888;':'')+' &middot; busiest week '+pct(p.pool_peak)+(p.whatif||[]).map(w=>`<span class="sub">on ${esc(w.plan)} (${w.price<0?'&minus;':'+'}$${esc(Math.abs(w.price))}/mo): ${pct(w.pool_used)} &middot; ${pct(w.pool_peak)}${w.pool_used>100?' &#9888;':''}</span>`).join('')}</td>`)+'</tr>'}
     return h+'</table>'}).join('')}
-const GAP=2*H;  // a sample farther than this from a time does not stand for it
+const GAP=2*H;  // a sample farther than this from a time does not stand for it, or more than 1.5 archive steps
 function codexWeek(q){return ['primary','secondary'].map(k=>q?.codex?.[k]).find(w=>w?.window_minutes===10080)}
 const weekPassed=w=>w?.resets_at&&w.resets_at<=Date.now()/1000;  // reset since the last reading
 function oaiSentence(name,p,line){
@@ -4414,27 +4420,46 @@ function weeklyLines(){
   const names=Object.keys(ST.providers||{}).filter(n=>ST.providers[n].kind==='openai-siwc'), lines=[];
   const points=(wk.series||[]).filter(q=>q[2]>0).map(pct);
   if(points.length){const projection=(wk.projection||[]).filter(q=>q[2]>0).map(pct);
-    lines.push({key:'anthropic',label:'Anthropic',cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
+    lines.push({key:'anthropic',label:'Anthropic',gap:Math.max(GAP,1.5*(wk.archive_step||0)),cap:wk.capacity||points.at(-1)[4],points,projection,limited:atLimit(points.concat(projection).map(q=>[q[0],q[2]]))})}
   const oai=names.map(n=>[n,(quotaHistory?.providers?.[n]||[]).find(s=>s.limit==='codex'&&s.minutes===10080)]).filter(([,s])=>s?.points?.length);
   for(const [n,s] of oai){const projection=(s.projection||[]).map(q=>[q[0],q[1]]), w=ST.providers[n].weight;
-    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
+    lines.push({key:'openai',name:n,label:names.length>1?n:'OpenAI',gap:Math.max(GAP,1.5*(quotaHistory.archive_step||0)),cap:(Number.isFinite(w)&&w>0?w:1)*100,points:s.points.map(p=>[p[0],p[1]]),projection,eta:s.eta,note:s.note,
       limited:atLimit(s.points.map(p=>[p[0],p[1]>=100,p[2]]).concat(projection.map(q=>[q[0],q[1]>=100])))})}
   return {wk,names,lines};
 }
-function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within GAP
+function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; history takes the nearest sample within its gap
   const p=l.projection;
   if(p.length>1&&t>p[0][0]){
     for(let k=1;k<p.length;k++) if(t<=p[k][0]){const a=p[k-1],b=p[k]; return b[0]===a[0]?b[i]:a[i]+(b[i]-a[i])*(t-a[0])/(b[0]-a[0])}
     return null}
   if(t>now) return null;  // only a projection speaks for times after now
   let best=null;
-  for(const q of l.points) if(Math.abs(q[0]-t)<=GAP&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
+  for(const q of l.points) if(Math.abs(q[0]-t)<=l.gap&&(!best||Math.abs(q[0]-t)<Math.abs(best[0]-t))) best=q;
   return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
 const rangeShown=()=>range||(($('weekly').clientWidth||600)<600?'3 d':'7 d');
-// The chart's history requests ask for its range plus a day, so a line reaches the left edge.
-const daysQuery=()=>'?days='+(RANGES[rangeShown()]+1);
+// The chart's history requests ask for its range plus a day, so a line reaches the left edge, or more once a pan or
+// zoom reaches past that.
+const MAX_DAYS=365, MIN_SPAN=3*H;
+const loadedDays=()=>Math.min(MAX_DAYS,Math.max(RANGES[rangeShown()]+1,wantDays));
+const daysQuery=()=>'?days='+loadedDays();
+// Window maths: a window [x0,x1] kept inside [lo,hi] (the oldest reading to the end of the projection), at least
+// MIN_SPAN wide. A zoom by k keeps time t where it is on screen.
+function clampWindow([x0,x1],lo,hi){
+  const span=Math.min(Math.max(x1-x0,MIN_SPAN),hi-lo);
+  x0=Math.min(Math.max(x0,lo),hi-span);
+  return [x0,x0+span]}
+const panWindow=([x0,x1],dt,lo,hi)=>clampWindow([x0+dt,x1+dt],lo,hi);
+function zoomWindow([x0,x1],k,t,lo,hi){
+  const span=Math.min(Math.max((x1-x0)*k,MIN_SPAN),hi-lo), a=t-(t-x0)/(x1-x0)*span;
+  return clampWindow([a,a+span],lo,hi)}
+// Days to ask for so a window starting at x0 has its history, or 0 when the loaded days cover it or nothing older
+// exists. Asks at least twice the loaded days, so a pan into the past fetches seldom.
+function daysNeeded(x0,now,loaded,from){
+  const covered=now-(loaded-1)*D;
+  if(x0>=covered||from>=covered||loaded>=MAX_DAYS) return 0;
+  return Math.min(MAX_DAYS,Math.max(Math.ceil((now-x0)/D)+1,2*loaded))}
 // Band heights in px for capacities `caps` sharing `room`: proportional, none under `min`. Each band raised to
 // the floor shrinks the others, which can push another under it, so repeat until none is. If the floors alone
 // fill the room every band gets an equal share.
@@ -4449,19 +4474,20 @@ function bandHeights(caps,room,min){
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
   const W=$('weekly').clientWidth||600, narrow=W<600, shown=rangeShown(), days=RANGES[shown];
-  for(const [r,d] of Object.entries(RANGES)){const b=$('wk-r'+d); b.className=r===shown?'on':''; b.setAttribute('aria-pressed',String(r===shown))}
+  for(const [r,d] of Object.entries(RANGES)){const on=!view&&r===shown, b=$('wk-r'+d); b.className=on?'on':''; b.setAttribute('aria-pressed',String(on))}
   let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
     text+=`<div class="muted small">${quotaHistory?'No OpenAI weekly history yet':quotaHistoryFailed?'OpenAI history unavailable':'Loading OpenAI history…'}</div>`;
   if(!lines.length) return text+'<div class="muted">collecting data</div>';
   // Fit the container: the chosen range back from the first reading on, and the projection up to that range or 7.5
-  // days ahead.
+  // days ahead; or the panned and zoomed window, kept between the first reading and the end of the projection.
   const Hh=narrow?240:320, L=40, R=narrow?8:12, T=24, B=26, SEP=14;
   const now=wk.series?.length?wk.series.at(-1)[0]:quotaHistory.as_of, projected=lines.filter(l=>l.projection.length>1),
     end=Math.max(now,...projected.map(l=>l.projection.at(-1)[0]));
   const from=Math.min(...[wk.history_from,quotaHistory?.history_from,...lines.map(l=>l.points[0][0])].filter(Number.isFinite));
+  const lo=Math.min(now-H,Math.max(from,now-(MAX_DAYS-1)*D)), hi=Math.max(now+1,Math.min(end,now+7.5*D));
   $('wk-range').title='History since '+day(from);
-  const x0=Math.max(now-days*D,Math.min(from,now-H)), x1=Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D));
+  const [x0,x1]=view?clampWindow(view,lo,hi):[Math.max(now-days*D,lo),Math.max(now+1,Math.min(end,now+Math.min(days,7.5)*D))];
   // One band per provider, OpenAI at the bottom and Anthropic above, each as tall as its weekly capacity, so
   // equal heights are equal quota; within a band 0 to 100% of that provider's own limit.
   // Too many bands for 24 px each and the gaps: floors and gaps shrink together.
@@ -4473,10 +4499,10 @@ function weekly(){
   const times=new Set();
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
-  if(projected.length) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
-  WK={W,L,R,X,x0,x1,now,days,lines,times:[...times].sort((a,b)=>a-b)};
-  if(showTable){  // the chart's range, in rows coarser for longer ranges; Anthropic also in absolute terms
-    const step={3:3,7:6,14:12,30:24}[days]*H;
+  if(projected.length) for(let t=Math.ceil(Math.max(now,x0)/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
+  WK={W,L,R,X,x0,x1,lo,hi,from,now,days,lines,times:[...times].sort((a,b)=>a-b)};
+  if(showTable){  // the chart's window, in rows coarser for longer ones; Anthropic also in absolute terms
+    const back=(Math.min(x1,now)-x0)/D, step=(back<=3.01?3:back<=7.01?6:back<=14.01?12:24*Math.ceil(back/31.01))*H;
     const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
       +(l===anth?`<td>${u==null?'–':pctText(u)+' of '+pctText(weeklyAt(l,t,now,4))}</td>`:'');
     let h='<table><tr><th>Time</th>'+lines.map(l=>`<th>${esc(l.label)} %</th>`+(l===anth?'<th>Anthropic used</th>':'')).join('')+'</tr>';
@@ -4491,26 +4517,30 @@ function weekly(){
   let s=`<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Weekly quota used, % of each provider's quota, one band per provider">`
     +`<defs><clipPath id="wk-clip"><rect x="${L}" y="0" width="${W-L-R}" height="${Hh}"/></clipPath>`
     +pattern('anthropic',45)+pattern('openai',135)+'</defs>'
-    +`<rect x="${f(X(now))}" y="${T}" width="${f(X(x1)-X(now))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`;
+    +(now<x1?`<rect x="${f(Math.max(L,X(now)))}" y="${T}" width="${f(X(x1)-Math.max(L,X(now)))}" height="${Hh-T-B}" fill="#fff" opacity=".025"/>`:'');
   // Each band: its baseline, 50% when there is room, and its limit in the provider's colour.
   // A band squeezed under 24 px labels only its limit, so labels stay 12 px apart.
   for(const l of stack) for(const v of l.h>=40?[0,50,100]:[0,100]){const y=f(Y(v,l));
     s+=`<line class="${v===100?'limit':v?'grid':'base'} ${l.key}" x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${v===100?`var(--${l.key})`:`var(${v?'--grid':'--axis'})`}"${v===100?' opacity=".7"':''}/>`
       +(v===100||l.h>=23.9?`<text x="${L-6}" y="${f(Y(v,l)+4)}" text-anchor="end">${v}%</text>`:'')}
-  // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side
-  const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R))), d=new Date(x0*1000); d.setHours(24,0,0,0);
-  for(;d/1000<x1;d.setDate(d.getDate()+step)){const x=X(d/1000);
-    if(x>=L&&x<=W-22) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(day(d/1000))}</text>`}
-  s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
-    +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`
-    +(X(x1)-X(now)>90?`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`:'');
-  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=GAP)?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
+  // 3 to 5 date labels at least 64 px apart; a centred label needs about 20 px on each side. Under two days, hours.
+  const hours=x1-x0<2*D&&[1,2,3,6,12].find(h=>h*H*(W-L-R)/(x1-x0)>=64), d=new Date(x0*1000);
+  const step=Math.max(1,Math.ceil((x1-x0)/D/5),Math.ceil(64*(x1-x0)/D/(W-L-R)));
+  if(hours) d.setMinutes(60,0,0); else d.setHours(24,0,0,0);
+  for(;d/1000<x1;hours?d.setHours(d.getHours()+1):d.setDate(d.getDate()+step)){const x=X(d/1000);
+    if(hours&&d.getHours()%hours) continue;
+    const label=d.getHours()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):day(d/1000);
+    if(x>=L&&x<=W-22) s+=`<text class="date" x="${f(x)}" y="${Hh-8}" text-anchor="middle">${esc(label)}</text>`}
+  if(now>=x0&&now<=x1) s+=`<line class="now-line" x1="${f(X(now))}" x2="${f(X(now))}" y1="${T}" y2="${Hh-B}" stroke="var(--ink2)" opacity=".5"/>`
+    +`<text x="${f(X(now))}" y="${T-8}" text-anchor="${X(now)>W-R-16?'end':'middle'}">now</text>`;
+  if(X(x1)-Math.max(L,X(now))>90) s+=`<text x="${W-R}" y="${T-8}" text-anchor="end">projected</text>`;
+  const path=(pts,l,joined)=>pts.map((q,i)=>(i&&(joined||q[0]-pts[i-1][0]<=l.gap)?'L':'M')+f(X(q[0]))+','+f(Y(q[1],l))).join('');
   s+='<g clip-path="url(#wk-clip)">'+bands;
   for(const l of lines){
-    const pts=l.points.filter(q=>q[0]>=x0-GAP&&q[0]<=x1), c=`var(--${l.key})`;
+    const pts=l.points.filter(q=>q[0]>=x0-l.gap&&q[0]<=x1+l.gap), c=`var(--${l.key})`;
     s+=`<path class="line ${l.key}" d="${path(pts,l)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    // a reading with no neighbour within GAP draws no line: give it a dot
-    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=GAP)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=GAP)))
+    // a reading with no neighbour within its gap draws no line: give it a dot
+    for(const q of pts.filter((q,i)=>!(i&&q[0]-pts[i-1][0]<=l.gap)&&!(i<pts.length-1&&pts[i+1][0]-q[0]<=l.gap)))
       s+=`<circle cx="${f(X(q[0]))}" cy="${f(Y(q[1],l))}" r="3" fill="${c}"/>`;
     if(l.projection.length>1) s+=`<path class="proj ${l.key}" d="${path(l.projection,l,true)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="6 5"/>`;
   }
@@ -4520,7 +4550,7 @@ function weekly(){
   // that would fall below its band goes top-right. The legend names the lines. A weekly window that passed since its
   // last reading shows no stale value.
   const ends=[];
-  for(const l of lines){const q=l.points.at(-1); if(q[0]<x0) continue;
+  for(const l of lines){const q=l.points.at(-1); if(q[0]<x0||q[0]>x1) continue;
     const x=X(q[0]), y=Y(q[1],l), label=Math.round(q[1])+'%', w=label.length*7, right=x+6+w<=W-R;
     s+=`<circle cx="${f(x)}" cy="${f(y)}" r="4" fill="var(--${l.key})" stroke="var(--surface)" stroke-width="2"/>`;
     if(!(l.name&&weekPassed(codexWeek(ST.providers[l.name].quotas)))) ends.push({x,y,label,w,right,lx:right?x+6:x-6-w,ly:y+16,floor:l.bottom,ceil:l.top+11})}
@@ -4534,7 +4564,8 @@ function weekly(){
   if(projected.length) keys.push('<span><span class="key dash" style="border-color:var(--muted)"></span>Projected</span>');
   if(hatched('anthropic')) keys.push('<span><span class="key band anthropic"></span>Every Anthropic account at its limit</span>');
   if(hatched('openai')) keys.push(`<span><span class="key band openai"></span>${names.length>1?'An OpenAI provider':'OpenAI'} at 100%</span>`);
-  return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')+`<div class="wk" id="wk-plot">${s}</div>`}
+  return text+(keys.length?`<div class="legend">${keys.join('')}</div>`:'')
+    +`<div class="wk" id="wk-plot" tabindex="0" aria-label="Weekly chart: left and right arrows move, + and - zoom">${s}</div>`}
 function sentence(p,now){
   const rate=p.rate_per_day==null?'':`at the current rate (${p.rate_per_day}% of a weekly quota per day), `;
   if(p.eta) return `<div class="sentence">Anthropic: ${rate}every account ${p.eta<=now+60?'is at 100% now':'is spent at <b>'+esc(when(p.eta))+'</b>'}; quota returns at ${esc(when(p.back))} when ${esc(p.back_account)} resets.</div>`;
@@ -4591,11 +4622,13 @@ function bindTooltip(chart,crosshair,tip,findPoint,format,selected){
   return ()=>selection;
 }
 function refreshWeekly(){
-  const selected=weeklySelection&&weeklySelection(), tip=$('tip');
+  const selected=weeklySelection&&weeklySelection(), tip=$('tip'), focused=document.activeElement?.id==='wk-plot';
   WK=null;
   $('weekly').innerHTML=weekly();
   const plot=$('wk-plot');
   if(!plot||!WK){tip.style.display='none'; weeklySelection=null; return}
+  if(focused) plot.focus();
+  askMore();
   const {W,L,R,X,x0,x1,now,lines,times}=WK;
   weeklySelection=bindTooltip(plot,plot.querySelector('.crosshair'),tip,(x,y,t)=>{
     // the pointer's time, or a restored selection's, moves to the nearest time with readings
@@ -4606,7 +4639,68 @@ function refreshWeekly(){
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
 $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
-  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly(); refresh(); refreshQuotaHistory()}};
+  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} resetView(); refresh(); refreshQuotaHistory()}};
+// A window reaching past the loaded history asks for more, once it has been still for 400 ms; meanwhile it draws
+// what it has.
+function askMore(){
+  const need=daysNeeded(WK.x0,WK.now,loadedDays(),WK.from);
+  if(!need||need===moreDays) return;
+  moreDays=need; clearTimeout(moreTimer);
+  moreTimer=setTimeout(()=>{wantDays=Math.max(wantDays,moreDays); moreDays=0; refresh(); refreshQuotaHistory()},400)}
+// Pan and zoom, no inertia: a drag (mouse or one finger) pans, the wheel or a pinch zooms around the pointer, a double
+// click or tap returns to the range; with the chart focused the arrow keys pan and + and - zoom. Bound once on the
+// container, which redraws keep, with the pointer captured on it once a drag starts.
+let drawQueued=false;
+function setView(w){view=w; if(drawQueued) return; drawQueued=true;
+  (window.requestAnimationFrame||(f=>f()))(()=>{drawQueued=false; refreshWeekly()})}
+function resetView(){view=null; wantDays=moreDays=0; clearTimeout(moreTimer); refreshWeekly()}
+const shown=()=>view||[WK.x0,WK.x1];
+const plotX=x=>{const r=$('wk-plot').querySelector('svg').getBoundingClientRect(); return x-r.left};
+const timeAt=(x,[x0,x1]=shown())=>x0+(plotX(x)-WK.L)*(x1-x0)/(WK.W-WK.L-WK.R);
+const touches=new Map();
+let drag=null, pinch=null, lastTap=null;
+function onPlot(e){return WK&&e.target?.closest?.('#wk-plot')}
+$('weekly').addEventListener('pointerdown',e=>{
+  if(!onPlot(e)||e.button>0) return;
+  touches.set(e.pointerId,e.clientX);
+  drag=touches.size===1?{id:e.pointerId,x:e.clientX,w:shown(),moved:false}:null;
+  if(touches.size===2) for(const id of touches.keys()) try{$('weekly').setPointerCapture(id)}catch(err){}
+  pinch=null});
+$('weekly').addEventListener('pointermove',e=>{
+  if(!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId,e.clientX);
+  if(touches.size>=2){  // the time under the fingers' midpoint stays under it; their spread sets the zoom
+    const [a,b]=[...touches.values()], mid=(a+b)/2, spread=Math.max(20,Math.abs(a-b));
+    if(pinch){const w=shown(), t=timeAt(pinch.mid,w), span=(w[1]-w[0])*pinch.spread/spread;
+      const start=t-(plotX(mid)-WK.L)*span/(WK.W-WK.L-WK.R); setView(clampWindow([start,start+span],WK.lo,WK.hi))}
+    pinch={mid,spread}; return}
+  if(!drag||e.pointerId!==drag.id) return;
+  if(!drag.moved){if(Math.abs(e.clientX-drag.x)<=8) return;
+    drag.moved=true; try{$('weekly').setPointerCapture(e.pointerId)}catch(err){}
+    weeklySelection=null; $('tip').style.display='none'}
+  const [x0,x1]=drag.w;
+  setView(panWindow(drag.w,-(e.clientX-drag.x)*(x1-x0)/(WK.W-WK.L-WK.R),WK.lo,WK.hi))});
+for(const type of ['pointerup','pointercancel']) $('weekly').addEventListener(type,e=>{
+  if(!touches.delete(e.pointerId)) return;
+  if(touches.size<2) pinch=null;
+  if(type==='pointerup'&&e.pointerType!=='mouse'&&drag&&!drag.moved&&e.pointerId===drag.id){  // a tap: a second one soon after resets
+    if(lastTap&&e.timeStamp-lastTap.t<350&&Math.abs(e.clientX-lastTap.x)<30){lastTap=null; resetView()}
+    else lastTap={t:e.timeStamp,x:e.clientX}}
+  if(!drag||e.pointerId===drag.id) drag=null});
+$('weekly').addEventListener('dblclick',e=>{if(onPlot(e)) resetView()});
+$('weekly').addEventListener('wheel',e=>{
+  if(!onPlot(e)) return;
+  e.preventDefault();
+  const unit=e.deltaMode===1?16:e.deltaMode===2?400:1, dx=e.deltaX*unit, dy=e.deltaY*unit, w=shown();
+  if(Math.abs(dx)>Math.abs(dy)) setView(panWindow(w,dx*(w[1]-w[0])/(WK.W-WK.L-WK.R),WK.lo,WK.hi));
+  else setView(zoomWindow(w,Math.exp(dy*0.002),timeAt(e.clientX,w),WK.lo,WK.hi))},{passive:false});
+$('weekly').addEventListener('keydown',e=>{
+  if(!WK||e.target.id!=='wk-plot'||e.altKey||e.ctrlKey||e.metaKey) return;
+  const w=shown(), span=w[1]-w[0], move={ArrowLeft:-0.1,ArrowRight:0.1}[e.key], zoom={'+':0.8,'=':0.8,'-':1.25,'_':1.25}[e.key];
+  if(move) setView(panWindow(w,move*span,WK.lo,WK.hi));
+  else if(zoom) setView(zoomWindow(w,zoom,(w[0]+w[1])/2,WK.lo,WK.hi));
+  else return;
+  e.preventDefault()});
 // (i) buttons: each shows or hides its section's explanation, which is also its hover title.
 for(const k of ['weekly','rates','billing','costs','resets','keys','gateway']){let open=false; const b=$('i-'+k);
   b.title=$('h-'+k).textContent;

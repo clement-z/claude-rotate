@@ -176,7 +176,10 @@ async def serve():
     long = (await get("/rotate/status?days=60")).json()["weekly"]
     check("more than 31 days adds the archived samples before the live ones",
           [p[0] for p in long["series"]] == [s["ts"] for s in moved] + [s["ts"] for s in R.HISTORY] + [long["series"][-1][0]]
-          and long["series"][0][1:] == [25.0, 100.0])
+          and long["series"][0][1:] == [25.0, 100.0] and long["archive_step"] == 1800 and "archive_step" not in short)
+    year = (await get("/rotate/quota-history?days=365")).json()
+    check("the response gives the archive's thinning step, for the panel's line gaps",
+          year["archive_step"] == A.step_for(P.history_cutoff(NOW) - (NOW - 365 * D)) == 19800 and "archive_step" not in quota_short)
     entry = (await get("/rotate/quota-history?days=60")).json()["providers"]["openai"][0]
     live = R.quota_history_snapshot(NOW)["openai"][0]["points"]
     check("and the archived quota readings before the live ones, the projection from the live part",

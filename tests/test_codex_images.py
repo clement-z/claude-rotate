@@ -435,7 +435,7 @@ async def history_checks():
             check("?days=N trims the weekly series in status and keeps the projection",
                   status_full["weekly"].pop("history_from") and status_full["weekly"] == outlook
                   and status_day["weekly"]["series"] == outlook["series"][1:]
-                  and year.pop("history_from") and year == outlook
+                  and year.pop("history_from") and year.pop("archive_step") and year == outlook
                   and status_day["weekly"]["projection"] == outlook["projection"])
             for bad in ("0", "366", "x", "1.5", "-1", "", "\u0661", "9" * 5000):
                 replies = [await get(f"/rotate/{path}?days={bad}") for path in ("status", "quota-history")]

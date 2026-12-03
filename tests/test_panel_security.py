@@ -96,6 +96,7 @@ class Element {
   }
   getBoundingClientRect(){const left=this.left||0;return {left,top:0,width:this.clientWidth,right:left+this.clientWidth}}
   querySelector(k){return this.nodes[k]}
+  addEventListener(type,f){(this.listeners??={})[type]=f}
   setAttribute(k,v){this[k]=v}
   append(...children){this.children.push(...children)}
   prepend(...children){this.children.unshift(...children)}
@@ -115,7 +116,7 @@ let quotaRateOK=true, quotaRate={status:'computing',computed_at:null,summary:[],
 const schedule=(f,ms)=>timers.set(ms,f);
 const replies={};  // url -> queued answers, before the default one
 const answer=(status,body)=>({ok:status<300,status,json:async()=>body});
-const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,fetch:async(full,opts)=>{
+const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,clearTimeout:()=>{},fetch:async(full,opts)=>{
   const url=full.split('?')[0];  // the chart's history requests carry ?days=N
   urls.push({url,full,opts});
   if(replies[url]?.length) return replies[url].shift();

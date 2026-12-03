@@ -273,10 +273,19 @@ the address bar and polls with headers, so a reload needs the original link.
   OpenAI band for time when that provider's weekly window is at 100%, past or
   projected. The switch in the title picks the range: 3, 7, 14 or 30 days back,
   from the first reading at the earliest, and the projection up to that many
-  days ahead (at most 7.5); its hover title says since when there is history. The default is
-  7 days, 3 when the chart is under 600 px wide; a choice is remembered in the
-  browser's local storage. Tap or hover for values. **Table** covers the same
-  range with a row every 3, 6, 12 or 24 hours: a % column per provider, and an
+  days ahead (at most 7.5); its hover title says since when there is history.
+  The default is 7 days, 3 when the chart is under 600 px wide; a choice is
+  remembered in the browser's local storage. Tap or hover for values. Drag the
+  chart (mouse or one finger) to move through time; the wheel or a two-finger
+  pinch zooms around the pointer, down to 3 hours; a double click or double tap,
+  or a range button, returns to the range. With the chart focused the left and
+  right arrows move a tenth of the window and + and - zoom. The window stays
+  between the oldest reading, archive included, and the end of the projection.
+  When it reaches past the loaded history, the panel asks both endpoints for
+  more (`?days=` at least doubled, up to 365) once the window has been still for
+  400 ms, and draws what it has meanwhile. There is no inertia. A vertical swipe
+  on a phone still scrolls the page. **Table** covers the same
+  window with a row every 3, 6, 12 or 24 hours (longer beyond 31 days): a % column per provider, and an
   "Anthropic used" column with the summed usage of the combined limit, such as
   "140% of 200%". After now only the projections have values; the tooltip and
   the cells of a line without one show "–". With several OpenAI providers the table can
@@ -347,10 +356,10 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included. |
+| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included, and with archived history `weekly.archive_step` the thinning step in seconds. |
 | `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
 | `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
-| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null; with archived points, `archive_step` is their thinning step in seconds. |
 | `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
 ### Panel PIN code

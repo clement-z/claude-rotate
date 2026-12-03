@@ -81,6 +81,7 @@ class Element {
   }
   getBoundingClientRect(){return {left:0,top:0,width:this.clientWidth,right:this.clientWidth}}
   querySelector(k){return this.nodes[k]}
+  addEventListener(type,f){(this.listeners??={})[type]=f}
   setAttribute(k,v){this[k]=v}
   append(...c){this.children.push(...c)}
   prepend(...c){this.children.unshift(...c)}
@@ -99,7 +100,7 @@ function load(width){
   elements.tip=new Element(); elements.tip.parentNode=new Element();
   for(const [,target,text] of pairs) (elements[target]=new Element()).textContent=text;  // the page's static text
   const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
-    history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),
+    history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),clearTimeout:()=>{},
     fetch:async full=>{const url=full.split('?')[0]; asked.push(full);
       if(url==='/rotate/status'&&hold){hold=false; return new Promise(r=>{release=body=>r({ok:true,json:async()=>body})})}
       return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}}}});
@@ -244,6 +245,86 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   assert(p.run('WK.x0')===now-30*D&&p.elements['wk-range'].title==='History since '+p.context.day(now-90*D),
     'history_from: older history exists, so 30 d shows 30 days');
   status.weekly.series=seriesAll; quotaHistory.providers.openai[0].points=codexAll; quotaHistory.as_of+=1;
+  // Window maths: clamped between the oldest reading and the end of the projection, at least 3 h wide.
+  const c=new Proxy({},{get:(_,k)=>p.run(k)}), lo=now-90*D, hi=now+4*D, eq=(got,want,msg)=>assert(got.every((x,i)=>Math.abs(x-want[i])<1e-6),msg+': '+got);
+  eq(c.clampWindow([lo-D,lo+D],lo,hi),[lo,lo+2*D],'a window before the oldest reading moves right');
+  eq(c.clampWindow([hi-D,hi+D],lo,hi),[hi-2*D,hi],'one past the projection moves left');
+  eq(c.clampWindow([lo-D,hi+D],lo,hi),[lo,hi],'one wider than everything shows everything');
+  eq(c.clampWindow([now,now+60],lo,hi),[now,now+3*H],'at least 3 hours');
+  eq(c.panWindow([now-7*D,now],-2*D,lo,hi),[now-9*D,now-2*D],'a pan moves both ends');
+  eq(c.panWindow([now-7*D,now],-100*D,lo,hi),[lo,lo+7*D],'a pan stops at the oldest reading, keeping its width');
+  eq(c.zoomWindow([now-8*D,now],0.5,now-2*D,lo,hi),[now-5*D,now-D],'zooming in keeps the time under the pointer in place');
+  eq(c.zoomWindow([now-8*D,now],2,now,lo,hi),[now-16*D,now],'zooming out too');
+  eq(c.zoomWindow([now-80*D,now],4,now,lo,hi),[lo,hi],'zooming out stops at everything');
+  // Fetching: twice the loaded days at least, as many as the window needs, none when nothing older exists, 365 at most.
+  assert.equal(c.daysNeeded(now-7*D,now,8,lo),0); assert.equal(c.daysNeeded(now-10*D,now,8,lo),16);
+  assert.equal(c.daysNeeded(now-40*D,now,8,lo),41); assert.equal(c.daysNeeded(now-40*D,now,8,now-5*D),0);
+  assert.equal(c.daysNeeded(now-300*D,now,200,lo-300*D),365); assert.equal(c.daysNeeded(now-364*D,now,365,lo-300*D),0);
+  // Gestures on the chart, from 7 d with 90 days of history on the server.
+  p.elements['wk-range'].onclick({target:{dataset:{r:'7 d'}}}); await reload();
+  const box=p.elements.weekly.listeners, pw=1100-40-12, win=()=>[p.run('WK.x0'),p.run('WK.x1')];
+  const ev=(x,o={})=>({target:{closest:s=>s==='#wk-plot'?p.elements.weekly.querySelector('#wk-plot'):null,id:o.id||''},
+    pointerId:1,pointerType:'mouse',button:0,clientX:x,clientY:100,timeStamp:0,preventDefault(){},...o});
+  const [a0,a1]=win();
+  assert.deepEqual([a0,a1],[now-7*D,now+4*D]);
+  box.pointerdown(ev(500)); box.pointermove(ev(505)); 
+  eq(win(),[a0,a1],'a move of 8 px or less is not a drag');
+  box.pointermove(ev(500+pw/2)); box.pointerup(ev(500+pw/2));
+  eq(win(),[a0-(a1-a0)/2,a1-(a1-a0)/2],'dragging half the plot to the right shows half a window earlier');
+  assert.deepEqual(pressed(),[],'no range is pressed once panned');
+  assert(p.timers.has(400),'a window past the loaded 8 days asks for more');
+  await p.timers.get(400)(); await tick();
+  assert(lastAsk('/rotate/status')==='/rotate/status?days=16'&&lastAsk('/rotate/quota-history')==='/rotate/quota-history?days=16',
+    'more history is fetched with a larger days: '+asked.slice(-2));
+  await p.timers.get(10000)(); assert.equal(lastAsk('/rotate/status'),'/rotate/status?days=16','the refresh keeps asking for it');
+  box.pointerdown(ev(100)); box.pointermove(ev(100+60*pw)); box.pointerup(ev(100+60*pw));
+  eq(win(),[now-90*D,now-90*D+(a1-a0)],'a pan stops at the oldest reading on the server, drawing what is loaded');
+  await p.timers.get(400)(); await tick();
+  assert.equal(lastAsk('/rotate/quota-history'),'/rotate/quota-history?days=91','and asks for it');
+  box.pointerdown(ev(900)); box.pointermove(ev(900-99*pw)); box.pointerup(ev(900-99*pw));
+  eq(win(),[a0,a1],'and at the end of the projection');
+  const w0=win(), tAt=w0[0]+(w0[1]-w0[0])/4;
+  box.wheel(ev(40+pw/4,{deltaX:0,deltaY:-200,deltaMode:0}));
+  const w1=win();
+  assert(w1[1]-w1[0]<w0[1]-w0[0]&&Math.abs(w1[0]+(w1[1]-w1[0])/4-tAt)<1,'the wheel zooms in around the pointer: '+w1);
+  // A pinch: the fingers spread from 200 to 400 px around x 500, then 600; the time under 500 moves under 600.
+  const t=(id,x)=>ev(x,{pointerType:'touch',pointerId:id}), tUnder=w1[0]+(500-40)*(w1[1]-w1[0])/pw;
+  box.pointerdown(t(5,400)); box.pointerdown(t(6,600)); box.pointermove(t(6,600)); box.pointermove(t(5,400)); box.pointermove(t(6,800));
+  const w2=win();
+  assert(Math.abs((w2[1]-w2[0])*2-(w1[1]-w1[0]))<1&&Math.abs(w2[0]+(600-40)*(w2[1]-w2[0])/pw-tUnder)<1,'a pinch zooms around the fingers: '+w2);
+  box.pointerup(t(5,400)); box.pointerup(t(6,800));
+  // Keyboard, with the chart focused.
+  const key=k=>box.keydown(ev(0,{id:'wk-plot',key:k}));
+  key('ArrowLeft'); const w3=win();
+  eq(w3,[w2[0]-(w2[1]-w2[0])/10,w2[1]-(w2[1]-w2[0])/10],'the left arrow moves back a tenth');
+  key('+'); const w4=win();
+  eq(w4,[w3[0]+(w3[1]-w3[0])*0.1,w3[1]-(w3[1]-w3[0])*0.1],'+ zooms in around the middle');
+  key('-'); eq(win(),w3,'- zooms out');
+  // Archived readings thinned to 6 h steps still draw a line: the gap that breaks it is 1.5 archive steps.
+  const archived=[]; for(let t=now-60*D;t<now-30*D;t+=6*H) archived.push([t,200,400]);
+  status.weekly.series=archived.concat(seriesAll); status.weekly.archive_step=6*H;
+  p.run(`view=[${now-60*D},${now-40*D}]`); await reload();
+  const anthPath=()=>svg().match(/class="line anthropic" d="([^"]+)"/)[1];
+  assert(anthPath().split('M').length===2&&!/r="3"/.test(svg()),'one line through the archived part');
+  delete status.weekly.archive_step; await reload();
+  assert(/r="3"/.test(svg()),'without the step those readings are isolated dots');
+  status.weekly.series=seriesAll;
+  // The table follows the window.
+  p.run(`view=[${now-20*D},${now-10*D}]`); p.run('showTable=true'); p.run('refreshWeekly()');
+  const tableRows=rows();
+  assert(tableRows[0]===p.context.dayHour(Math.ceil((now-20*D)/(12*H))*12*H)&&tableRows.at(-1)===p.context.dayHour(Math.floor((now-10*D)/(12*H))*12*H),
+    'the table covers the window, 12 h rows for 10 days: '+tableRows[0]+' to '+tableRows.at(-1));
+  p.run('showTable=false'); p.run('refreshWeekly()');
+  // A tap without movement leaves the window; a double tap and a double click go back to the range.
+  const before=win();
+  box.pointerdown(t(7,300)); box.pointerup({...t(7,300),timeStamp:1000});
+  eq(win(),before,'a tap leaves the window');
+  box.pointerdown(t(7,305)); box.pointerup({...t(7,305),timeStamp:1200});
+  assert.deepEqual(win(),[now-7*D,now+4*D],'a double tap returns to the range');
+  assert.deepEqual(pressed(),[7]);
+  box.wheel(ev(500,{deltaX:0,deltaY:300,deltaMode:0})); assert.notDeepEqual(win(),[now-7*D,now+4*D]);
+  box.dblclick(ev(500)); assert.deepEqual(win(),[now-7*D,now+4*D],'a double click returns to the range');
+  await p.timers.get(10000)(); assert.equal(lastAsk('/rotate/status'),'/rotate/status?days=8','and to its days');
   delete status.weekly.history_from;
   store.clear();
   // Images: the meter and the quota-rate row show only above 5%; the badge stays.
