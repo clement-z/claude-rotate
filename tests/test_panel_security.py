@@ -113,8 +113,9 @@ let quotaRateOK=true, quotaRate={status:'computing',computed_at:null,summary:[],
 const schedule=(f,ms)=>timers.set(ms,f);
 const replies={};  // url -> queued answers, before the default one
 const answer=(status,body)=>({ok:status<300,status,json:async()=>body});
-const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,fetch:async(url,opts)=>{
-  urls.push({url,opts});
+const context = vm.createContext({URL,URLSearchParams,location:{search:'?key=fake-viewer-key',href:'http://proxy/rotate/panel?key=fake-viewer-key'},history:{replaceState:(_a,_b,url)=>replaced.push(url)},document,window:{addEventListener(){}},setInterval:schedule,setTimeout:schedule,fetch:async(full,opts)=>{
+  const url=full.split('?')[0];  // the chart's history requests carry ?days=N
+  urls.push({url,full,opts});
   if(replies[url]?.length) return replies[url].shift();
   if(url==='/rotate/quota-history') return {ok:historyOK,json:async()=>quotaHistory};
   if(url==='/rotate/quota-rate') return {ok:quotaRateOK,json:async()=>quotaRate};
@@ -130,7 +131,7 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert.equal(elements['hero-runway'].textContent,'Runway at the last 30 min rate (headline: 24 h): Claude 4.0 h · '+value+' codex 1.5 h');
   assert.equal(elements['hero-runway'].innerHTML||'','','the runway line is text, not markup');
   assert(replaced.every(url=>!url.includes('key=')));
-  assert(urls.every(({url,opts})=>!url.includes('key=')&&opts.headers.Authorization==='Bearer fake-viewer-key'&&opts.cache==='no-store'));
+  assert(urls.every(({full,opts})=>!full.includes('key=')&&opts.headers.Authorization==='Bearer fake-viewer-key'&&opts.cache==='no-store'));
   assert.equal(urls.filter(({url})=>url==='/rotate/quota-history').length,1,'history fetched on open and separately from status');
   assert.equal(urls.filter(({url})=>url==='/rotate/quota-rate').length,1,'quota rates fetched on open and separately from status');
   assert.equal(elements['quota-rates']?.innerHTML||'','','a pending report has no rows');

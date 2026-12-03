@@ -87,6 +87,7 @@ class Element {
   showModal(){this.open=true}
   close(){this.open=false}
 }
+const asked=[];  // every URL the panel fetched
 const store=new Map(), localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
 function load(width){
   const elements={}, timers=new Map();
@@ -97,7 +98,8 @@ function load(width){
   for(const [,target,text] of pairs) (elements[target]=new Element()).textContent=text;  // the page's static text
   const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
     history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),
-    fetch:async url=>({ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}})});
+    fetch:async full=>{const url=full.split('?')[0]; asked.push(full);
+      return {ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}}}});
   vm.runInContext(script,context,{timeout:1000});
   return {elements,timers,context,run:code=>vm.runInContext(code,context)};
 }
@@ -170,12 +172,17 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   assert.deepEqual(pressed(),[7],'7 d pressed');
   assert([3,14,30].every(d=>p.elements['wk-r'+d]['aria-pressed']==='false'));
   assert.equal(p.run('WK.x0'),now-7*D);
+  const lastAsk=path=>asked.filter(u=>u.startsWith(path+'?')||u===path).at(-1);
+  assert(lastAsk('/rotate/status')==='/rotate/status?days=8'&&lastAsk('/rotate/quota-history')==='/rotate/quota-history?days=8',
+    'the panel asks for its range plus a day: '+asked.slice(-4));
   p.run('showTable=true'); p.run('refreshWeekly()');
   const rows=()=>[...chart().matchAll(/<tr><td>([^<]*)<\/td>/g)].map(m=>m[1]);
   const week=rows();
   assert.equal(week[0],p.context.dayHour(Math.ceil((now-7*D)/(6*H))*6*H),'7 d table starts at the range, 6 h rows');
   p.elements['wk-range'].onclick({target:{dataset:{r:'30 d'}}});
   assert.equal(p.run('WK.x0'),now-30*D,'30 d shows 30 days');
+  assert(lastAsk('/rotate/status')==='/rotate/status?days=31'&&lastAsk('/rotate/quota-history')==='/rotate/quota-history?days=31',
+    'a longer range fetches its history at once');
   assert.deepEqual(pressed(),[30]);
   assert.equal(p.elements['wk-range'].innerHTML,'','the buttons are toggled in place, so focus stays on them');
   const month=rows();

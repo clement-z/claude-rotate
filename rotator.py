@@ -2419,11 +2419,31 @@ def status_claims(info: dict, now: float) -> dict:
     return out
 
 
+DAYS_REFUSED = {"error": "days must be a whole number from 1 to 365"}
+
+
+def history_days(request: Request) -> int | None:
+    """The optional ?days=N that limits the history served (the panel asks for its range); None serves all of it."""
+    raw = request.query_params.get("days")
+    if raw is None:
+        return None
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 3 and 1 <= int(raw) <= 365):
+        raise ValueError(raw)
+    return int(raw)
+
+
 @app.get("/rotate/status")
 async def rotate_status(request: Request):
     if not panel_allowed(request):
         return JSONResponse({"error": "unknown device key"}, status_code=401)
+    try:
+        days = history_days(request)
+    except ValueError:
+        return JSONResponse(DAYS_REFUSED, status_code=400)
     now = time.time()
+    weekly = weekly_outlook(now)
+    if days:
+        weekly["series"] = [p for p in weekly["series"] if p[0] >= now - days * 86400]
     accounts = {}
     for name in ACCOUNTS:
         info = dict(STATE["accounts"].get(name, {}))
@@ -2479,7 +2499,7 @@ async def rotate_status(request: Request):
         "quota_by_family": quota_health(now),
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
-        "weekly": weekly_outlook(now),
+        "weekly": weekly,
         "api_key_sets": {name: route.status() for name, route in API_KEY_SETS.items()},
         "runway": runway_report(now),
         "usage_resets": usage_resets_view(now),
@@ -2496,12 +2516,18 @@ async def rotate_status(request: Request):
 async def rotate_quota_history(request: Request):
     if not panel_allowed(request):
         return JSONResponse({"error": "unknown device key"}, status_code=401)
+    try:
+        days = history_days(request)
+    except ValueError:
+        return JSONResponse(DAYS_REFUSED, status_code=400)
     now = time.time()
     snapshot = quota_history_snapshot(now)
     for series in snapshot.values():
         for entry in series:
             if entry["limit"] == "codex" and entry["minutes"] == WEEK_MINUTES:
                 entry.update(codex_projection(entry["points"], now, WEEK_MINUTES))
+            if days:  # after the projection, which needs the whole window
+                entry["points"] = [p for p in entry["points"] if p[0] >= now - days * 86400]
     return {"as_of": now, "providers": snapshot}
 
 
@@ -3960,7 +3986,7 @@ $('unlock-ok').onclick=async()=>{
 $('unlock-pin').onkeydown=e=>{if(e.key==='Enter'&&!e.repeat)$('unlock-ok').onclick()};
 async function refreshQuotaHistory(){
   try{
-    const response=await panelFetch('/rotate/quota-history');
+    const response=await panelFetch('/rotate/quota-history'+daysQuery());
     if(!response.ok) throw new Error('history request failed');
     const data=await response.json();
     if(!Number.isFinite(data.as_of)||!data.providers||typeof data.providers!=='object') return;
@@ -4096,6 +4122,9 @@ function weeklyAt(l,t,now,i=1){  // field i at t: the projection interpolates; h
   return best&&best[i];
 }
 const pctText=v=>v==null?'–':Math.round(v)+'%';
+const rangeShown=()=>range||(($('weekly').clientWidth||600)<600?'3 d':'7 d');
+// The chart's history requests ask for its range plus a day, so a line reaches the left edge.
+const daysQuery=()=>'?days='+(RANGES[rangeShown()]+1);
 // Band heights in px for capacities `caps` sharing `room`: proportional, none under `min`. Each band raised to
 // the floor shrinks the others, which can push another under it, so repeat until none is. If the floors alone
 // fill the room every band gets an equal share.
@@ -4109,7 +4138,7 @@ function bandHeights(caps,room,min){
     under.forEach(i=>floored.add(i))}}
 function weekly(){
   const {wk,names,lines}=weeklyLines(), anth=lines.find(l=>l.key==='anthropic');
-  const W=$('weekly').clientWidth||600, narrow=W<600, shown=range||(narrow?'3 d':'7 d'), days=RANGES[shown];
+  const W=$('weekly').clientWidth||600, narrow=W<600, shown=rangeShown(), days=RANGES[shown];
   for(const [r,d] of Object.entries(RANGES)){const b=$('wk-r'+d); b.className=r===shown?'on':''; b.setAttribute('aria-pressed',String(r===shown))}
   let text=(anth?sentence(wk,wk.series.at(-1)[0]):'')+names.map(n=>`<div class="sentence">${oaiSentence(n,ST.providers[n],lines.find(l=>l.name===n))}</div>`).join('');
   if(names.length&&!lines.some(l=>l.key==='openai'))
@@ -4132,7 +4161,7 @@ function weekly(){
   for(const l of lines) for(const q of l.points) if(q[0]>=x0&&q[0]<=x1) times.add(q[0]);
   // hover stops along the projection, on absolute 3 h marks so a refresh with a later now keeps them
   if(projected.length) for(let t=Math.ceil(now/(3*H))*3*H;t<=x1;t+=3*H) times.add(t);
-  WK={W,L,R,X,x0,x1,now,lines,times:[...times].sort((a,b)=>a-b)};
+  WK={W,L,R,X,x0,x1,now,days,lines,times:[...times].sort((a,b)=>a-b)};
   if(showTable){  // the chart's range, in rows coarser for longer ranges; Anthropic also in absolute terms
     const step={3:3,7:6,14:12,30:24}[days]*H;
     const cells=(l,t,u=weeklyAt(l,t,now,3))=>`<td>${pctText(weeklyAt(l,t,now))}</td>`
@@ -4264,7 +4293,7 @@ function refreshWeekly(){
 $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Chart':'Table'; refresh()};
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
 $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
-  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly()}};
+  if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly(); refresh(); refreshQuotaHistory()}};
 // (i) buttons: each shows or hides its section's explanation, which is also its hover title.
 for(const k of ['weekly','rates','billing','costs','resets']){let open=false; const b=$('i-'+k);
   b.title=$('h-'+k).textContent;
@@ -4358,7 +4387,7 @@ $('pin-save').onclick=async()=>{
 async function refresh(){
   updateQuotaRateAge();
   const [st, stats] = await Promise.all([
-    panelFetch('/rotate/status').then(r=>r.json()), panelFetch('/rotate/stats').then(r=>r.json())]);
+    panelFetch('/rotate/status'+daysQuery()).then(r=>r.json()), panelFetch('/rotate/stats').then(r=>r.json())]);
   const per=stats.periods||{}, wk=st.weekly||{}, accts=Object.entries(st.accounts||{}); ST=st;
   const active=st.active_by_family||{}, manual=st.manual_by_family||{};
   const canRotate=(name,a)=>eligible(a).some(f=>active[f]!==name);
@@ -4433,7 +4462,8 @@ async function refresh(){
 refresh(); setInterval(refresh, 10000);
 refreshQuotaHistory(); setInterval(refreshQuotaHistory, 60000);
 pollQuotaRate();
-window.addEventListener('resize',()=>{if(WK&&WK.W!==$('weekly').clientWidth) refreshWeekly()});
+window.addEventListener('resize',()=>{if(!WK||WK.W===$('weekly').clientWidth) return;
+  const before=WK.days; refreshWeekly(); if(WK&&WK.days>before){refresh(); refreshQuotaHistory()}});
 </script></body></html>"""
 
 
