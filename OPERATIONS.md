@@ -883,12 +883,11 @@ not), the weekly samples of `usage_history.json`, the OpenAI readings of
 `provider_quota_history.json`, and the [history archive](#history-archive) for
 samples older than 31 days (OpenAI readings older than 14 days are one per 30
 minutes). Stretches that start before the oldest audit record have no requests
-to price and are skipped. The command scans the audit files that reach into the
-N days and the history since then, a line at a time, oldest first.
+to price and are skipped.
 
 The gateway keeps the stretches in `quota_rate_cache.json.gz` in the state
 directory (`0600`) and reads each audit line once. Its worker thread runs 2
-seconds after start, then every 10 minutes: it reads only the audit lines and
+seconds after start (after the service reports ready), then every 10 minutes: it reads only the audit lines and
 history samples written since the last run, folds those over 2 hours old into
 the stretches, saves the file and reports 14 days to the panel. The last 2 hours
 stay unfolded because a request is written when it completes, with the time its
@@ -903,6 +902,15 @@ also rebuilds it. Rotated files removed from the old end (`audit_keep_days`)
 keep the stretches read from them. Deleting the file is safe: the next run
 rebuilds it. A failed save shows `quota_rate_cache` in `storage_errors`; the
 report still updates.
+
+The command answers from the gateway's cache when it was computed with the same
+`prices_per_mtok`, accounts, providers, step and release and covers the N days
+(built from that far back, or from the oldest audit record), adding the lines
+written since in memory; it leaves the file alone. Otherwise, or with the cache
+missing or damaged, it scans the audit files that reach into the N days and the
+history since then, a line at a time, oldest first: about half a second of CPU
+per day of audit at 3 MB a day on a desktop CPU, more on a small VPS. The first output line says which; `--json` has it in
+`computed_from`.
 
 The summary shows each limit's latest use, Value ($/$) (API-equivalent dollars
 at full use of the window per subscription dollar, which needs `billing`),

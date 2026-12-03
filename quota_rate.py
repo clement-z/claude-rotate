@@ -1479,7 +1479,25 @@ def quota_rate_summary(series):
     return summary
 
 
-def read_report(sources, accounts, providers, prices, now, *, billing=None, days=14, min_step=5, stop=None):
-    """The report over the last `days` days, from a scan of the audit and history since then."""
-    cache = build(sources, accounts, providers, prices, now, min_step=min_step, horizon=now - days * DAY, stop=stop)
-    return cache.report(now, days=days, billing=billing, stop=stop)
+def read_report(sources, accounts, providers, prices, now, *, billing=None, days=14, min_step=5, stop=None,
+                cache_path=None):
+    """The report over the last `days` days: from the gateway's cache at `cache_path` when it was
+    computed the same way and covers them, extended in memory with what was written since (the file
+    is left alone); else from a scan of the audit and history files since then."""
+    key = fingerprint(accounts, providers, prices, min_step)
+    cache = load_cache(cache_path, accounts, providers, prices, min_step, key) if cache_path else None
+    saved_at = cache.updated_at if cache is not None else None
+    if cache is not None and cache.covers(now, days):
+        try:
+            cache.extend(sources, now, stop)
+        except CacheStale:
+            cache = None
+    else:
+        cache = None
+    origin = {"cache": cache is not None, "built_at": cache and cache.built_at, "saved_at": saved_at if cache else None}
+    if cache is None:
+        cache = build(sources, accounts, providers, prices, now, min_step=min_step, horizon=now - days * DAY,
+                      stop=stop, key=key)
+    report = cache.report(now, days=days, billing=billing, stop=stop)
+    report["computed_from"] = origin
+    return report

@@ -304,4 +304,39 @@ with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
           result.returncode == 0 and "Plans: max (3 intervals), ultra (3 intervals); cost and tokens per point "
           "in ultra points" in result.stdout)
 
+    # quota-rate --days N reads the gateway's cache when it covers N days.
+    import time as clock
+    saved = state / Q.CACHE_NAME
+    cli_sources = Q.Sources(logs / "audit.jsonl", state / "usage_history.json",
+                            state / "provider_quota_history.json", state / "history")
+    gmail = {"gmail"}
+
+    def stretch_figures(report):
+        return [{k: row[k] for k in ("name", "limit", "intervals", "usd_per_percent", "value_multiple", "plans",
+                                     "tokens_per_percent")} for row in report["series"]]
+
+    scanned = json.loads(admin("--days", "365", "--json").stdout)
+    saved.write_bytes(Q.build(cli_sources, gmail, set(), PRICES, clock.time()).dumps())
+    before = saved.read_bytes(), saved.stat().st_mtime_ns
+    with open(logs / "audit.jsonl", "a") as live:
+        live.write(json.dumps(dict(request(clock.time() - 60, .85, 15, NOW + 6 * DAY), account="gmail")) + "\n")
+    result = admin("--days", "365", "--json")
+    report = json.loads(result.stdout)
+    week = keyed(report["series"])["claude", "gmail", "7d", None]
+    check("quota-rate answers from the gateway's cache when it covers the days, plus the lines written since",
+          result.returncode == 0 and report["computed_from"]["cache"] and week["latest"]["used_percent"] == 85
+          and stretch_figures(report) == stretch_figures(scanned) and not scanned["computed_from"]["cache"])
+    check("the command leaves the gateway's cache file alone",
+          (saved.read_bytes(), saved.stat().st_mtime_ns) == before and "from the gateway's cache" in admin().stdout)
+    saved.write_bytes(Q.build(cli_sources, gmail, set(), PRICES, clock.time(), horizon=clock.time() - 30 * DAY).dumps())
+    short = json.loads(admin("--days", "365", "--json").stdout)
+    check("days the cache does not cover are computed from the audit and history files",
+          not short["computed_from"]["cache"] and stretch_figures(short) == stretch_figures(report)
+          and json.loads(admin("--days", "30", "--json").stdout)["computed_from"]["cache"])
+    check("another step, or a damaged cache, is computed from the files",
+          not json.loads(admin("--min-step", "10", "--json").stdout)["computed_from"]["cache"]
+          and (saved.write_bytes(b"junk") or True)
+          and not json.loads(admin("--json").stdout)["computed_from"]["cache"]
+          and "from a scan of the audit and history files" in admin().stdout)
+
 print(f"all {PASS} checks passed")

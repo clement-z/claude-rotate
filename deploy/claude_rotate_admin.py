@@ -2474,6 +2474,13 @@ def print_quota_rates(report):
     out("")
     print_quota_summary(report["summary"])
     out("")
+    origin = report["computed_from"]
+    if origin["cache"]:
+        out(f"Computed from the gateway's cache (built {fmt_time(origin['built_at'])}, saved "
+            f"{fmt_time(origin['saved_at'])}) and the audit lines written since")
+    else:
+        out("Computed from a scan of the audit and history files: no gateway cache computed with these "
+            "prices, accounts and step covers these days")
     out(f"Audit coverage begins {fmt_time(report['audit']['from'])}")
     if report["audit"]["skipped_lines"]:
         out(f"Skipped {report['audit']['skipped_lines']} unreadable or oversized audit lines")
@@ -2545,7 +2552,8 @@ def cmd_quota_rate(args) -> int:
     sources = rates.Sources(AUDIT_PATH, STATE_DIR / "usage_history.json", STATE_DIR / "provider_quota_history.json",
                             STATE_DIR / "history")
     report = rates.read_report(sources, accounts, providers, pricing.load_prices(cfg.get("prices_per_mtok", {})), now,
-                               billing=(plans, timelines), days=args.days, min_step=args.min_step)
+                               billing=(plans, timelines), days=args.days, min_step=args.min_step,
+                               cache_path=STATE_DIR / rates.CACHE_NAME)
     if args.json:
         out(json.dumps(report, indent=2))
     else:
