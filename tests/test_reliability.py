@@ -1,5 +1,6 @@
 """Bounded analytics/logging and whole-request admission, using dummy fixtures."""
 import asyncio
+import gzip
 import json
 import os
 import subprocess
@@ -31,6 +32,8 @@ class StorageTests(unittest.TestCase):
         R.AUDIT_BACKUPS = 2
 
     def tearDown(self):
+        if (thread := R._AUDIT_JOB['thread']) is not None:
+            thread.join()
         R.AUDIT_PATH = self.old_path
         R._AUDIT_CACHE = self.old_cache
         for k, v in self.old_limits.items():
@@ -68,13 +71,18 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(result['history_limited'])
         self.assertEqual(R._AUDIT_CACHE['offset'], R.AUDIT_PATH.stat().st_size)
 
-    def test_rotating_log_stays_bounded_and_keeps_newest(self):
+    def test_rotation_compresses_and_keeps_every_record(self):
         for i in range(40):
             R.audit(self.row(i, 'x' * 100))
-        files = list(Path(self.temp.name).glob('audit.jsonl*'))
-        self.assertLessEqual(len(files), 3)
-        self.assertTrue(all(p.stat().st_size <= 1024 for p in files))
-        self.assertEqual(json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])['n'], 39)
+        R.start_audit_compression().join()
+        live = R.AUDIT_PATH.read_text().splitlines()
+        packed = sorted(Path(self.temp.name).glob('audit-*.jsonl.gz'))
+        self.assertGreater(len(packed), 3)
+        self.assertEqual([p.name for p in Path(self.temp.name).iterdir() if p.suffix != '.gz'], ['audit.jsonl'])
+        self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in packed))
+        rows = [json.loads(line) for p in packed for line in gzip.decompress(p.read_bytes()).splitlines()]
+        self.assertEqual([r['n'] for r in rows] + [json.loads(line)['n'] for line in live], list(range(40)))
+        self.assertTrue(R.AUDIT_PATH.stat().st_size <= 1024)
 
     def test_rotation_detected_even_with_identical_first_record(self):
         rows = [self.row(i) for i in range(2)]

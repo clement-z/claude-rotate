@@ -45,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import sys
@@ -98,6 +99,7 @@ async def lifespan(app):
     global LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT
     LAST_LOOP_OK, REFRESH_LOOP_DEAD, REFRESH_LOOP_STARTED_AT = None, False, time.time()
     quota_stop = start_quota_rate_worker()
+    start_audit_compression()  # finishes a compression a stop interrupted
     refresh = asyncio.create_task(refresh_loop())
     refresh.add_done_callback(refresh_done)
     tasks = [refresh, asyncio.create_task(providers.maintain_loop(PROVIDERS))]
@@ -289,7 +291,8 @@ IMAGE_LINE_MAX = 8  # image requests that may wait for one of those slots
 AUDIT_CACHE_RECORDS = resource_limit("audit_cache_records", 100_000)
 AUDIT_CACHE_BYTES = resource_limit("audit_cache_bytes", 32 * 1024 * 1024)
 AUDIT_MAX_BYTES = resource_limit("audit_max_bytes", 16 * 1024 * 1024, minimum=4096)
-AUDIT_BACKUPS = resource_limit("audit_backups", 4)
+AUDIT_BACKUPS = resource_limit("audit_backups", 4)  # accepted from older configs: rotated files are now kept
+AUDIT_KEEP_DAYS = resource_limit("audit_keep_days", 0, allow_zero=True)  # 0 keeps every compressed audit file
 
 
 class RequestAdmission:
@@ -737,12 +740,131 @@ def _write_audit(rec: dict) -> None:
     if len(line) > AUDIT_MAX_BYTES:
         raise ValueError("audit_max_bytes is too small for one audit record")
     if AUDIT_PATH.exists() and AUDIT_PATH.stat().st_size + len(line) > AUDIT_MAX_BYTES:
-        for n in range(AUDIT_BACKUPS, 0, -1):
-            source = AUDIT_PATH if n == 1 else Path(f"{AUDIT_PATH}.{n - 1}")
-            if source.exists():
-                source.replace(Path(f"{AUDIT_PATH}.{n}"))
+        target, at = rotated_audit_path(time.time())
+        AUDIT_PATH.replace(target)
+        AUDIT_ROTATED[AUDIT_PATH] = at
+        start_audit_compression()
     with AUDIT_PATH.open("ab") as f:
         f.write(line)
+
+
+# Rotated audit files: audit.jsonl is renamed audit-STAMP.jsonl (STAMP its rotation time in UTC),
+# then a thread compresses it to audit-STAMP.jsonl.gz and removes the plain copy. Nothing is
+# deleted unless audit_keep_days is set. Readers take the .gz when both exist.
+AUDIT_ROTATED: dict = {}  # audit path -> its latest rotation (or None), for the stats cache, once looked up
+AUDIT_ERRORS: deque = deque(maxlen=32)  # (operation, error) from the compression thread
+_AUDIT_JOB = {"thread": None, "again": False}
+_AUDIT_JOB_LOCK = threading.Lock()
+
+
+def rotated_audit_path(at: float) -> tuple:
+    """A free rotation name for time `at` (moved on by microseconds if taken), and its time."""
+    stem, suffix, _ = quota_rate.audit_name(AUDIT_PATH.name)
+    micros = int(at * 1e6)
+    while True:  # distinct, and after any earlier rotation
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(micros // 1_000_000)) + f".{micros % 1_000_000:06d}Z"
+        path = AUDIT_PATH.with_name(f"{stem}-{stamp}{suffix}")
+        if not path.exists() and not path.with_name(path.name + ".gz").exists():
+            return path, micros / 1e6
+        micros += 1
+
+
+def start_audit_compression() -> threading.Thread:
+    """Compress rotated audit files in a thread; one runs at a time and runs again if asked meanwhile."""
+    def run():
+        while True:
+            try:
+                maintain_audit_files(time.time())
+            except Exception as exc:  # the thread must not die silently
+                AUDIT_ERRORS.append(("audit_compress", exc))
+            with _AUDIT_JOB_LOCK:
+                if not _AUDIT_JOB["again"]:
+                    _AUDIT_JOB["thread"] = None
+                    return
+                _AUDIT_JOB["again"] = False
+
+    with _AUDIT_JOB_LOCK:
+        thread = _AUDIT_JOB["thread"]
+        if thread is not None and thread.is_alive():
+            _AUDIT_JOB["again"] = True
+            return thread
+        thread = _AUDIT_JOB["thread"] = threading.Thread(target=run, name="audit-compress", daemon=True)
+        thread.start()
+        return thread
+
+
+def maintain_audit_files(now: float) -> None:
+    """Off the event loop. Numbered copies from older releases get rotation names (from their mtime,
+    oldest first); a leftover temporary file is removed; each plain rotated file is compressed: the
+    .gz is written under a temporary name, synced and renamed into place, then the plain file is
+    removed, so a crash at any point loses nothing and the next start finishes. With audit_keep_days,
+    compressed files rotated before that many days ago are deleted."""
+    directory = AUDIT_PATH.parent
+    stem, suffix, pattern = quota_rate.audit_name(AUDIT_PATH.name)
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:  # no audit record written yet
+        return
+    floor = 0
+    for name, _ in reversed(quota_rate.rotated_audit_files(AUDIT_PATH.name, names)):
+        path = directory / name
+        if name.startswith(AUDIT_PATH.name + "."):  # numbered: oldest is the highest number
+            target, floor = rotated_audit_path(max(path.stat().st_mtime, floor + 1e-6))
+            path.replace(target)
+        else:
+            floor = max(floor, quota_rate.stamp_time(pattern.fullmatch(name)[1]))
+    names = os.listdir(directory)
+    for name in names:
+        if name.startswith(f".{stem}-") and name.endswith(".gz.tmp"):
+            (directory / name).unlink(missing_ok=True)
+    for name in sorted(names):
+        m = pattern.fullmatch(name)
+        if not m or m[2]:
+            continue
+        path, packed = directory / name, directory / (name + ".gz")
+        if packed.exists():  # renamed into place before a crash: the plain copy is redundant
+            path.unlink(missing_ok=True)
+            continue
+        tmp = directory / f".{name}.gz.tmp"
+        try:
+            with path.open("rb") as source, os.fdopen(
+                    os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
+                with gzip.GzipFile(filename=name, mode="wb", fileobj=out, mtime=int(quota_rate.stamp_time(m[1]))) as z:
+                    shutil.copyfileobj(source, z, 1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
+            tmp.replace(packed)
+            providers.fsync_directory(directory)
+            path.unlink()
+            providers.fsync_directory(directory)
+        except OSError as exc:
+            AUDIT_ERRORS.append(("audit_compress", exc))
+            tmp.unlink(missing_ok=True)
+    if AUDIT_KEEP_DAYS:
+        for name in os.listdir(directory):
+            m = pattern.fullmatch(name)
+            if m and m[2] and quota_rate.stamp_time(m[1]) < now - AUDIT_KEEP_DAYS * 86400:
+                try:
+                    (directory / name).unlink()
+                except OSError as exc:
+                    AUDIT_ERRORS.append(("audit_prune", exc))
+
+
+def report_audit_errors() -> None:
+    while AUDIT_ERRORS:
+        storage_error(*AUDIT_ERRORS.popleft())
+
+
+def latest_audit_rotation() -> float | None:
+    if AUDIT_PATH not in AUDIT_ROTATED:
+        try:
+            newest = quota_rate.rotated_audit_files(AUDIT_PATH.name, os.listdir(AUDIT_PATH.parent))
+            name, at = newest[0] if newest else (None, None)
+            AUDIT_ROTATED[AUDIT_PATH] = (at if at is not None or name is None
+                                         else (AUDIT_PATH.parent / name).stat().st_mtime)
+        except OSError:
+            return None
+    return AUDIT_ROTATED[AUDIT_PATH]
 
 
 def account_claims(info: dict) -> dict:
@@ -1475,7 +1597,7 @@ async def refresh_cycle(sweep: asyncio.Task | None) -> asyncio.Task | None:
     now = time.time()
     for step, args in ((record_history, (now,)), (record_runway, (now,)), (flush_state, ()), (save_rollup, ()),
                        (save_quotas, ()), (save_quota_history, (now,)), (save_ratelimit_headers, ()),
-                       (maintain_usage_resets, (now,)), (save_storage_errors, ())):
+                       (maintain_usage_resets, (now,)), (report_audit_errors, ()), (save_storage_errors, ())):
         try:
             step(*args)
         except Exception as exc:
@@ -3458,10 +3580,9 @@ def _tail_audit() -> None:
         cache["sig"] = head
         # After restart, recent rotated files mean the current log is not the
         # whole 24h history. Retained archives remain available for offline use.
-        previous = Path(f"{AUDIT_PATH}.1")
-        if previous.exists():
-            cache["limited_until"] = max(cache["limited_until"],
-                                         previous.stat().st_mtime + 86400)
+        rotated = latest_audit_rotation()
+        if rotated is not None:
+            cache["limited_until"] = max(cache["limited_until"], rotated + 86400)
         if size == cache["offset"]:
             return
         if size - cache["offset"] > AUDIT_CACHE_BYTES:
@@ -3776,9 +3897,15 @@ def load_rollup() -> None:
     ROLLUP.setdefault("providers", {})
     ROLLUP.setdefault("api_keys", {})
     ROLLUP_DIRTY = True
-    for path in [Path(f"{AUDIT_PATH}.{n}") for n in range(AUDIT_BACKUPS, 0, -1)] + [AUDIT_PATH]:
+    try:
+        rotated = quota_rate.rotated_audit_files(AUDIT_PATH.name, os.listdir(AUDIT_PATH.parent))
+    except OSError:
+        rotated = []
+    for path in [AUDIT_PATH.parent / name for name, _ in reversed(rotated)] + [AUDIT_PATH]:
         try:
-            with path.open("rb") as f:
+            if not path.exists() and path != AUDIT_PATH and path.suffix != ".gz":
+                path = path.with_name(path.name + ".gz")  # compressed since the listing
+            with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as f:
                 for line in f:
                     try:
                         rec = json.loads(line)
@@ -3792,8 +3919,10 @@ def load_rollup() -> None:
                                 separate_api_key(rec, rec["ts"][:10])
                         elif not api_keys_only:
                             roll_up(rec, rec["ts"][:10], ledger_only, provider_only=provider_only)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except (OSError, EOFError, zlib.error) as exc:  # the records before the damage are counted once
+            print(f"warning: {path.name} is damaged; the rest of it was skipped ({type(exc).__name__})", file=sys.stderr)
     if not provider_only:
         for prev, cur in zip([None] + HISTORY, HISTORY):
             ledger_sample(prev, cur)

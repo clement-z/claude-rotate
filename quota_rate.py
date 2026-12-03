@@ -1,9 +1,15 @@
 """Read-only quota-rate estimates from gateway audit and quota samples."""
 
+import calendar
 import errno
+import gzip
+import io
 import json
 import os
+import re
 import stat
+import sys
+import zlib
 from array import array
 from bisect import bisect_right
 from collections import defaultdict
@@ -18,8 +24,7 @@ from pricing import api_cost, price_for, token_count
 DAY = 86400
 MONTH_MINUTES = 365.25 / 12 * 24 * 60
 CLAUDE_WINDOW_MINUTES = {"5h": 300, "7d": 10080, "7d_oi": 10080}
-AUDIT_TAIL_BYTES = 32 * 1024 * 1024
-AUDIT_TAIL_BACKUPS = 32
+AUDIT_TAIL_BYTES = 32 * 1024 * 1024  # the scan of `ratelimits`; quota-rate scans by time
 AUDIT_TAIL_LINE_BYTES = 1024 * 1024
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 CLAUDE_PATHS = ("/v1/messages", "/v1/chat/completions")
@@ -476,7 +481,40 @@ def audit_tail(stream, end, size):
         yield pending
 
 
-def audit_log_lines(audit_path, scan, stop=None, *, errors=None):
+def audit_name(audit_name: str):
+    """How rotated copies of an audit file named like audit.jsonl are named: audit-STAMP.jsonl while
+    compression is pending, audit-STAMP.jsonl.gz after, STAMP the rotation time (UTC, microseconds)."""
+    stem, dot, suffix = audit_name.rpartition(".")
+    stem, suffix = (stem, dot + suffix) if stem else (audit_name, "")
+    return stem, suffix, re.compile(re.escape(stem) + r"-(\d{8}T\d{6}\.\d{6})Z" + re.escape(suffix) + r"(\.gz)?")
+
+
+def stamp_time(stamp: str) -> float:
+    return calendar.timegm(datetime.strptime(stamp[:15], "%Y%m%dT%H%M%S").timetuple()) + int(stamp[16:]) / 1e6
+
+
+def rotated_audit_files(audit_name_: str, names) -> list:
+    """Rotated audit files, newest first, as (file name, rotation time or None). A compressed file
+    stands for the plain one with the same stamp: compression renames it into place before removing
+    the plain one, so reading only it never counts a record twice. Numbered copies (audit.jsonl.1,
+    from releases before compression) come last, .1 first; their time is their mtime."""
+    _, _, pattern = audit_name(audit_name_)
+    dated, numbered = {}, []
+    legacy = re.compile(re.escape(audit_name_) + r"\.([1-9]\d{0,5})")
+    for name in names:
+        if m := pattern.fullmatch(name):
+            if m[2] or m[1] not in dated:
+                dated[m[1]] = name
+        elif m := legacy.fullmatch(name):
+            numbered.append((int(m[1]), name))
+    return ([(dated[stamp], stamp_time(stamp)) for stamp in sorted(dated, reverse=True)]
+            + [(name, None) for _, name in sorted(numbered)])
+
+
+def audit_log_lines(audit_path, scan, stop=None, *, errors=None, since=None, max_bytes=None):
+    """Lines of the live audit file and then the rotated ones, newest first. Stops before a rotated
+    file that ended before `since`, and once `max_bytes` of uncompressed data was read. A compressed
+    file is read into memory whole; a damaged one is skipped with a warning."""
     scan.update(limited=False, skipped_lines=0)
     try:
         directory = os.open(audit_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -487,35 +525,56 @@ def audit_log_lines(audit_path, scan, stop=None, *, errors=None):
             raise
         errors.append(f"{audit_path.name} directory could not be read")
         return
-    remaining = AUDIT_TAIL_BYTES
+    remaining = max_bytes
     seen_files = set()
+    name = audit_path.name
     try:
-        for n in range(AUDIT_TAIL_BACKUPS + 1):
+        files = [(audit_path.name, None)] + rotated_audit_files(audit_path.name, os.listdir(directory))
+        for i, (name, ended) in enumerate(files):
             check_stop(stop)
-            name = f"{audit_path.name}.{n}" if n else audit_path.name
+            if since is not None and ended is not None and ended < since:
+                break
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             except OSError as exc:
-                if exc.errno in (errno.ENOENT, errno.ELOOP):
-                    continue
-                raise
+                if exc.errno not in (errno.ENOENT, errno.ELOOP):
+                    raise
+                if exc.errno == errno.ENOENT and ended is not None and not name.endswith(".gz"):
+                    files.insert(i + 1, (name + ".gz", ended))  # compressed since the listing
+                continue
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 inode = info.st_dev, info.st_ino
                 if not stat.S_ISREG(info.st_mode) or inode in seen_files:
                     continue
                 seen_files.add(inode)
-                size = min(info.st_size, remaining)
-                for line in audit_tail(stream, info.st_size, size):
+                if i and ended is None and since is not None and info.st_mtime < since:
+                    break  # a numbered copy last written before `since`
+                if name.endswith(".gz"):
+                    try:
+                        data = gzip.GzipFile(fileobj=stream).read()
+                    except (OSError, EOFError, zlib.error) as exc:
+                        warning = f"{name} is damaged and was skipped ({type(exc).__name__})"
+                        if errors is None:
+                            print(f"warning: {warning}", file=sys.stderr)
+                        else:
+                            errors.append(warning)
+                        continue
+                    stream, end = io.BytesIO(data), len(data)
+                else:
+                    end = info.st_size
+                size = end if remaining is None else min(end, remaining)
+                for line in audit_tail(stream, end, size):
                     check_stop(stop)
                     if line is None:
                         scan["skipped_lines"] += 1
                     elif line:
                         yield line
-                remaining -= size
-                if not remaining:
-                    scan["limited"] = True
-                    break
+                if remaining is not None:
+                    remaining -= size
+                    if not remaining:
+                        scan["limited"] = True
+                        break
     except OSError:
         if errors is None:
             raise
@@ -546,8 +605,8 @@ def quota_history_file(path, default, warnings):
     return default
 
 
-def quota_audit_records(audit_path, scan, stop=None, *, errors=None):
-    for line in audit_log_lines(audit_path, scan, stop, errors=errors):
+def quota_audit_records(audit_path, scan, stop=None, *, errors=None, since=None):
+    for line in audit_log_lines(audit_path, scan, stop, errors=errors, since=since):
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
@@ -628,7 +687,8 @@ def read_report(audit_path, history_path, provider_history_path, accounts, provi
     if provider_history and provider_history.get("version") != 1:
         openai_errors.append("provider_quota_history.json has an unsupported version")
         provider_history = {}
-    series, earliest = analyse(quota_audit_records(audit_path, scan, stop, errors=audit_errors), history, provider_history,
+    records = quota_audit_records(audit_path, scan, stop, errors=audit_errors, since=now - days * DAY)
+    series, earliest = analyse(records, history, provider_history,
                                accounts, providers, now - days * DAY, now, min_step, prices, stop)
     add_subscription_values(series, monthly_prices or {})
     source_errors = {source: errors for source, errors in (("claude", claude_errors), ("openai", openai_errors),

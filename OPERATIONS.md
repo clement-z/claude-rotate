@@ -83,7 +83,8 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
 | `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
 | `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 256 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
-| `audit_max_bytes`, `audit_backups` | 16 MiB, 4 | Audit log rotation; `audit_max_bytes` is at least 4096. |
+| `audit_max_bytes` | 16 MiB | Audit log rotation size, at least 4096. Rotated files are compressed and kept; see [Audit log](#audit-log-and-rate-limit-headers). `audit_backups` from older releases is accepted and ignored. |
+| `audit_keep_days` | 0 (keep all) | Deletes compressed audit files rotated more than this many days ago. |
 | `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
 
 Each limit from `max_request_bytes` to `audit_cache_bytes`, and `refresh_idle_s`,
@@ -92,7 +93,7 @@ with a `CLAUDE_ROTATE_` prefix, for example `CLAUDE_ROTATE_MAX_REQUEST_BYTES`,
 `CLAUDE_ROTATE_MAX_RESPONSE_BYTES`, `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS`,
 `CLAUDE_ROTATE_MAX_IMAGE_REQUEST_BYTES`, `CLAUDE_ROTATE_MAX_IMAGE_BYTES_IN_FLIGHT`,
 `CLAUDE_ROTATE_MAX_CONCURRENT_IMAGES`, `CLAUDE_ROTATE_AUDIT_MAX_BYTES`,
-`CLAUDE_ROTATE_AUDIT_BACKUPS`, `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
+`CLAUDE_ROTATE_AUDIT_KEEP_DAYS`, `CLAUDE_ROTATE_AUDIT_BACKUPS` (ignored), `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
 `CLAUDE_ROTATE_AUDIT_CACHE_BYTES` and `CLAUDE_ROTATE_REFRESH_IDLE_S`. The
 Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults)).
 `CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
@@ -854,8 +855,9 @@ charges are not covered.
 
 `claude-rotate-admin quota-rate [--days N] [--min-step POINTS] [--json]`
 estimates the API-equivalent dollars and tokens behind one quota percentage
-point, per limit. It scans the newest 32 MiB of audit logs and the last N days
-of weekly and OpenAI history; defaults are 14 days and a 5-point step. `--days`
+point, per limit. It scans the audit logs back to N days ago (the live file and
+each rotated file that ends after then) and the last N days of weekly and OpenAI
+history; defaults are 14 days and a 5-point step. `--days`
 accepts 1 to 365, but the gateway keeps 31 days of history, so more reads nothing
 older. `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
 past 14 days); intervals that start before the oldest scanned audit record have
@@ -883,7 +885,23 @@ carry no token counts.
 
 The audit log (`audit.jsonl`) has one JSON record per request, including
 non-message answers. It rotates by size ([limits](#configuration)), analytics read
-it incrementally, and the panel warns when totals are partial. Fields of note:
+it incrementally, and the panel warns when totals are partial.
+
+A full `audit.jsonl` is renamed `audit-STAMP.jsonl`, STAMP its rotation time in
+UTC to the microsecond (`audit-20261203T040000.123456Z.jsonl`), so names sort in
+time order. A thread then compresses it to `audit-STAMP.jsonl.gz` (`0600`): it
+writes a temporary `.audit-STAMP.jsonl.gz.tmp`, syncs it, renames it into place
+and only then removes the plain file. Readers take the `.gz` when both exist, so
+a crash at any point loses nothing and counts nothing twice; the next start
+finishes the job, and also renames the `audit.jsonl.N` copies of earlier
+releases (from their modification times, order kept) and compresses them. A
+failed compression keeps the plain file and shows `audit_compress` in
+`storage_errors`. Nothing is deleted unless `audit_keep_days` is set, which
+removes compressed files rotated before then. An 8 MiB file of typical records
+(about 490 bytes each) compresses to about 0.9 MiB; at 3 MB a day that is about
+120 MB a year. A damaged `.gz` is skipped with a warning by every reader: the
+`quota-rate` scan, `ratelimits` (which scans the newest 32 MiB, uncompressed)
+and the rebuild of `device_usage.json`. Fields of note:
 
 - `rate_limits`: upstream 429s, retried ones included, with arrival time,
   account, verdict, `Retry-After`, rate-limit headers and error type; the first
@@ -921,7 +939,10 @@ the audit logs, losing all-time totals, billing-period use and the paid API
 ledger older than the oldest log. `usage_history.json`, `provider_quotas.json` and
 `provider_quota_history.json` only feed charts and meters. `history/`, the
 [history archive](#history-archive), holds the chart's history older than 31
-days and is not rebuildable: copy it if you want to keep that history.
+days and is not rebuildable: copy it if you want to keep that history. The
+same goes for the compressed audit files in `/var/log/claude-rotate`
+(`audit-*.jsonl.gz`): they hold every request since the install and rebuild
+`device_usage.json`.
 
 ## Troubleshooting
 

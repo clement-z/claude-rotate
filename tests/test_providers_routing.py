@@ -354,6 +354,8 @@ async def quota_rate_worker(c):
         "account": "acct", "path": "/v1/messages", "method": "POST", "model": "claude-opus-5",
         "util": {"7d": used}, "usage": {"output_tokens": 200_000},
     }) + "\n" for age, used in ((60, .1), (30, .2))))
+    for n in (1, 2):  # rotations the reader lists; opening .1 fails below
+        audit_path.with_name(f"{audit_path.name}.{n}").write_text("")
     bad_history = tmp / "unreadable-provider-history.json"
     bad_history.write_text("{broken")
     weekly_history = tmp / "quota-rate-weekly.json"

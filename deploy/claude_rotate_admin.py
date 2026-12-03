@@ -2313,7 +2313,7 @@ def recent_rate_limits(count):
         return attempts, False, 0
     scan = {}
     _, rates = quota_rate_modules()
-    for line in rates.audit_log_lines(AUDIT_PATH, scan):
+    for line in rates.audit_log_lines(AUDIT_PATH, scan, max_bytes=rates.AUDIT_TAIL_BYTES):
         if b'"rate_limits"' not in line:
             continue
         try:
