@@ -887,7 +887,8 @@ to price and are skipped.
 
 The gateway keeps the stretches in `quota_rate_cache.json.gz` in the state
 directory (`0600`) and reads each audit line once. Its worker thread runs 2
-seconds after start (after the service reports ready), then every 10 minutes: it reads only the audit lines and
+seconds after start, once a rebuild of `device_usage.json` (which reads the same
+files) has finished, then every 10 minutes: it reads only the audit lines and
 history samples written since the last run, folds those over 2 hours old into
 the stretches and reports 14 days to the panel. It saves the file after a build
 and then hourly, so a restart reads at most an hour of audit again. The last 2 hours
@@ -898,8 +899,10 @@ cache from the audit files and history of the last 366 days, as does the first
 run after a change of the effective price table (`prices_per_mtok` or the
 built-in one), of the accounts or OpenAI providers, or of `PARSER_VERSION` in
 `quota_rate.py`, which a release bumps when it changes what is read, folded or
-stored; the panel shows Computing…
-until it is done. A damaged or partly written cache file, a rotated audit file
+stored. A build first reads the last 15 days and reports them, so the panel
+leaves Computing… within seconds, then right away builds the whole cache. The
+worker rests about as long as it reads (15 ms at a time), so a build takes about
+twice its CPU time and the event loop keeps the GIL half of it. A damaged or partly written cache file, a rotated audit file
 gone from among the ones read, or a live audit file replaced without a rotation
 also rebuilds it. Rotated files removed from the old end (`audit_keep_days`)
 keep the stretches read from them, but a later rebuild cannot recover those, so

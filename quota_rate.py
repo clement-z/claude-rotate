@@ -1297,17 +1297,31 @@ def load_cache(path, accounts, providers, prices, min_step=5, key=None):
     return QuotaCache.loads(data, accounts, providers, prices, min_step, key)
 
 
-def refresh(cache, sources, accounts, providers, prices, now, *, min_step=5, stop=None):
+def refresh(cache, sources, accounts, providers, prices, now, *, min_step=5, stop=None, pace=None):
     """(cache, rebuilt): `cache` extended with what was written since, or a new one built from the
     archive when there is none, it was computed differently or the audit files do not continue it."""
     key = fingerprint(accounts, providers, prices, min_step)
     if cache is not None and cache.fingerprint == key:
         try:
-            cache.extend(sources, now, stop)
+            cache.extend(sources, now, stop, pace=pace)
             return cache, False
         except CacheStale:
             pass
-    return build(sources, accounts, providers, prices, now, min_step=min_step, stop=stop, key=key), True
+    return build(sources, accounts, providers, prices, now, min_step=min_step, stop=stop, key=key, pace=pace), True
+
+
+def pacer(stop, work=.015):
+    """A `pace` callback for update(): after each `work` seconds, rest about as long, on `stop` so a
+    shutdown does not wait. A build in the gateway's worker thread then holds the GIL about half the
+    time instead of all of it."""
+    began = [time.perf_counter()]
+
+    def pace():
+        spent = time.perf_counter() - began[0]
+        if spent >= work:
+            stop.wait(min(spent, .5))
+            began[0] = time.perf_counter()
+    return pace
 
 
 # ---------------------------------------------------------------- valuation

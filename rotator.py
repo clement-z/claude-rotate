@@ -3503,23 +3503,46 @@ QUOTA_RATE_REPORT = QUOTA_RATE_PENDING
 QUOTA_CACHE_PATH = STATE_PATH.with_name(quota_rate.CACHE_NAME)
 QUOTA_CACHE = None  # (sources, quota_rate.QuotaCache, saved at), used by the quota-rate worker thread only
 QUOTA_CACHE_SAVE_S = 3600  # a restart then reads at most an hour of audit again
+QUOTA_QUICK = None  # (sources, cache of the last 15 days) while the whole cache is still to be built
+QUOTA_QUICK_DAYS = 15
 
 
 def compute_quota_rate(stop):
-    """The panel's quota-rate report. The stretch cache is loaded from QUOTA_CACHE_PATH on the first run
-    (built from the audit and history archives when it is missing or out of date), extended with what
-    was written since, saved after a build and then hourly, and reported over 14 days."""
-    global QUOTA_CACHE
+    """The panel's quota-rate report. The stretch cache is loaded from QUOTA_CACHE_PATH on the first run,
+    extended with what was written since, saved after a build and then hourly, and reported over 14
+    days. When it is missing or out of date, a run builds the last 15 days and reports them, and the
+    next run, started at once, builds the whole cache. Reading is paced (rests about as long as it
+    works) so a build of months of audit leaves the event loop the GIL half the time."""
+    global QUOTA_CACHE, QUOTA_QUICK
     accounts = {account["name"] for account in CFG["accounts"]}
     provider_names = set(quota_histories())
     now = time.time()
     sources = quota_rate.Sources(AUDIT_PATH, HISTORY_PATH, QUOTA_HISTORY_PATH, ARCHIVE_DIR)
     known, cache, saved_at = QUOTA_CACHE or (None, None, None)
     QUOTA_CACHE = None  # until this update completes: one stopped part way is not reused
+    pace = quota_rate.pacer(stop)
+    key = quota_rate.fingerprint(accounts, provider_names, PRICES)
     if cache is None or known != sources:
-        cache = quota_rate.load_cache(QUOTA_CACHE_PATH, accounts, provider_names, PRICES)
+        cache = quota_rate.load_cache(QUOTA_CACHE_PATH, accounts, provider_names, PRICES, key=key)
         saved_at = cache and cache.updated_at
-    cache, rebuilt = quota_rate.refresh(cache, sources, accounts, provider_names, PRICES, now, stop=stop)
+    rebuilt = False
+    if cache is not None and cache.fingerprint == key:
+        try:
+            cache.extend(sources, now, stop, pace=pace)
+        except quota_rate.CacheStale:
+            cache = None
+    else:
+        cache = None
+    quick = QUOTA_QUICK
+    QUOTA_QUICK = None
+    if cache is None and (quick is None or quick[0] != sources or quick[1].fingerprint != key):
+        cache = quota_rate.build(sources, accounts, provider_names, PRICES, now, horizon=now - QUOTA_QUICK_DAYS * 86400,
+                                 stop=stop, key=key, pace=pace)
+        QUOTA_QUICK = sources, cache
+        return quota_rate_payload(cache, now, stop) + (None,)
+    if cache is None:
+        cache = quota_rate.build(sources, accounts, provider_names, PRICES, now, stop=stop, key=key, pace=pace)
+        rebuilt = True
     write_error = None
     if not cache.incomplete and (rebuilt or saved_at is None or not now - QUOTA_CACHE_SAVE_S < saved_at <= now):
         try:
@@ -3529,6 +3552,11 @@ def compute_quota_rate(stop):
             write_error = exc
     if not cache.incomplete:  # one built without the audit is reported, then built again next run
         QUOTA_CACHE = sources, cache, saved_at
+    return quota_rate_payload(cache, now, stop) + (write_error,)
+
+
+def quota_rate_payload(cache, now, stop):
+    """(the panel's JSON, source errors) for a 14-day report of `cache`."""
     plans, timelines, _ = pricing.load_billing(CFG.get("plans"), CFG["accounts"], providers=CFG.get("providers"))
     report = cache.report(now, billing=(plans, timelines), stop=stop)
     fits = [dict(row["fable_fit"], account=row["name"]) for row in report["series"]
@@ -3536,7 +3564,7 @@ def compute_quota_rate(stop):
     source_errors = report["source_errors"]
     payload = {"status": "ready", "computed_at": time.time(), "summary": report["summary"],
                "fits": fits, "source_errors": source_errors}
-    return json.dumps(payload, allow_nan=False).encode(), source_errors, write_error
+    return json.dumps(payload, allow_nan=False).encode(), source_errors
 
 
 def finish_quota_rate(stop, result, error):
@@ -3560,6 +3588,8 @@ def finish_quota_rate(stop, result, error):
 
 def quota_rate_worker(loop, stop, start_delay, interval):
     stop.wait(start_delay)
+    while not stop.is_set() and not ROLLUP_IDLE.wait(1):
+        pass  # a rollup rebuild reads the same audit files: one long read at a time
     while not stop.is_set():
         result = error = None
         try:
@@ -3576,7 +3606,7 @@ def quota_rate_worker(loop, stop, start_delay, interval):
             if stop.is_set():
                 return
             raise
-        stop.wait(interval)
+        stop.wait(1 if QUOTA_QUICK is not None else interval)  # after the 15-day report, the whole build
 
 
 def start_quota_rate_worker(start_delay=2, interval=600):
@@ -4077,6 +4107,10 @@ def apply_rollup_batch(batch: list, flags: tuple) -> None:
                       f"({type(exc).__name__}); later ones are only counted", file=sys.stderr)
 
 
+ROLLUP_IDLE = threading.Event()  # clear while a rollup rebuild runs; the quota-rate worker waits for it
+ROLLUP_IDLE.set()
+
+
 def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
     """Run a planned rebuild in a thread; the records are added on the event loop, a batch at a
     time, so live requests and the rebuild never touch the totals at once."""
@@ -4084,6 +4118,7 @@ def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
     stop, plan, ROLLUP_REBUILD = threading.Event(), ROLLUP_REBUILD, None
     if plan is None:
         return stop
+    ROLLUP_IDLE.clear()
 
     async def add(batch, flags):
         started = time.perf_counter()
@@ -4102,6 +4137,8 @@ def start_rollup_rebuild(loop: asyncio.AbstractEventLoop) -> threading.Event:
         except Exception as exc:  # loop closed at shutdown, or a bug: the next start rebuilds again
             print(f"warning: rebuilding {USAGE_PATH.name} stopped ({type(exc).__name__})", file=sys.stderr)
             return
+        finally:
+            ROLLUP_IDLE.set()
         if not stop.is_set():
             loop.call_soon_threadsafe(finish)
 

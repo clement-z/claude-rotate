@@ -365,16 +365,23 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
     path = gateway.state / Q.CACHE_NAME
     gateway_patch = dict(AUDIT_PATH=gateway.audit, HISTORY_PATH=gateway.state / "usage_history.json",
                          QUOTA_HISTORY_PATH=gateway.state / "provider_quota_history.json",
-                         ARCHIVE_DIR=gateway.archive, QUOTA_CACHE_PATH=path, QUOTA_CACHE=None)
+                         ARCHIVE_DIR=gateway.archive, QUOTA_CACHE_PATH=path, QUOTA_CACHE=None, QUOTA_QUICK=None)
     clock = [NOW - DAY]
     with patch.multiple(R, **gateway_patch), patch.object(R, "quota_histories", lambda: {"work": None}), \
             patch.object(R.time, "time", lambda: clock[0]):
         gateway.at(clock[0])
         payload, errors, write_error = R.compute_quota_rate(stop)
+        quick = R.QUOTA_QUICK
+        check("without a cache the worker first builds the last 15 days, reports them and keeps nothing",
+              json.loads(payload)["status"] == "ready" and json.loads(payload)["summary"]
+              and quick is not None and quick[1].horizon == clock[0] - 15 * DAY
+              and R.QUOTA_CACHE is None and not path.exists())
+        payload, errors, write_error = R.compute_quota_rate(stop)
         first = R.QUOTA_CACHE[1]
-        check("the worker builds the cache once and saves it owner-only",
+        check("the next run builds the whole cache once and saves it owner-only",
               write_error is None and path.exists() and stat.S_IMODE(path.stat().st_mode) == 0o600
-              and json.loads(payload)["status"] == "ready" and first.built_at == clock[0])
+              and json.loads(payload)["status"] == "ready" and first.built_at == clock[0]
+              and first.horizon == clock[0] - Q.HORIZON_DAYS * DAY and R.QUOTA_QUICK is None)
         saved = path.read_bytes()
         clock[0] += 600
         gateway.at(clock[0])
@@ -403,6 +410,7 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         clock[0] += 600
         gateway.at(clock[0])
         R.compute_quota_rate(stop)
+        R.compute_quota_rate(stop)
         check("a damaged cache file is rebuilt from the archive", R.QUOTA_CACHE[1].built_at == clock[0])
         R.QUOTA_CACHE = None
         path.unlink()
@@ -422,6 +430,68 @@ with tempfile.TemporaryDirectory(prefix="quota-cache-test-") as scratch:
         except Q.ScanStopped:
             stopped = True
         check("a stopped update leaves no half-updated cache behind", stopped and R.QUOTA_CACHE is None)
+
+# The gateway's build is paced and waits for the rollup rebuild (M2).
+class Waits:
+    def __init__(self):
+        self.waits = []
+
+    def is_set(self):
+        return False
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        return False
+
+
+with tempfile.TemporaryDirectory(prefix="quota-pace-test-") as scratch:
+    import time as clock_module
+    install = S.Install(Path(scratch), *S.generate(NOW - DAY, NOW - 600, per_day=1500, seed=25), rotate_every=500)
+    install.at(NOW)
+    waits = Waits()
+    began = clock_module.process_time()
+    paced = Q.build(sources(install), ACCOUNTS, PROVIDERS, PRICES, NOW, pace=Q.pacer(waits, work=.01))
+    worked = clock_module.process_time() - began
+    check("a paced build rests about as long as it works, in steps of about the work slice",
+          len(waits.waits) > 5 and all(.01 <= w < .5 for w in waits.waits) and sum(waits.waits) > worked / 3
+          and paced.report(NOW) == build(install, NOW, 1).report(NOW))
+
+    calls, stop = [], threading.Event()
+    with patch.object(R, "compute_quota_rate", lambda s: calls.append(clock_module.monotonic()) or (b"{}", {}, None)), \
+            patch.object(R, "finish_quota_rate", lambda *a: None):
+        R.ROLLUP_IDLE.clear()
+        loop = __import__("asyncio").new_event_loop()
+        threading.Thread(target=R.quota_rate_worker, args=(loop, stop, 0, 3600), daemon=True).start()
+        clock_module.sleep(.3)
+        before = len(calls)
+        R.ROLLUP_IDLE.set()
+        for _ in range(50):
+            if calls:
+                break
+            clock_module.sleep(.05)
+        stop.set()
+        loop.close()
+    check("the quota worker waits for the rollup rebuild before its first run", before == 0 and len(calls) == 1)
+
+    calls, stop = [], threading.Event()
+
+    def quick_then_full(_):
+        calls.append(len(calls))
+        R.QUOTA_QUICK = ("quick", None) if len(calls) == 1 else None
+        return b"{}", {}, None
+
+    with patch.object(R, "compute_quota_rate", quick_then_full), patch.object(R, "finish_quota_rate", lambda *a: None), \
+            patch.object(R, "QUOTA_QUICK", None):
+        loop = __import__("asyncio").new_event_loop()
+        threading.Thread(target=R.quota_rate_worker, args=(loop, stop, 0, 3600), daemon=True).start()
+        for _ in range(60):
+            if len(calls) >= 2:
+                break
+            clock_module.sleep(.05)
+        stop.set()
+        loop.close()
+    check("after the 15-day report the worker starts the whole build at once, not 10 minutes later",
+          len(calls) == 2)
 
 # A plan change inside the window: gmail on Max, then Ultra (weight 2, $200) from 2026-09-20.
 with tempfile.TemporaryDirectory(prefix="quota-plan-test-") as scratch:
