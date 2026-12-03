@@ -5260,16 +5260,6 @@ LARGE_PARSE = asyncio.Semaphore(1)
 IMAGE_LINE = ImageLine()
 
 
-def request_model(request: Request, body: bytes) -> str | None:
-    if body and request.method == "POST":
-        try:
-            model = json.loads(body).get("model")
-            return model if isinstance(model, str) else None
-        except (ValueError, RecursionError, AttributeError):
-            pass
-    return None
-
-
 class JsonShape:
     """Stands for a parsed value that is never read, so a parse keeps no copy of it."""
 
@@ -5285,7 +5275,28 @@ JSON_OBJECT, JSON_ARRAY, JSON_NUMBER = JsonShape("object"), JsonShape("array"), 
 # digit limit.
 REQUEST_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
                                 parse_float=lambda _: JSON_NUMBER, parse_constant=invalid_json_constant)
+# NaN and Infinity too, as json.loads takes them: request_model only reads the model.
+LENIENT_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
+                                parse_float=lambda _: JSON_NUMBER, parse_constant=lambda _: JSON_NUMBER)
 JSON_SPACE = json.decoder.WHITESPACE.match
+
+
+def request_model(request: Request, body: bytes) -> str | None:
+    """The top-level `model` string of a JSON POST body, as json.loads(body)["model"]
+    reads it (the last copy of a duplicated key), else None. Each top-level value is
+    decoded and dropped in turn, so a large body never becomes a tree of Python
+    objects: the peak is the decoded text plus the largest value."""
+    if not body or request.method != "POST":
+        return None
+    try:
+        text = body.decode(json.detect_encoding(body), "surrogatepass")
+        members, end = json_members(text, JSON_SPACE(text, 0).end(), LENIENT_JSON)
+        if JSON_SPACE(text, end).end() != len(text):
+            return None
+    except (ValueError, RecursionError):
+        return None
+    model = next((shape for key, shape, _, _ in reversed(members) if key == "model"), None)
+    return model if isinstance(model, str) else None
 
 
 def json_shape(key: str, value):
@@ -5295,7 +5306,7 @@ def json_shape(key: str, value):
     return JSON_ARRAY if isinstance(value, list) else None
 
 
-def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]], int]:
+def json_members(text: str, idx: int, decoder=REQUEST_JSON) -> tuple[list[tuple[str, object, int, int]], int]:
     """Members of the JSON object starting at text[idx] as (key, shape, start, end) in
     document order, so a value can be replaced without re-encoding the rest, and the
     index after the object."""
@@ -5312,7 +5323,7 @@ def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]
         if text[idx:idx + 1] != ":":
             raise ValueError("expected ':' in a JSON object")
         start = JSON_SPACE(text, idx + 1).end()
-        value, end = REQUEST_JSON.raw_decode(text, start)
+        value, end = decoder.raw_decode(text, start)
         members.append((key, json_shape(key, value), start, end))
         del value
         idx = JSON_SPACE(text, end).end()
