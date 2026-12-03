@@ -233,11 +233,18 @@ def test_live():
 
 def test_quota_rate():
     records = [json.loads(line) for line in R.AUDIT_PATH.read_text().splitlines()]
-    _, traffic, _, _ = quota_rate.collect_audit(records, {"sub"}, {"openai"}, now - 30 * 86400, time.time() + 1,
-                                                R.PRICES)
-    counts = {key: len(value) for key, value in traffic.items()}
+    cache = quota_rate.QuotaCache({"sub"}, {"openai"}, R.PRICES, 5, "", 0)
+    cache.now = time.time() + 1
+    counts, push = {}, cache.push
+    def counting_push(at, rank, kind, key, payload):
+        if kind == "r":
+            counts[key] = counts.get(key, 0) + 1
+        return push(at, rank, kind, key, payload)
+    cache.push = counting_push
+    for record in records:
+        cache.ingest_audit(record)
     check("quota-rate traffic holds the plan requests only", counts == {("claude", "sub"): 3,
-                                                                        ("openai", "openai", "codex"): 2}, counts)
+                                                                        ("openai", "openai"): 2}, counts)
 
 
 if __name__ == "__main__":
