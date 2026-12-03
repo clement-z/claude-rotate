@@ -15,6 +15,16 @@ active; otherwise `NOT live` and exit code 2 ([exit codes](deploy/README.md#inst
 can share one restart. Names are 1-64 ASCII letters, digits, `_` or `-`, starting
 with a letter or digit.
 
+The device and API key commands (`add-user`, `remove-user`, `grant`, `revoke`,
+`pin-device`, `unpin-device`, `add-api-key`, `remove-api-key`, `pin-api-key-set`,
+`unpin-api-key-set`) change `access.json` and `api-keys/` in the state directory,
+not `config.json`. With the service running and a panel PIN code set, they ask
+for the [panel PIN code](#panel-pin-code) and go through the gateway, which applies
+the change at once, without a restart, and they print `gateway updated: ... is
+live`; `--no-restart` changes nothing there. Otherwise they write the files as the
+service user and restart as above. On a host not yet migrated they run
+`migrate-access` first.
+
 | Command | What it does |
 | --- | --- |
 | `status [--json]` | Service, accounts with quota readings, devices with effective pins, providers, runway, pending usage resets, storage errors, last startup error. Live when the service answers, from saved state otherwise. |
@@ -36,6 +46,7 @@ with a letter or digit.
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
+| `migrate-access` | Move `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory. The previous `config.json` and the moved key files stay in `/etc/claude-rotate/pre-access-TIME/`; `config.json` changes only after the new files read back equal. Run by `install.sh`; a second run does nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -52,9 +63,9 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `bind`, `port` | `127.0.0.1`, `8484` | Listener. Keep loopback behind Tailscale Serve. |
 | `public_url` | none | Base URL printed by `add-user`; set with `set-url`. |
 | `accounts[]` | required | `{name, token_file}` per subscription, plus optional `priority` (lower is preferred, default 100), `disabled` (`true` benches it), `billing` (plan timeline, see [Billing](#billing)) and `weight` (weekly quota relative to Max for accounts without `billing`, default 1). |
-| `devices{}` | required | `name: "device key"` for Claude access only, or `name: {key, providers, account_pin, api_key_pins}`. `providers` lists grants, `anthropic` being the Claude accounts; it may be omitted only when `account_pin` is set. |
+| `devices{}` | required | `name: "device key"` for Claude access only, or `name: {key, providers, account_pin, api_key_pins}`. `providers` lists grants, `anthropic` being the Claude accounts; it may be omitted only when `account_pin` is set. Once migrated it lives in `access.json` in the state directory, same form; see [Devices](#devices). |
 | `providers{}` | `{}` | [Other providers](#other-providers) and [ChatGPT and Codex](#chatgpt-and-codex). |
-| `api_key_sets{}` | `{}` | [API key sets](#api-key-sets); written by the admin. |
+| `api_key_sets{}` | `{}` | [API key sets](#api-key-sets); written by the admin. In `access.json` once migrated. |
 | `strategy` | `consume-first` | Or `least-used`. See [Routing](#routing). |
 | `switch_threshold` | `0.8` | 5h utilization that triggers a switch. |
 | `switch_threshold_7d` | `0.98` | Threshold for the 7d and Fable 7d claims. |
@@ -118,10 +129,20 @@ A device key is what the device sends as `CLAUDE_CODE_OAUTH_TOKEN` (or as the
 bearer token on a provider path). A key in string form reaches the Claude
 accounts only. The object form lists its grants; a request to a provider not
 granted gets 403. Use `add-user NAME --providers anthropic,openai` for a new key,
-or `grant`/`revoke` to change an existing one. Revoking is `remove-user` and a
-restart, which drops every device's open connections. Empty, duplicate and
-placeholder keys fail startup. Name devices `<user>-<machine>` and the per-device
-tables read as per-person tables.
+or `grant`/`revoke` to change an existing one. Revoking is `remove-user`, or
+**Revoke** in the panel. Empty, duplicate and placeholder keys fail startup. Name
+devices `<user>-<machine>` and the per-device tables read as per-person tables.
+
+Devices, their grants and pins, and the [API key sets](#api-key-sets) live in
+`/var/lib/claude-rotate/access.json` (`{"version": 1, "devices": {...},
+"api_key_sets": {...}}`, the config's form) and their secrets in
+`/var/lib/claude-rotate/api-keys/`, owned by the service user with mode `0600`.
+`install.sh` moves them there once with `migrate-access`. The gateway reads
+`access.json` when it exists and ignores, with a startup warning, any `devices` or
+`api_key_sets` left in `config.json`; without it, it reads `config.json`, and its
+first live change writes `access.json` from what it runs on. A change from the
+panel or through the gateway applies to the next request: a new key works, a
+revoked key gets 401, and open connections stay up.
 
 ## Routing
 
@@ -198,11 +219,13 @@ precedence over both.
 - `fallback` uses the account while it has quota for the requested family and
   falls back to automatic routing otherwise, returning when it is eligible again.
 
-Set pins with `pin-device`/`unpin-device`. A pin needs the `anthropic` grant;
-revoking that grant clears the pin. Clear or reassign pins before removing their
-account. An Anthropic account pin and an Anthropic API key pin are mutually
-exclusive. The panel's device **Edit** sets a pin until restart, **Auto until
-restart** overrides a config pin, and **Use config** removes the override.
+Set pins with `pin-device`/`unpin-device` or the saved account pin in the
+panel's device **Access**; the entry above is in `access.json` once migrated. A
+pin needs the `anthropic` grant; revoking that grant clears the pin. Clear or
+reassign pins before removing their account. An Anthropic account pin and an
+Anthropic API key pin are mutually exclusive. The panel's device **Edit** sets a
+pin until restart, **Auto until restart** overrides a saved pin, and **Use
+config** removes the override.
 
 ## The panel
 
@@ -282,6 +305,16 @@ the address bar and polls with headers, so a reload needs the original link.
   over 100% means every account would have run out.
 - Devices: every device, and removed ones with history, with last seen, last
   model, pin, usage over 24 h, 7 d, 30 d and all time, and a 30-day cost trend.
+  **Add device** mints a key for the chosen providers and shows the key, the
+  `export` lines and the panel link once. Per device, **Access** edits its
+  providers, saved account pin and API key set pins, and **Revoke** removes its
+  key after a confirmation.
+- API keys: each set with its provider, upstream and keys in order, with
+  **Remove**; a form adds a key (set, provider and upstream for a new set, name,
+  secret, order). A secret is never shown; the field is cleared once sent.
+- Gateway: **Restart gateway**, after a confirmation. The gateway answers, shuts
+  down cleanly (state saved) and systemd starts it again about 10 seconds later;
+  the panel waits until it answers. Without systemd, the gateway stays stopped.
 - By model, by account (24 h), by API key and API key use by device (24 h), and
   recent switches.
 - Usage resets, the last card.
@@ -310,8 +343,29 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 Every panel write needs the panel PIN code: `POST /rotate/switch` (`{"account":
 NAME}` or `{"auto": true}`), `POST /rotate/device-pin` (`{"device", "account_pin":
 {"account", "mode"}}`, `"account_pin": null` for auto until restart, or
-`"use_config": true`) and the three [usage reset](#usage-resets) writes. It is
-separate from a device's `account_pin`.
+`"use_config": true`), the three [usage reset](#usage-resets) writes, `POST
+/rotate/access` and `POST /rotate/restart`. It is separate from a device's
+`account_pin`.
+
+`POST /rotate/access` takes `{"action": ..., fields}` and applies one change to
+`access.json` and the running gateway:
+
+| Action | Fields |
+| --- | --- |
+| `add_device` | `device`, optional `providers` (default `["anthropic"]`); answers the new `key` and the client `lines`, the only time a key is sent |
+| `remove_device` | `device`, `"confirm": true` |
+| `grant`, `ungrant` | `device`, `providers`; `ungrant` needs `"confirm": true` |
+| `pin_account`, `unpin_account` | `device`, and `account` and `mode` to pin |
+| `pin_key_set`, `unpin_key_set` | `device`, and `set` to pin or `provider` to unpin |
+| `add_api_key` | `set`, `api_key` (the name), `secret`, optional `provider` and `upstream` for a new set and `position` (0 first); replacing an existing key's secret needs `"confirm": true` |
+| `remove_api_key` | `set`, `api_key`, `"confirm": true` |
+
+The rules are the admin's: a refusal is 400 with the reason and changes nothing,
+a missing confirmation adds `"reason": "confirm"`, and a failed write is 500 with
+`"reason": "storage"`. Answers carry names, never a secret. Each change is audited
+as `access_ACTION` with the names it touched. `POST /rotate/restart` with
+`{"confirm": true}` is audited as `restart`, answers `{"restarting": true}`, then
+shuts the gateway down cleanly.
 
 `set-panel-pin` asks twice for 6 to 64 digits, stores a salted PBKDF2-SHA256 hash
 as `panel_pin_hash` and restarts. Without it, writes get 403 with `"reason":
@@ -323,8 +377,8 @@ unlocks writes for 5 minutes from entry, for the identity that entered it (the
 identity within 15 minutes, that identity is locked out for 15 minutes; after 20
 from all identities together, everyone is. A lockout is logged, recorded as a
 `panel_pin_locked` event, and each failure is audited. Unlocks and lockouts live
-in memory: a restart clears both. The admin's reset commands unlock as the first
-device in `config.json` with the `anthropic` grant, so a lockout of that device
+in memory: a restart clears both. The admin's reset, device and API key commands
+unlock as the first device with the `anthropic` grant, so a lockout of that device
 blocks them too. Writes accept only same-origin JSON.
 
 ## Runway
@@ -661,14 +715,17 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 | `openai` | `https://HOST/openai/v1` | `https://api.openai.com` with Bearer auth |
 | `openrouter` or another name | `https://HOST/NAME/v1` | the set's `--upstream` with Bearer auth |
 
-`add-api-key` reads the key from a hidden prompt, stdin or `--token-file`; the
-same set and key name replaces it, a new name is appended. The config holds only
-the ordered names in `api_key_sets.SET.keys` and each device's `api_key_pins`.
-Key names are unique across sets, and sets for one provider path share an
-upstream. Each key is `/etc/claude-rotate/tokens/api-key.KEY.token`, owned by the
-service with mode `0600`; a key file that is empty, has another owner or mode, or
-is linked to another key or credential is skipped and its set reported degraded,
-or down with no key left.
+`add-api-key` reads the key from a hidden prompt, stdin or `--token-file` (through
+the running gateway, the panel PIN code comes first, then the key); the same set
+and key name replaces it, a new name is appended. The panel's API keys card does
+the same and can place a key at any position. `access.json` holds only the ordered
+names in `api_key_sets.SET.keys` and each device's `api_key_pins`. Key names are
+unique across sets, and sets for one provider path share an upstream. Each key is
+`/var/lib/claude-rotate/api-keys/api-key.KEY.token` (before migration
+`/etc/claude-rotate/tokens/api-key.KEY.token`), owned by the service with mode
+`0600`; a key file that is empty, has another owner or mode, or is linked to
+another key or credential is skipped and its set reported degraded, or down with
+no key left.
 
 A pinned request starts with the first key. A 401, 402 or 429 replays it with the
 next key, POST included, and the last answer goes to the client. Echoes of a key
@@ -781,8 +838,10 @@ see which claim Anthropic reported.
 
 ## Backups
 
-Back up `/etc/claude-rotate` (config and tokens) as a secret. Restored API-key
-files must again be owned by the service user with mode `0600`.
+Back up `/etc/claude-rotate` (config and tokens) and, from the state directory,
+`access.json` and `api-keys/` (devices, their keys and the API keys) as secrets.
+Restored `access.json` and API key files must again be owned by the service user
+with mode `0600`.
 
 Do not count on a copy of `credentials/`: the ChatGPT and Codex refresh tokens
 rotate at every refresh, so a restored copy holds a spent token. After a restore,

@@ -26,8 +26,11 @@ existing one and normalizes its ownership and modes. Before an upgrade changes
 anything it records the running release and its unit in
 `/opt/claude-rotate/rollback` and `rollback.service`, then checks the
 configuration as the service user with the new unit's environment and drop-ins.
-Once the check passes it installs the admin command, switches `current`
-atomically and restarts. A fresh install stays disabled and stopped and prints
+Once the check passes it runs `claude-rotate-admin migrate-access`, which moves
+devices, grants, pins and API key sets out of `config.json` into the state
+directory once (see [Upgrade and rollback](#upgrade-and-rollback)) and prints
+where it kept the previous config; then it installs the admin command, switches
+`current` atomically and restarts. A fresh install stays disabled and stopped and prints
 `installed: setup needed`.
 
 The installer refuses to proceed when the unit, the admin wrapper or `current`
@@ -65,12 +68,15 @@ space, restart counts and `storage_errors`.
 | `/opt/claude-rotate/current` | root symlink | The active release, switched atomically |
 | `/usr/local/sbin/claude-rotate-admin` | root `0755` | Runs the admin from `current` with the release's interpreter |
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | Copy of `deploy/claude-rotate.service` |
-| `/etc/claude-rotate/`, `tokens/` | `root:claude-rotate 0750` | `config.json`, account and static bearer tokens (`0640 root:claude-rotate`); API keys `tokens/api-key.KEY.token` (service user, `0600`) |
-| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
+| `/etc/claude-rotate/`, `tokens/` | `root:claude-rotate 0750` | `config.json`, account and static bearer tokens (`0640 root:claude-rotate`); before migration, API keys `tokens/api-key.KEY.token` (service user, `0600`) |
+| `/etc/claude-rotate/pre-access-TIME/` | root `0700` | Left by `migrate-access`: `config.json` as it was before the move and the moved `tokens/api-key.*.token` files; needed only to roll back to an older release |
+| `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
 | `/var/log/claude-rotate/` | `claude-rotate 0700` | `audit.jsonl` and its rotations |
 
 The service reads config and tokens through its group and writes only its state
-and log directories; code and credentials are read-only to it. The umask is
+and log directories, `access.json` and the API keys included, which is how the
+panel adds devices and keys without root; code, `config.json` and account tokens
+are read-only to it. The umask is
 `0077`. Relative token paths resolve against `/etc/claude-rotate`. Do not run
 `setup.sh` there: its `0600` modes lock the service out. Never copy a developer
 checkout or its virtualenv into `/opt`, and never `git pull` or `pip install`
@@ -208,6 +214,18 @@ State and config compatibility must be checked per release:
 - From usage resets on, every panel write needs the panel PIN code: run
   `set-panel-pin` after upgrading, and add `reset_expiring` to
   `alerts.webhook.events` if that list is explicit.
+- Before devices and API keys moved to the state directory: `install.sh` ran
+  `migrate-access`, which took `devices` and `api_key_sets` out of `config.json`
+  and moved `tokens/api-key.*.token` into `/etc/claude-rotate/pre-access-TIME/`.
+  An older release finds no devices in `config.json` and does not start. To roll
+  back, stop the service, copy `pre-access-TIME/config.json` back to
+  `/etc/claude-rotate/config.json` (`0640 root:claude-rotate`) and
+  `pre-access-TIME/tokens/*` back to `tokens/` (service user, `0600`), then
+  switch `current`. Devices, keys and pins changed since the upgrade are only in
+  `/var/lib/claude-rotate/access.json` and `api-keys/`; carry them over by hand.
+  The older release ignores those files; delete them before upgrading again only
+  if `config.json` is now the copy to keep, because `migrate-access` keeps an
+  existing `access.json` and only removes the config copies.
 - A credential from a build that kept it at `<state dir>/<provider>-credential.json`
   or in `credential_file`: remove `credential_file`, stop the service, and install
   the server's last copy (not the sign-in machine's, which is spent) with

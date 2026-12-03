@@ -6,6 +6,13 @@ isolation, no per-device quota, no administrator role. Any key with the
 `anthropic` grant can use all Claude accounts and view the panel; changing
 routing from the panel also needs the panel PIN code.
 
+There is no administrator identity either (backlog CR-033). Whoever holds a key
+with the `anthropic` grant, or reaches the panel as a tailnet user with
+`panel_tailnet`, and knows the panel PIN code can add and revoke devices, change
+grants and pins, add and remove API keys and restart the gateway. A new device
+key from the panel can reach every provider, so the PIN code guards every
+credential the gateway holds: keep it to the people who administer the host.
+
 ## Network
 
 Keep `bind` at `127.0.0.1` and publish with Tailscale Serve
@@ -23,8 +30,8 @@ passes a client-sent header through. Never enable it while anything other than
 Tailscale Serve forwards to the port. The panel shows account and device names, the last 4 characters of device keys and
 usage, never tokens or message content. Proxy routes always need a device key.
 
-Panel writes (`/rotate/switch`, `/rotate/device-pin`, the usage reset writes)
-accept only `application/json`, refuse requests a browser marks cross-site
+Panel writes (`/rotate/switch`, `/rotate/device-pin`, the usage reset writes,
+`/rotate/access`, `/rotate/restart`) accept only `application/json`, refuse requests a browser marks cross-site
 (`Sec-Fetch-Site`), and the panel forbids framing, so another page in a tailnet
 user's browser cannot send a write or trick a click. Each write also needs an
 unlock by the panel PIN code: an `HttpOnly`, `SameSite=Strict` cookie valid for
@@ -32,13 +39,24 @@ unlock by the panel PIN code: an `HttpOnly`, `SameSite=Strict` cookie valid for
 code is stored as a salted PBKDF2-SHA256 hash and compared in constant time. 5
 wrong codes from one identity within 15 minutes lock out that identity for 15
 minutes; 20 from everyone together lock out everyone, so one user cannot lock
-out the others with a few guesses. A restart clears lockouts.
+out the others with a few guesses. A restart clears lockouts. Revoking a device,
+removing a grant or an API key, replacing a key's secret and restarting also
+need `"confirm": true`, which the panel sends after its own confirmation dialog.
+Answers and audit records name devices, sets and keys but carry no secret; the
+one exception is the new key `add_device` returns once, which the panel shows
+until dismissed and never stores.
 
 ## Host
 
 Run the Debian unit ([deploy/README.md](deploy/README.md)): a dedicated
 unprivileged user, root-owned code, config and tokens `0640 root:claude-rotate`
 in `0750` directories, private `0700` state and log directories, no core dumps.
+Device keys, grants, pins and API keys live in the state directory
+(`access.json`, `api-keys/`, `0600`), writable by the service user so the panel
+can change them; the account tokens and `config.json` stay read-only to it.
+`migrate-access` leaves the pre-migration config and API key files in a root-only
+`/etc/claude-rotate/pre-access-TIME/`; delete it once a rollback to an older
+release is ruled out, since it keeps revoked keys.
 Give the host nothing else to do: a compromise of the process, its user or the
 host exposes every credential at once. `setup.sh` keeps a standalone checkout's
 config and tokens at `0600` in a `0700` directory; protect hand-made files the
@@ -51,8 +69,9 @@ it as a shared service.
   up in access logs and copied links; the panel drops it from the address bar and
   polls with headers. Private responses are `no-store` and `no-referrer`.
 - Empty, duplicate and the example config's placeholder keys fail startup.
-  Revoke a device with `claude-rotate-admin remove-user`, which restarts the
-  service; requests already running are not cut by a config edit alone.
+  Revoke a device with **Revoke** in the panel or `claude-rotate-admin
+  remove-user`: through the running gateway the key is refused from its next
+  request, without a restart. Requests already running are not cut.
 - Toward Anthropic the passthrough removes local query keys, cookies, referrers
   and Tailscale and forwarding headers, and keeps no cookies between requests. It
   forwards other API headers and allows every path and method, except path
