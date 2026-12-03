@@ -3043,6 +3043,8 @@ async def rotate_access(request: Request):
             if secret is not None:
                 providers.write_private(keys_dir / api_key_config.token_name(result["api_key"]), secret, backup=False)
             tables = access_tables(doc, keys_dir)
+            if action == "remove_api_key":  # first, so a failure below leaves it listed and the removal can rerun
+                (keys_dir / api_key_config.token_name(result["api_key"])).unlink(missing_ok=True)
             providers.write_private(ACCESS_PATH, api_key_config.access_text(doc), backup=False)
         except ValueError as exc:
             return access_refusal(str(exc))
@@ -3051,8 +3053,6 @@ async def rotate_access(request: Request):
             return access_refusal(f"writing {ACCESS_PATH.name} failed ({type(exc).__name__}); nothing changed",
                                   500, "storage")
         use_access(*tables)
-        if action == "remove_api_key":
-            (keys_dir / api_key_config.token_name(result["api_key"])).unlink(missing_ok=True)
     audit_admin({"admin": "access_" + action, "identity": panel_identity(request)}
                 | {field: result[field] for field in ACCESS_AUDIT_FIELDS if field in result})
     answer = {field: result[field] for field in ("message", "changed", *ACCESS_AUDIT_FIELDS, "keys") if field in result}

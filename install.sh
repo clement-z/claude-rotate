@@ -270,6 +270,9 @@ rollback_hint() {
     echo "  If this upgrade changed the state format, the older release moves state.json aside as" >&2
     echo "  $P/var/lib/claude-rotate/state.json.newer-<time> and starts from default rotation state;" >&2
     echo "  move that file back to state.json before upgrading again." >&2
+    echo "  A release older than the move of devices and API keys to access.json needs the" >&2
+    echo "  pre-migration config: copy $ETC/pre-access-<time>/config.json back to $ETC/config.json and" >&2
+    echo "  its tokens/api-key.*.token files back to $ETC/tokens/ (see deploy/README.md, Rollback)." >&2
 }
 
 # --- unit, admin command, current symlink -------------------------------------------------------
@@ -317,6 +320,11 @@ fi
 # From here on the unit or current may differ from what ran before: any failure,
 # including an unexpected one under set -e, prints the way back.
 trap 'rc=$?; [ "$rc" -eq 0 ] || rollback_hint' EXIT
+
+# --- devices and API keys move to the state directory (once) ---------------------------------
+# After the check, so a refused upgrade leaves config.json as the running release reads it.
+CLAUDE_ROTATE_PREFIX="$P" "$release/.venv/bin/python" -I "$release/deploy/claude_rotate_admin.py" migrate-access \
+    || die "moving devices and API keys to $P/var/lib/claude-rotate failed; config.json is unchanged unless the output says otherwise"
 
 install -d -o root -g root -m 0755 -- "$WRAPPER_DIR"
 wrapper_tmp=$(mktemp -- "$WRAPPER_DIR/.claude-rotate-admin.XXXXXX")

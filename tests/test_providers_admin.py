@@ -59,7 +59,7 @@ def make():
     assert f.run("init").returncode == 3
     (f.prefix / "var/lib").mkdir(parents=True)  # exists on any host; the admin creates only claude-rotate/
     (f.tokens / "acct-1.token").write_text(TOKEN)
-    cfg = f.cfg()
+    cfg = f.cfg()  # before migration: devices in config.json, as an upgraded host has them
     cfg.update(accounts=[{"name": "acct-1", "token_file": "tokens/acct-1.token"}],
                devices={"laptop": LAPTOP_KEY},
                providers={"openai": {"kind": "openai-siwc", "prefix": "/openai"},
@@ -291,7 +291,7 @@ def test_add_user_providers():
     f.set_active(True)
     reset(f)
     r = f.run("add-user", "codex-box", "--providers", "openai")
-    entry = f.cfg()["devices"].get("codex-box")
+    entry = f.view()["devices"].get("codex-box")
     key = entry.get("key") if isinstance(entry, dict) else None
     check("add-user --providers openai writes {key, providers: [openai]}",
           r.returncode == 0 and entry == {"key": key, "providers": ["openai"]}
@@ -310,14 +310,14 @@ def test_add_user_providers():
               r.returncode == 1 and "--providers must list" in r.stderr and f.config.read_bytes() == before
               and f.calls() == [], r)
     r = f.run("add-user", "plain-box", "--no-restart")
-    entry = f.cfg()["devices"].get("plain-box")
+    entry = f.view()["devices"].get("plain-box")
     check("without --providers the entry stays a plain string (Claude accounts only)",
           r.returncode == 0 and isinstance(entry, str) and f"export CLAUDE_CODE_OAUTH_TOKEN={entry}" in r.stdout, r)
     r = f.run("add-user", "named-box", "--providers", "anthropic", "--no-restart")
     check("--providers anthropic alone is also stored as a plain string",
-          r.returncode == 0 and isinstance(f.cfg()["devices"].get("named-box"), str), r)
+          r.returncode == 0 and isinstance(f.view()["devices"].get("named-box"), str), r)
     r = f.run("add-user", "both-box", "--providers", "anthropic, openai", "--no-restart")
-    entry = f.cfg()["devices"].get("both-box")
+    entry = f.view()["devices"].get("both-box")
     check("--providers anthropic,openai stores both and prints the Claude and provider settings",
           r.returncode == 0 and isinstance(entry, dict) and entry["providers"] == ["anthropic", "openai"]
           and f"export CLAUDE_CODE_OAUTH_TOKEN={entry['key']}" in r.stdout and "openai: base URL" in r.stdout, r)
@@ -353,10 +353,10 @@ def test_status_reports_providers():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     codex_key = "dev-codex-box-fedcba9876543210"
     try:
-        cfg = f.cfg()
+        cfg = f.view()
         cfg["port"] = server.server_address[1]
         cfg["devices"] = {"codex-box": {"key": codex_key, "providers": ["openai"]}, "laptop": LAPTOP_KEY}
-        f.config.write_text(json.dumps(cfg))
+        f.write_view(cfg)
         f.set_active(True)
         r = f.run("status", "--json")
         report = json.loads(r.stdout) if r.returncode == 0 else {}
@@ -553,10 +553,10 @@ def test_readiness_of_object_devices():
            "an extra key": {"key": obj_key, "providers": ["openai"], "note": "x"},
            "an unknown provider": {"key": obj_key, "providers": ["nope"]},
            "providers as a string": {"key": obj_key, "providers": "openai"}}
-    cfg = f.cfg()
+    cfg = f.view()
     for label, entry in bad.items():
         cfg["devices"] = {"laptop": LAPTOP_KEY, "obj": entry}
-        f.config.write_text(json.dumps(cfg))
+        f.write_view(cfg)
         r = f.run("check")
         check(f"check reports an object device entry with {label}",
               r.returncode == 3 and "device 'obj': an object needs" in r.stdout, r)
@@ -565,16 +565,16 @@ def test_readiness_of_object_devices():
           r.returncode == 0 and any("device 'obj'" in p for p in json.loads(r.stdout)["problems"]), r)
     for providers in (["openai"], ["anthropic", "openai"]):
         cfg["devices"] = {"laptop": LAPTOP_KEY, "obj": {"key": obj_key, "providers": providers}}
-        f.config.write_text(json.dumps(cfg))
+        f.write_view(cfg)
         r = f.run("check")
         check(f"check accepts a valid object entry with providers {providers}",
               r.returncode == 0 and "configuration complete" in r.stdout and "device 'obj'" not in r.stdout, r)
 
 
 def set_cfg(f, **changes):
-    cfg = f.cfg()
+    cfg = f.view()
     cfg.update(changes)
-    f.config.write_text(json.dumps(cfg))
+    f.write_view(cfg)
 
 
 def test_grant_revoke():
@@ -583,7 +583,7 @@ def test_grant_revoke():
     reset(f)
     r = f.run("grant", "laptop", "openai")
     check("grant turns a string device into an object with anthropic plus the grant, same key",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["anthropic", "openai"]}
+          r.returncode == 0 and f.view()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["anthropic", "openai"]}
           and "now reaches anthropic, openai (was anthropic); its key is unchanged" in r.stdout
           and LAPTOP_KEY not in r.stdout + r.stderr and "is live" in r.stdout
           and any(c.split()[0] in ("start", "enable", "restart") for c in f.calls()), (r, f.calls()))
@@ -609,12 +609,12 @@ def test_grant_revoke():
     reset(f)
     r = f.run("revoke", "laptop", "anthropic", "--no-restart")
     check("revoke removes one grant, keeps the key, and --no-restart leaves the service alone",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["openai"]}
+          r.returncode == 0 and f.view()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["openai"]}
           and "NOT live" in r.stdout and f.calls() == [], (r, f.calls()))
     r = f.run("grant", "laptop", "anthropic", "--no-restart")
     r2 = f.run("revoke", "laptop", "openai", "--no-restart")
     check("a device left with the Claude accounts alone goes back to the plain string, same key",
-          r.returncode == 0 and r2.returncode == 0 and f.cfg()["devices"]["laptop"] == LAPTOP_KEY, (r, r2))
+          r.returncode == 0 and r2.returncode == 0 and f.view()["devices"]["laptop"] == LAPTOP_KEY, (r, r2))
     before = f.config.read_bytes()
     r = f.run("grant", "laptop", "anthropic")
     check("grant anthropic on a plain string changes nothing",
@@ -625,7 +625,7 @@ def test_grant_revoke():
     check("a device naming a provider no longer configured fails check", f.run("check").returncode == 3)
     r = f.run("revoke", "old", "gone", "--no-restart")
     check("revoke can remove a provider no longer configured, which repairs the entry",
-          r.returncode == 0 and f.cfg()["devices"]["old"]["providers"] == ["anthropic", "openai"]
+          r.returncode == 0 and f.view()["devices"]["old"]["providers"] == ["anthropic", "openai"]
           and f.run("check").returncode == 0, r)
 
 
@@ -636,7 +636,7 @@ def test_device_pin_commands():
     strict = {"account": "acct-1", "mode": "strict"}
     r = f.run("pin-device", "laptop", "acct-1", "--mode", "strict", "--no-restart")
     check("pin-device keeps the key and writes a valid Claude-only pin object",
-          r.returncode == 0 and LAPTOP_KEY not in r.stdout and f.cfg()["devices"]["laptop"] == {
+          r.returncode == 0 and LAPTOP_KEY not in r.stdout and f.view()["devices"]["laptop"] == {
               "key": LAPTOP_KEY, "account_pin": strict}
           and not any(call.startswith(("start ", "stop ", "restart ")) for call in f.calls()), r)
     before = f.config.read_bytes()
@@ -646,20 +646,20 @@ def test_device_pin_commands():
           and (f.tokens / "acct-1.token").is_file(), r)
     r = f.run("grant", "laptop", "openai", "--no-restart")
     check("grant keeps the device pin and its key",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"] == {
+          r.returncode == 0 and f.view()["devices"]["laptop"] == {
               "key": LAPTOP_KEY, "providers": ["anthropic", "openai"], "account_pin": strict}, r)
     r = f.run("unpin-device", "laptop", "--no-restart")
     check("unpin-device keeps a device's key and explicit grants",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"] == {
+          r.returncode == 0 and f.view()["devices"]["laptop"] == {
               "key": LAPTOP_KEY, "providers": ["anthropic", "openai"]}, r)
     reset(f)
     r = f.run("pin-device", "laptop", "acct-1", "--mode", "fallback")
     check("pin-device activates through the normal service restart path",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"]["account_pin"]["mode"] == "fallback"
+          r.returncode == 0 and f.view()["devices"]["laptop"]["account_pin"]["mode"] == "fallback"
           and "restart claude-rotate.service" in f.calls(), r)
     r = f.run("revoke", "laptop", "anthropic", "--no-restart")
     check("revoking Anthropic clears the pin while preserving other grants and the key",
-          r.returncode == 0 and f.cfg()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["openai"]}, r)
+          r.returncode == 0 and f.view()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["openai"]}, r)
     before = f.config.read_bytes()
     r = f.run("pin-device", "laptop", "acct-1", "--mode", "strict")
     missing = f.run("pin-device", "laptop", "missing", "--mode", "strict")

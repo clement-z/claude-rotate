@@ -72,6 +72,8 @@ class Fixture:
         self.tokens = self.etc / "tokens"
         self.state_dir = self.prefix / "var/lib/claude-rotate"
         self.state = self.state_dir / "state.json"
+        self.access = self.state_dir / "access.json"  # devices and API key sets, once migrated
+        self.api_keys = self.state_dir / "api-keys"
 
     def run(self, *args, input=None, env=None):
         return subprocess.run([sys.executable, "-I", str(ADMIN), *args], env=env or self.env, input=input,
@@ -89,6 +91,19 @@ class Fixture:
 
     def cfg(self):
         return json.loads(self.config.read_text())
+
+    def view(self):
+        """The configuration as the admin sees it: config.json with access.json's devices and API key sets."""
+        cfg = self.cfg()
+        if self.access.exists():
+            cfg.update({k: v for k, v in json.loads(self.access.read_text()).items() if k != "version"})
+        return cfg
+
+    def write_view(self, cfg):
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.access.write_text(json.dumps({"version": 1, "devices": cfg["devices"],
+                                           "api_key_sets": cfg.get("api_key_sets", {})}))
+        self.config.write_text(json.dumps({k: v for k, v in cfg.items() if k not in ("devices", "api_key_sets")}))
 
     def cleanup(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -174,7 +189,8 @@ def test_add_user_activation_and_duplicates(f):
     f.reset_calls()
     r = f.run("add-user", "alice-laptop")
     assert r.returncode == 0, r
-    cfg = f.cfg()
+    cfg = f.view()
+    assert "devices" not in f.cfg(), "devices live in access.json"
     key = cfg["devices"]["alice-laptop"]
     assert key.startswith("dev-alice-laptop-") and len(key) == len("dev-alice-laptop-") + 32
     assert f"export CLAUDE_CODE_OAUTH_TOKEN={key}" in r.stdout
@@ -182,10 +198,10 @@ def test_add_user_activation_and_duplicates(f):
     assert "is live" in r.stdout
     assert any(c.startswith("enable --now") for c in f.calls())
     # Duplicate: refused, nothing changes, no service action.
-    before = f.config.read_bytes()
+    before = f.config.read_bytes(), f.access.read_bytes()
     f.reset_calls()
     r = f.run("add-user", "alice-laptop")
-    assert r.returncode == 1 and f.config.read_bytes() == before, r
+    assert r.returncode == 1 and (f.config.read_bytes(), f.access.read_bytes()) == before, r
     assert "already exists" in r.stderr and f.calls() == []
     # Active service: a second device restarts and is live; alias accepted.
     f.set_active(True)
@@ -193,8 +209,8 @@ def test_add_user_activation_and_duplicates(f):
     r = f.run("add-device", "bob-desktop")
     assert r.returncode == 0 and "restarted" in r.stdout and "is live" in r.stdout, r
     assert any(c.startswith("restart") for c in f.calls())
-    assert set(f.cfg()["devices"]) == {"alice-laptop", "bob-desktop"}
-    assert f.cfg()["devices"]["alice-laptop"] == key
+    assert set(f.view()["devices"]) == {"alice-laptop", "bob-desktop"}
+    assert f.view()["devices"]["alice-laptop"] == key
 
 
 def test_readiness_needs_enabled_nonempty_token(f):
@@ -240,7 +256,7 @@ def test_inherited_lock_descriptor(f):
         "print(r.stderr); sys.exit(r.returncode)\n")
     r = subprocess.run([sys.executable, "-c", script], env=f.env, text=True, capture_output=True, timeout=60)
     assert r.returncode == 1 and "is not" in r.stdout, r
-    assert "nope" not in f.cfg()["devices"]
+    assert "nope" not in f.view()["devices"]
 
 
 def test_restart_failure_is_reported(f):
@@ -251,7 +267,7 @@ def test_restart_failure_is_reported(f):
         assert r.returncode == 2, r
         assert "NOT live" in r.stdout and "FAILED" in r.stdout and "journalctl" in r.stdout
         assert "is live" not in r.stdout
-        assert "carol-phone" in f.cfg()["devices"]  # stored, honestly reported as not live
+        assert "carol-phone" in f.view()["devices"]  # stored, honestly reported as not live
     finally:
         (f.fake / "fail-start").unlink()
     r = f.run("remove-user", "carol-phone", "--no-restart")
@@ -273,12 +289,12 @@ def test_concurrent_add_users_are_serialized(f):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda n: f.run("add-user", n, "--no-restart"), names))
     assert all(r.returncode == 0 for r in results), [r.stderr for r in results]
-    devices = f.cfg()["devices"]
+    devices = f.view()["devices"]
     assert all(n in devices for n in names)
     assert len(set(devices.values())) == len(devices)
     for n in names:
         assert f.run("remove-user", n, "--no-restart").returncode == 0
-    assert not any(n in f.cfg()["devices"] for n in names)
+    assert not any(n in f.view()["devices"] for n in names)
 
 
 def test_status_has_no_secrets(f):
@@ -288,7 +304,7 @@ def test_status_has_no_secrets(f):
     report = json.loads(r.stdout)
     text = r.stdout
     assert TOKEN not in text and TOKEN.replace("0001", "0002") not in text
-    for key in f.cfg()["devices"].values():
+    for key in f.view()["devices"].values():
         assert key not in text
         assert key[-4:] in text
     assert report["ready"] is True
@@ -350,10 +366,10 @@ def test_status_live_query_uses_header(f):
         "learned": claims["learned"] | {"families": ["default"], "freshness": "awaiting_reading"},
     }
     available = {"default": True, "fable": False}
-    cfg = f.cfg()
+    cfg = f.view()
     device = next(iter(cfg["devices"]))
     pin = {"account": "acct-2", "mode": "strict"}
-    original_config = f.config.read_bytes()
+    original_config, original_access = f.config.read_bytes(), f.access.read_bytes()
     original_state = f.state.read_bytes() if f.state.exists() else None
     live_payload = {"active_account": active["default"], "active_by_family": active,
                     "storage_errors": {"state_write": {"count": 3, "last_failure": now - 60}},
@@ -384,7 +400,7 @@ def test_status_live_query_uses_header(f):
     try:
         cfg["port"] = server.server_address[1]
         cfg["devices"][device] = {"key": cfg["devices"][device], "account_pin": pin}
-        f.config.write_text(json.dumps(cfg))
+        f.write_view(cfg)
         write_state(f, {"active_account": "acct-1", "routes": {f: {"active_account": a} for f, a in active.items()},
                         "accounts": {"acct-1": {"claims": claims, "learned_claims": {"default": ["learned"]},
                                                 "last_seen": now}}, "events": []})
@@ -472,6 +488,7 @@ def test_status_live_query_uses_header(f):
         server.server_close()
         f.set_active(False)
         f.config.write_bytes(original_config)
+        f.access.write_bytes(original_access)
         if original_state is None:
             f.state.unlink(missing_ok=True)
         else:
@@ -479,14 +496,14 @@ def test_status_live_query_uses_header(f):
 
 
 def test_status_reports_malformed_config_pin(f):
-    original_config = f.config.read_bytes()
-    cfg = f.cfg()
+    original_config, original_access = f.config.read_bytes(), f.access.read_bytes()
+    cfg = f.view()
     device = next(iter(cfg["devices"]))
     key = cfg["devices"][device]
     cfg["devices"][device] = {"key": key, "account_pin": {"account": "acct-2"}}
     f.set_active(False)
     try:
-        f.config.write_text(json.dumps(cfg))
+        f.write_view(cfg)
         human = f.run("status")
         problem = f"device '{device}': account_pin needs a configured account, mode strict or fallback"
         assert human.returncode == 0 and "setup needed" in human.stdout and problem in human.stdout, human
@@ -499,6 +516,7 @@ def test_status_reports_malformed_config_pin(f):
         assert key not in r.stdout
     finally:
         f.config.write_bytes(original_config)
+        f.access.write_bytes(original_access)
 
 
 def write_state(f, state):
@@ -853,14 +871,14 @@ def test_api_key_admin(f):
     assert f.run("add-token", "paid-test-sub", input=TOKEN).returncode == 0
     assert f.run("add-user", "paid-test-device").returncode == 0
     secret = "fake-paid-secret-test"
-    before = f.cfg()["devices"]["paid-test-device"]
+    before = f.view()["devices"]["paid-test-device"]
     f.reset_calls()
     add = f.run("add-api-key", "paid", "first", "--provider", "anthropic", input=secret)
     assert add.returncode == 0, add
     assert "restart claude-rotate.service" in f.calls()
-    path = f.tokens / "api-key.first.token"
+    path = f.api_keys / "api-key.first.token"
     assert path.read_text().strip() == secret and mode(path) == 0o600
-    assert secret not in add.stdout + add.stderr + f.config.read_text()
+    assert secret not in add.stdout + add.stderr + f.config.read_text() + f.access.read_text()
     key_owner = path.stat().st_uid
     f.reset_calls()
     assert f.run("init").returncode == 0
@@ -886,14 +904,13 @@ def test_api_key_admin(f):
     result = f.run("activate")
     assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
     assert "restart claude-rotate.service" in f.calls() and not any("disable --now" in c for c in f.calls())
-    result = f.run("add-api-key", "paid", "first", input=secret)
-    assert result.returncode == 1 and "API key 'first' shares a credential file" in result.stderr, result
     result = f.run("add-api-key", "paid", "extra", input=secret + "-extra")
     assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
     assert f.run("remove-api-key", "paid", "extra").returncode == 0
+    # Removing a shared key unlinks only its name; the account's token stays.
     result = f.run("remove-api-key", "paid", "first")
-    assert result.returncode == 0 and "API key 'first' shares a credential file" in result.stdout, result
-    assert not path.exists() and "paid" not in f.cfg().get("api_key_sets", {})
+    assert result.returncode == 0, result
+    assert not path.exists() and "paid" not in f.view().get("api_key_sets", {}) and account.read_text() == secret
     assert f.run("add-api-key", "paid", "first", "--provider", "anthropic", input=secret).returncode == 0
     account.unlink()
     account.write_bytes(saved)
@@ -909,69 +926,66 @@ print(readiness(readiness.__globals__["load_config"]())[2])
                             capture_output=True, timeout=15)
     assert result.returncode == 0 and "API key 'first' token file is not owned by the service" in result.stdout, result
     assert f.run("add-api-key", "paid", "second", input=secret + "-second").returncode == 0
-    assert f.cfg()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
+    assert f.view()["api_key_sets"]["paid"]["keys"] == ["first", "second"]
     assert f.run("pin-api-key-set", "paid-test-device", "paid").returncode == 0
-    entry = f.cfg()["devices"]["paid-test-device"]
+    entry = f.view()["devices"]["paid-test-device"]
     assert entry["key"] == before and entry["api_key_pins"] == {"anthropic": "paid"}
     assert f.run("pin-device", "paid-test-device", "paid-test-sub", "--mode", "strict").returncode == 1
     assert f.run("remove-api-key", "paid", "first").returncode == 0 and not path.exists()
     assert f.run("remove-api-key", "paid", "second").returncode == 1
-    assert (f.tokens / "api-key.second.token").exists()
+    assert (f.api_keys / "api-key.second.token").exists()
     assert f.run("unpin-api-key-set", "paid-test-device", "anthropic").returncode == 0
-    assert f.cfg()["devices"]["paid-test-device"] == before
+    assert f.view()["devices"]["paid-test-device"] == before
     assert f.run("remove-api-key", "paid", "second").returncode == 0
-    assert not (f.tokens / "api-key.second.token").exists()
-    assert "paid" not in f.cfg().get("api_key_sets", {})
+    assert not (f.api_keys / "api-key.second.token").exists()
+    assert "paid" not in f.view().get("api_key_sets", {})
     assert f.run("add-api-key", "router", "route", "--provider", "openrouter", "--upstream",
                  "https://openrouter.ai/api", input=secret).returncode == 0
     assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 1
     assert f.run("grant", "paid-test-device", "openrouter").returncode == 0
     assert f.run("pin-api-key-set", "paid-test-device", "router").returncode == 0
-    pinned = f.cfg()["devices"]["paid-test-device"]
+    pinned = f.view()["devices"]["paid-test-device"]
     result = f.run("revoke", "paid-test-device", "openrouter")
     assert result.returncode == 1 and "unpin" in result.stderr
-    assert f.cfg()["devices"]["paid-test-device"] == pinned
+    assert f.view()["devices"]["paid-test-device"] == pinned
     assert f.run("unpin-api-key-set", "paid-test-device", "openrouter").returncode == 0
     assert f.run("revoke", "paid-test-device", "openrouter").returncode == 0
-    assert f.cfg()["devices"]["paid-test-device"] == before
+    assert f.view()["devices"]["paid-test-device"] == before
     assert f.run("remove-api-key", "router", "route").returncode == 0
 
 
 def test_key_write_recovery(f):
+    """A failure between the key file and access.json leaves a state a rerun repairs."""
     script = """
 import runpy, sys
-from pathlib import Path
 from unittest.mock import patch
 
 main = runpy.run_path(sys.argv[1])["main"]
 failure = PermissionError("injected API key update failure")
-if sys.argv[2] == "config":
-    with patch.dict(main.__globals__, write_config=lambda *_: (_ for _ in ()).throw(failure)):
-        sys.exit(main(sys.argv[3:]))
-original = Path.unlink
-def unlink(path, *args, **kwargs):
-    if path.name == "api-key.recover.token":
+original = main.__globals__["install_credential_file"]
+def install(name, *args, **kwargs):
+    if name == "access.json":
         raise failure
-    return original(path, *args, **kwargs)
-with patch.object(Path, "unlink", unlink):
-    sys.exit(main(sys.argv[3:]))
+    return original(name, *args, **kwargs)
+with patch.dict(main.__globals__, install_credential_file=install):
+    sys.exit(main(sys.argv[2:]))
 """
-    def fail(boundary, *args, input=None):
-        return subprocess.run([sys.executable, "-c", script, str(ADMIN), boundary, *args],
+    def fail(*args, input=None):
+        return subprocess.run([sys.executable, "-c", script, str(ADMIN), *args],
                               env=f.env, input=input, text=True, capture_output=True, timeout=15)
 
     add = ("add-api-key", "recover", "recover", "--provider", "anthropic")
     remove = ("remove-api-key", "recover", "recover")
-    path = f.tokens / "api-key.recover.token"
+    path = f.api_keys / "api-key.recover.token"
     secret = "fake-recovery-test-secret"
-    result = fail("config", *add, input=secret)
+    result = fail(*add, input=secret)
     assert result.returncode == 1 and "injected" in result.stderr
-    assert path.is_file() and "recover" not in f.cfg()["api_key_sets"]
+    assert path.is_file() and "recover" not in f.view()["api_key_sets"]
     assert f.run(*add, input=secret).returncode == 0
-    result = fail("unlink", *remove)
+    result = fail(*remove)
     assert result.returncode == 1 and "injected" in result.stderr
-    assert path.is_file() and "recover" not in f.cfg()["api_key_sets"]
-    assert f.run(*remove).returncode == 0 and not path.exists()
+    assert not path.exists() and "recover" in f.view()["api_key_sets"]
+    assert f.run(*remove).returncode == 0 and "recover" not in f.view()["api_key_sets"]
     f.reset_calls()
     for args in (remove, ("remove-api-key", "unknown-set", "never-added")):
         result = f.run(*args)
@@ -1059,6 +1073,7 @@ class FakeGateway:
 
 
 def test_usage_reset_commands(f):
+    f.set_active(False)
     assert f.run("add-user", "reset-admin", "--no-restart").returncode == 0
     now = time.time()
     pending = {"id": "a1b2c3d4e5f6", "target": "acct-1", "kind": "claude", "type": "weekly",

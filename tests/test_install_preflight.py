@@ -141,6 +141,7 @@ else:
                 k, v = line.removeprefix('Environment=').split('=', 1)
                 env[k] = v
     env['CLAUDE_ROTATE_CONFIG'] = {str(f.config)!r}
+    env['CLAUDE_ROTATE_STATE'] = {str(f.state)!r}  # the check reads access.json next to it
     options = [k + '=' + v for k, v in env.items()] if sys.argv[-1] == 'Environment' else []
     print(json.dumps({{'data': options}}))
 """)
@@ -195,11 +196,19 @@ os.execve(arg, [arg, *args], env)
         elif problem in errors:
             assert r.returncode == 1 and errors[problem].lower() in r.stderr.lower(), r
             assert current.resolve() == previous and unit.read_text() == old_unit
+            # A refused upgrade leaves the devices where the running release reads them.
+            assert "devices" in json.loads(f.config.read_text()) and not f.access.exists()
             assert not any(line.startswith(("start", "restart")) for line in f.calls()), f.calls()
         else:
             assert r.returncode == 1 and "did not start" in r.stderr, r
             assert current.resolve() == release
             assert_rollback_hint(r)
+            # The devices moved before activation; the output names the backup an older release needs.
+            backup = next(f.etc.glob("pre-access-*"))
+            moved = first.stdout if problem == "interrupted" else r.stdout  # an interrupted run moved them first
+            assert f"are in {backup}" in moved and "pre-access-<time>/config.json" in r.stderr, (moved, r)
+            assert "devices" not in json.loads(f.config.read_text())
+            assert json.loads(f.access.read_text())["devices"] == {"fixture": "fake-device"}
             assert "restart claude-rotate.service" in f.calls()
             if problem == "startup":
                 # A rerun after the failed start, with a different unit installed meanwhile,

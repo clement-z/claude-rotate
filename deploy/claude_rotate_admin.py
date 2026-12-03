@@ -63,6 +63,8 @@ CONFIG = ETC / "config.json"
 TOKENS = ETC / "tokens"
 STATE_DIR = P("/var/lib/claude-rotate")
 STATE = STATE_DIR / "state.json"
+ACCESS = STATE_DIR / api_key_config.ACCESS_NAME  # devices and API key sets, once migrated
+API_KEYS = STATE_DIR / api_key_config.KEYS_DIR_NAME
 STARTUP_ERROR = STATE_DIR / "startup_error.json"
 RATELIMIT_HEADERS = STATE_DIR / "ratelimit_headers.json"
 RATELIMIT_HEADERS_MAX_BYTES = 8 * 1024 * 1024
@@ -253,22 +255,12 @@ def validate_name(name: str, what="name"):
                       "starting with a letter or digit")
 
 
-def device_key(entry):
-    """The key of a devices entry: a string, or {"key": ..., "providers": [...]}."""
-    if isinstance(entry, dict):
-        entry = entry.get("key")
-    return entry if isinstance(entry, str) else None
-
-
-def device_providers(entry):
-    """The string and pin-only forms grant the Claude accounts."""
-    if not isinstance(entry, dict):
-        return [ANTHROPIC]
-    return entry.get("providers", [ANTHROPIC] if "account_pin" in entry else None)
-
-
-def device_pin(entry):
-    return entry.get("account_pin") if isinstance(entry, dict) else None
+device_key = api_key_config.device_key
+device_providers = api_key_config.device_providers
+device_pin = api_key_config.device_account_pin
+device_entry = api_key_config.device_entry
+known_providers = api_key_config.known_providers
+public_url = api_key_config.public_url
 
 
 def valid_pin_shape(pin):
@@ -276,35 +268,9 @@ def valid_pin_shape(pin):
             and isinstance(pin["account"], str) and pin["mode"] in ("strict", "fallback"))
 
 
-def device_entry(key: str, names: list, pin=None, key_pins=None):
-    if key_pins:
-        entry = {"key": key, "providers": names, "api_key_pins": key_pins}
-        if pin is not None:
-            entry["account_pin"] = pin
-        return entry
-    if names == [ANTHROPIC]:
-        return key if pin is None else {"key": key, "account_pin": pin}
-    entry = {"key": key, "providers": names}
-    if pin is not None:
-        entry["account_pin"] = pin
-    return entry
-
-
-def parse_providers(cfg: dict, text: str, what: str, also=()) -> list:
-    """A comma-separated list of distinct provider names, each configured or in `also`."""
-    names = [n.strip() for n in text.split(",")]
-    allowed = known_providers(cfg) | set(also)
-    if not names or "" in names or any(n not in allowed for n in names) or len(set(names)) != len(names):
-        raise Refused(f"{what} must list distinct names from: {', '.join(sorted(allowed))}; nothing changed")
-    return names
-
-
-def known_providers(cfg: dict) -> set:
-    table = cfg.get("providers") or {}
-    sets = object_fields(cfg.get("api_key_sets"))
-    key_providers = {spec["provider"] for spec in sets.values()
-                     if isinstance(spec, dict) and isinstance(spec.get("provider"), str)}
-    return {ANTHROPIC} | (set(table) if isinstance(table, dict) else set()) | key_providers
+def parse_providers(text: str) -> list:
+    """A comma-separated list; api_key_config.provider_list checks the names."""
+    return [n.strip() for n in text.split(",")]
 
 
 def token_path(acct: dict) -> Path:
@@ -312,19 +278,20 @@ def token_path(acct: dict) -> Path:
     return CONFIG.parent / str(acct.get("token_file", ""))
 
 
-def inside_tokens_dir(path: Path) -> bool:
+def inside_tokens_dir(path: Path, directory: Path = TOKENS) -> bool:
     try:
         resolved_parent = path.parent.resolve(strict=True)
     except OSError:
         return False
     try:
-        tokens = TOKENS.resolve(strict=True)
+        tokens = directory.resolve(strict=True)
     except OSError:
         return False
     return resolved_parent == tokens and not path.is_symlink()
 
 
-def load_config() -> dict:
+def load_config(overlay=True) -> dict:
+    """config.json, with the devices and API key sets of access.json once migrated."""
     refuse_symlink(CONFIG, "config")
     if not CONFIG.is_file():
         raise Refused(f"{CONFIG} does not exist; run install.sh (or claude-rotate-admin init)")
@@ -334,6 +301,8 @@ def load_config() -> dict:
         raise Refused(f"{CONFIG} is not valid JSON ({exc}); fix it before using the admin")
     if not isinstance(cfg, dict):
         raise Refused(f"{CONFIG} must contain a JSON object")
+    if overlay and ACCESS.exists():
+        cfg.update({field: doc[field] for doc in [read_access()] for field in api_key_config.ACCESS_FIELDS})
     accounts = cfg.setdefault("accounts", [])
     devices = cfg.setdefault("devices", {})
     if not isinstance(accounts, list) or not all(isinstance(a, dict) and isinstance(a.get("name"), str)
@@ -347,7 +316,21 @@ def load_config() -> dict:
     return cfg
 
 
+def read_access() -> dict:
+    refuse_symlink(ACCESS, "access file")
+    try:
+        fd = os.open(ACCESS, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as handle:
+            text = handle.read(16 * 1024 * 1024)
+    except OSError as exc:
+        raise Refused(f"{ACCESS} could not be read ({type(exc).__name__})")
+    return api_key_config.parse_access(text)
+
+
 def write_config(cfg: dict):
+    """Devices and API key sets stay out of config.json once access.json holds them."""
+    if ACCESS.exists():
+        cfg = {k: v for k, v in cfg.items() if k not in api_key_config.ACCESS_FIELDS}
     _, gid = service_ids()
     fd, tmp = tempfile.mkstemp(dir=ETC, prefix=".config.json.", suffix=".tmp")
     try:
@@ -444,9 +427,10 @@ def readiness(cfg: dict):
     if len(set(keys)) != len(keys):
         problems.append("device keys are not unique")
     known = known_providers(cfg)
+    keys_dir = API_KEYS if ACCESS.exists() else TOKENS
     try:
         sets = api_key_config.key_sets(cfg)
-        shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR)
+        shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR, keys_dir)
     except ValueError as exc:
         problems.append(str(exc))
         sets, shared = {}, []
@@ -456,12 +440,12 @@ def readiness(cfg: dict):
         service_uid = None
     for spec in sets.values():
         for name in spec["keys"]:
-            path = TOKENS / api_key_config.token_name(name)
+            path = keys_dir / api_key_config.token_name(name)
             status = token_status({"token_file": str(path)})
             if name in shared:
                 warnings.append(f"{api_key_config.shared_key_message(name)} and will be skipped")
             elif (not status["present"] or status.get("mode") != "0o600" or not status.get("bytes")
-                    or not inside_tokens_dir(path)):
+                    or not inside_tokens_dir(path, keys_dir)):
                 warnings.append(f"API key '{name}' needs a nonempty, regular 0600 token file and will be skipped")
             elif service_uid is not None and path.lstat().st_uid != service_uid:
                 # A 0600 file the service cannot open is skipped like any other unusable key.
@@ -827,190 +811,191 @@ def cmd_add_token(args) -> int:
         return activate(cfg, restart=not args.no_restart, what=what)
 
 
+# ---------------------------------------------------------------- devices and API keys
+# They live in the state directory (access.json, api-keys/), owned by the service user.
+# With the service running and a panel PIN code set, a change goes through the gateway,
+# which applies it at once; otherwise it is written here and the service restarted.
+
+
+def ensure_state_dir():
+    if not STATE_DIR.exists():
+        uid, gid = service_ids()
+        STATE_DIR.mkdir(mode=0o700, parents=True)  # parents only under a test prefix
+        os.chown(STATE_DIR, uid, gid)
+    refuse_symlink(STATE_DIR, "state directory")
+
+
+def store_access(doc: dict, secrets_by_name=None, removed=()):
+    """As the service user: write new API key secrets and delete removed ones, then
+    access.json. A failure before access.json leaves a key listed but missing (rerun the
+    removal) or a file no set lists (rerun the addition); neither exposes a secret."""
+    ensure_state_dir()
+    text = api_key_config.access_text(doc)
+
+    def write():
+        API_KEYS.mkdir(mode=0o700, exist_ok=True)
+        for name, secret in (secrets_by_name or {}).items():
+            install_credential_file(api_key_config.token_name(name), secret, API_KEYS, keep_previous=False)
+        for name in removed:
+            (API_KEYS / api_key_config.token_name(name)).unlink(missing_ok=True)
+        install_credential_file(ACCESS.name, text, STATE_DIR, keep_previous=False)
+
+    as_service(write)
+
+
+def migrate_access() -> bool:
+    """Move devices, grants, pins and API key sets from config.json, and the API key files
+    from tokens/, to the state directory. The config before the move and the moved key
+    files are kept in a backup directory; config.json changes only once the new files read
+    back equal. Returns whether anything moved."""
+    cfg = load_config(overlay=False)
+    present = [field for field in api_key_config.ACCESS_FIELDS if field in json.loads(CONFIG.read_text())]
+    key_files = sorted(path for path in TOKENS.iterdir()
+                       if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file())
+    if not present and not key_files:
+        return False
+    secrets_by_name, skipped = {}, []
+    if ACCESS.exists():
+        doc = read_access()  # moved before; the copies left in config.json are ignored
+    else:
+        doc = api_key_config.access_doc(cfg)
+        sets = api_key_config.key_sets(cfg)
+        shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR, TOKENS)
+        for spec in sets.values():
+            for name in spec["keys"]:
+                path = TOKENS / api_key_config.token_name(name)
+                if path in key_files and name not in shared and stat.S_IMODE(path.stat().st_mode) == 0o600:
+                    secrets_by_name[name] = path.read_text().strip()
+                elif path in key_files:
+                    skipped.append(name)
+    backup = None
+    if any(cfg.get(field) for field in present) or key_files:
+        backup = ETC / f"pre-access-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+        backup.mkdir(mode=0o700)
+        write_private_file(backup / "config.json", CONFIG.read_text(), 0o600, owner_uid(), os.getegid())
+    if not ACCESS.exists():
+        store_access(doc, secrets_by_name)
+    if read_access() != doc or any((API_KEYS / api_key_config.token_name(name)).read_text() != secret
+                                   for name, secret in secrets_by_name.items()):
+        raise Refused(f"{ACCESS} does not read back as written; config.json unchanged"
+                      + (f", backup in {backup}" if backup else ""))
+    write_config(cfg)
+    if key_files:
+        (backup / "tokens").mkdir(mode=0o700)
+        for path in key_files:
+            os.rename(path, backup / "tokens" / path.name)
+        fsync_dir(TOKENS)
+    out(f"moved devices and API key sets to {ACCESS}" + (f" and the API keys to {API_KEYS}" if secrets_by_name else ""))
+    for name in skipped:
+        out(f"warning: API key '{name}' was not usable (shared or not mode 0600); its file is only in the backup")
+    if backup:
+        out(f"the previous config.json and API key files are in {backup}; an older release needs them back")
+    return True
+
+
+def cmd_migrate_access(args) -> int:
+    with AdminLock():
+        check_fixed_tree()
+        if not migrate_access():
+            out("nothing to migrate")
+    return EXIT_OK
+
+
+def live_admin(cfg: dict) -> bool:
+    return "panel_pin_hash" in cfg and panel_key(cfg) is not None and systemctl_available() and is_active()
+
+
+def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, int | None]:
+    """Run one api_key_config action; returns its result and, when stored here rather than
+    by the gateway, the activation's exit code."""
+    with AdminLock():
+        check_fixed_tree()
+        if not ACCESS.exists():
+            migrate_access()
+        cfg = load_config()
+        if live_admin(cfg):
+            pin = read_line("Panel PIN code: ", secret=True)
+            secret = read_secret() if read_secret else None
+            cookie = unlock_cookie(cfg, pin)
+            status, payload, _ = gateway_post(cfg, "/rotate/access", body | {"confirm": True}
+                                              | ({"secret": secret} if secret is not None else {}), cookie)
+            if status != 200 or not isinstance(payload.get("message"), str):
+                raise Refused(f"{payload.get('error') or f'the gateway answered HTTP {status}'}")
+            return payload | {"live": True}, None
+        result = api_key_config.apply(cfg, body)
+        if not result["changed"]:
+            return result, None
+        secret = read_secret() if read_secret else None
+        store_access(api_key_config.access_doc(cfg), {result["api_key"]: secret} if secret else None,
+                     [result["api_key"]] if body["action"] == "remove_api_key" else ())
+        return result | {"cfg": cfg}, -1
+
+
+def finish_access(args, result: dict, code, what: str) -> int:
+    if result.get("live"):
+        out(f"gateway updated: {what} is live")
+        return EXIT_OK
+    if code is None:
+        return EXIT_OK
+    return activate(result["cfg"], restart=not args.no_restart, what=what)
+
+
 def cmd_add_api_key(args) -> int:
     validate_name(args.set_name, "API key set name")
     validate_name(args.name, "API key name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        table = api_key_config.key_sets(cfg)
-        spec = table.get(args.set_name)
-        if spec is None:
-            if args.provider is None:
-                raise Refused("--provider is required for a new API key set")
-            spec = {"provider": args.provider, "keys": []}
-            if args.upstream is not None:
-                spec["upstream"] = args.upstream
-        elif ((args.provider is not None and args.provider != spec["provider"])
-              or (args.upstream is not None and args.upstream != spec.get("upstream"))):
-            raise Refused("the provider and upstream of an existing API key set are fixed")
-        replacing = args.name in spec["keys"]
-        if not replacing:
-            spec = spec | {"keys": [*spec["keys"], args.name]}
-            cfg["api_key_sets"] = table | {args.set_name: spec}
-        sets = api_key_config.key_sets(cfg)
-        # Writing through a shared file would change another credential. Other shared
-        # keys stay skipped, and activate warns about them.
-        if args.name in api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR):
-            raise Refused(api_key_config.shared_key_message(args.name))
-        path = TOKENS / api_key_config.token_name(args.name)
-        if not inside_tokens_dir(path) or (path.exists() and not path.is_file()):
-            raise Refused("API key target must be a regular token file managed by this set")
-        uid, gid = service_ids()
-        write_private_file(path, read_token(args, api_key=True), 0o600, uid, gid)
-        if not replacing:
-            write_config(cfg)
-        else:
-            fsync_dir(ETC)
-        return activate(cfg, restart=not args.no_restart, what=f"API key '{args.name}' in '{args.set_name}'")
+    body = {"action": "add_api_key", "set": args.set_name, "api_key": args.name}
+    body |= {k: v for k, v in (("provider", args.provider), ("upstream", args.upstream)) if v is not None}
+    what = f"API key '{args.name}' in '{args.set_name}'"
+    return finish_access(args, *change_access(args, body, what, lambda: read_token(args, api_key=True)), what)
 
 
 def cmd_remove_api_key(args) -> int:
     validate_name(args.set_name, "API key set name")
     validate_name(args.name, "API key name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        sets = api_key_config.key_sets(cfg)
-        spec = sets.get(args.set_name)
-        path = TOKENS / api_key_config.token_name(args.name)
-        if not inside_tokens_dir(path) or (path.exists() and not path.is_file()):
-            raise Refused("API key target must be a regular token file managed by this set")
-        # Unlinking removes only this name, so a shared key can be removed.
-        listed = sets if spec is not None and args.name in spec["keys"] else {"orphan": {"keys": [args.name]}}
-        if args.name in api_key_config.shared_key_files(cfg, listed, CONFIG.parent, STATE_DIR):
-            out(f"warning: {api_key_config.shared_key_message(args.name)}; "
-                "only its name under tokens/ is removed")
-        if spec is None or args.name not in spec["keys"]:
-            if any(args.name in configured["keys"] for configured in sets.values()):
-                raise Refused("API key belongs to a different set")
-            # A previous removal may have committed the config but left the token behind.
-            if not path.exists():
-                raise Refused("no such API key in this set")
-            fsync_dir(ETC)
-        elif len(spec["keys"]) == 1:
-            provider = spec["provider"]
-            if any(args.set_name in object_fields(object_fields(e).get("api_key_pins")).values()
-                   for e in cfg["devices"].values()):
-                raise Refused("unpin the devices before removing the last key in this set")
-            del sets[args.set_name]
-            if provider not in known_providers(cfg) and any(provider in (device_providers(e) or ())
-                                                            for e in cfg["devices"].values()):
-                raise Refused(f"revoke the '{provider}' device grants before removing its last key set")
-            write_config(cfg)
-        else:
-            spec["keys"].remove(args.name)
-            write_config(cfg)
-        path.unlink(missing_ok=True)
-        fsync_dir(TOKENS)
-        return activate(cfg, restart=not args.no_restart, what=f"removal of API key '{args.name}'")
+    what = f"removal of API key '{args.name}'"
+    body = {"action": "remove_api_key", "set": args.set_name, "api_key": args.name}
+    return finish_access(args, *change_access(args, body, what), what)
 
 
 def change_api_key_pin(args, *, remove=False) -> int:
     validate_name(args.name, "device name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        entry = cfg["devices"].get(args.name)
-        key, names = device_key(entry), device_providers(entry)
-        if not key or PLACEHOLDER in key or not isinstance(names, list):
-            raise Refused(f"no device '{args.name}' with usable credentials and grants")
-        sets = api_key_config.key_sets(cfg)
-        updated = dict(api_key_config.device_pins(object_fields(entry), names, sets))
-        if remove:
-            if updated.pop(args.provider, None) is None:
-                return EXIT_OK
-        else:
-            spec = sets.get(args.set_name)
-            if spec is None or spec["provider"] not in names:
-                raise Refused("pinning needs a configured API key set and its provider grant")
-            provider = spec["provider"]
-            if updated.get(provider) == args.set_name:
-                return EXIT_OK
-            updated[provider] = args.set_name
-        new = device_entry(key, names, device_pin(entry), updated)
-        api_key_config.device_pins(object_fields(new), names, sets)
-        cfg["devices"][args.name] = new
-        write_config(cfg)
-        return activate(cfg, restart=not args.no_restart, what=f"API key pins for '{args.name}'")
+    body = ({"action": "unpin_key_set", "device": args.name, "provider": args.provider} if remove
+            else {"action": "pin_key_set", "device": args.name, "set": args.set_name})
+    what = f"API key pins for '{args.name}'"
+    return finish_access(args, *change_access(args, body, what), what)
 
 
 def print_device_block(cfg: dict, name: str, key: str, names=(ANTHROPIC,)):
-    url = public_url(cfg)
-    out(f"device '{name}' registered. On that machine set:")
-    if ANTHROPIC in names:
-        out(f"  export ANTHROPIC_BASE_URL={shlex.quote(url)}")
-        out(f"  export CLAUDE_CODE_OAUTH_TOKEN={shlex.quote(key)}")
-    else:
-        out(f"  device key: {key}")
-    for provider in names:
-        spec = (cfg.get("providers") or {}).get(provider)
-        if provider != ANTHROPIC and isinstance(spec, dict):
-            base = url + spec.get("prefix", "/" + provider) + ("/v1" if spec.get("kind") == "openai-siwc" else "")
-            out(f"  {provider}: base URL {base}, this key as the bearer token")
-    if ANTHROPIC in names:
-        out(f"Dashboard: {url}/rotate/panel?key={key}")
-    if not cfg.get("public_url"):
-        out("(set the real URL once with: sudo claude-rotate-admin set-url https://HOST)")
-    out("The key is a bearer credential for this device only; do not share or commit it.")
+    for line in api_key_config.device_lines(cfg, name, key, names):
+        out(line)
 
 
 def cmd_add_user(args) -> int:
     validate_name(args.name, "device name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        if args.name in cfg["devices"]:
-            raise Refused(f"device '{args.name}' already exists; nothing changed. "
-                          "To issue a new key: remove-user then add-user")
-        names = [ANTHROPIC] if args.providers is None else parse_providers(cfg, args.providers, "--providers")
-        removed = [k for k, v in cfg["devices"].items() if PLACEHOLDER in (device_key(v) or "")]
-        for name in removed:
-            del cfg["devices"][name]
-        key = f"dev-{args.name}-{secrets.token_hex(16)}"
-        while key in {device_key(v) for v in cfg["devices"].values()}:
-            key = f"dev-{args.name}-{secrets.token_hex(16)}"
-        cfg["devices"][args.name] = key if names == [ANTHROPIC] else {"key": key, "providers": names}
-        write_config(cfg)
-        for name in removed:
-            out(f"removed placeholder device '{name}' from the example config")
-        print_device_block(cfg, args.name, key, names)
-        return activate(cfg, restart=not args.no_restart, what=f"key for '{args.name}'")
+    body = {"action": "add_device", "device": args.name}
+    if args.providers is not None:
+        body |= {"providers": parse_providers(args.providers), "what": "--providers"}
+    what = f"key for '{args.name}'"
+    result, code = change_access(args, body, what)
+    for name in result.get("removed_placeholders", ()):
+        out(f"removed placeholder device '{name}' from the example config")
+    if result.get("live"):
+        for line in result["lines"]:
+            out(line)
+    else:
+        print_device_block(result["cfg"], args.name, result["key"], result["providers"])
+    return finish_access(args, result, code, what)
 
 
 def change_grants(args, grant: bool) -> int:
-    """grant/revoke: add or remove providers on an existing device, keeping its key. A
-    result of the Claude accounts alone is written back as the plain string."""
+    """grant/revoke: add or remove providers on an existing device, keeping its key."""
     validate_name(args.name, "device name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        entry = cfg["devices"].get(args.name)
-        key = device_key(entry)
-        if not key or PLACEHOLDER in key:
-            raise Refused(f"no device '{args.name}' with a usable key; nothing changed")
-        before = device_providers(entry)
-        if not isinstance(before, list) or not all(isinstance(n, str) for n in before):
-            raise Refused(f"device '{args.name}' has a malformed providers list; fix the config by hand; "
-                          "nothing changed")
-        # A provider no longer configured can still be revoked: that is how such an entry is repaired.
-        names = parse_providers(cfg, args.providers, "PROVIDERS", also=() if grant else before)
-        key_pins = object_fields(object_fields(entry).get("api_key_pins"))
-        if not grant and (pinned := set(names) & key_pins.keys()):
-            raise Refused(f"unpin the API key set for {', '.join(sorted(pinned))} before revoking its grant")
-        after = before + [n for n in names if n not in before] if grant else [n for n in before if n not in names]
-        was = ", ".join(before)
-        if after == before:
-            out(f"device '{args.name}' already reaches {was}; nothing changed")
-            return EXIT_OK
-        if not after:
-            raise Refused(f"that would leave '{args.name}' with no grant; to revoke its key use "
-                          "remove-user; nothing changed")
-        cfg["devices"][args.name] = device_entry(key, after, device_pin(entry) if ANTHROPIC in after else None,
-                                                 key_pins)
-        write_config(cfg)
-        out(f"device '{args.name}' now reaches {', '.join(after)} (was {was}); its key is unchanged")
-        return activate(cfg, restart=not args.no_restart, what=f"grants for '{args.name}'")
+    body = {"action": "grant" if grant else "ungrant", "device": args.name,
+            "providers": parse_providers(args.providers), "what": "PROVIDERS"}
+    what = f"grants for '{args.name}'"
+    result, code = change_access(args, body, what)
+    out(result["message"])
+    return finish_access(args, result, code, what)
 
 
 def cmd_grant(args) -> int:
@@ -1023,37 +1008,13 @@ def cmd_revoke(args) -> int:
 
 def change_device_pin(args, pin: dict | None) -> int:
     validate_name(args.name, "device name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        entry = cfg["devices"].get(args.name)
-        key = device_key(entry)
-        if not key or PLACEHOLDER in key:
-            raise Refused(f"no device '{args.name}' with a usable key; nothing changed")
-        if isinstance(entry, dict) and set(entry) - {"key", "providers", "account_pin", "api_key_pins"}:
-            raise Refused(f"device '{args.name}' has unknown fields; nothing changed")
-        names = device_providers(entry)
-        if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
-            raise Refused(f"device '{args.name}' has a malformed providers list; nothing changed")
-        key_pins = object_fields(object_fields(entry).get("api_key_pins"))
-        if pin is not None:
-            if ANTHROPIC in key_pins:
-                raise Refused("unpin the Anthropic API key set first")
-            account = pin["account"]
-            validate_name(account, "account name")
-            if account not in {acct["name"] for acct in cfg["accounts"]}:
-                raise Refused(f"account '{account}' is not configured; nothing changed")
-            if ANTHROPIC not in names:
-                raise Refused(f"device '{args.name}' needs the anthropic grant; nothing changed")
-        elif not isinstance(entry, dict) or "account_pin" not in entry:
-            out(f"device '{args.name}' has no account pin")
-            return EXIT_OK
-        if pin is not None and pin == device_pin(entry):
-            out(f"device '{args.name}' already has that account pin")
-            return EXIT_OK
-        cfg["devices"][args.name] = device_entry(key, names, pin, key_pins)
-        write_config(cfg)
-        return activate(cfg, restart=not args.no_restart, what=f"account pin for '{args.name}'")
+    body = ({"action": "pin_account", "device": args.name} | pin if pin is not None
+            else {"action": "unpin_account", "device": args.name})
+    what = f"account pin for '{args.name}'"
+    result, code = change_access(args, body, what)
+    if not result["changed"]:
+        out(result["message"])
+    return finish_access(args, result, code, what)
 
 
 def cmd_pin_device(args) -> int:
@@ -1066,15 +1027,10 @@ def cmd_unpin_device(args) -> int:
 
 def cmd_remove_user(args) -> int:
     validate_name(args.name, "device name")
-    with AdminLock():
-        check_fixed_tree()
-        cfg = load_config()
-        if args.name not in cfg["devices"]:
-            raise Refused(f"device '{args.name}' does not exist; nothing changed")
-        del cfg["devices"][args.name]
-        write_config(cfg)
-        out(f"device '{args.name}' removed from the configuration")
-        return activate(cfg, restart=not args.no_restart, what=f"revocation of '{args.name}'")
+    what = f"revocation of '{args.name}'"
+    result, code = change_access(args, {"action": "remove_device", "device": args.name}, what)
+    out(f"device '{args.name}' removed from the configuration")
+    return finish_access(args, result, code, what)
 
 
 def read_credential(args) -> str:
@@ -1097,12 +1053,12 @@ def read_credential(args) -> str:
         raise Refused("the credential file is not UTF-8 JSON; nothing changed")
 
 
-def install_credential_file(name: str, data: str):
-    """Runs as the service user (see as_service): credentials/<name> replaced
-    atomically, the previous file kept as <name>.prev. Every step works relative to
-    one descriptor of the directory, so the directory synced is the one written."""
-    CREDENTIALS.mkdir(mode=0o700, exist_ok=True)
-    dfd = os.open(CREDENTIALS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def install_credential_file(name: str, data: str, directory: Path = CREDENTIALS, keep_previous=True):
+    """Runs as the service user (see as_service): directory/<name> replaced
+    atomically, by default the previous file kept as <name>.prev. Every step works relative
+    to one descriptor of the directory, so the directory synced is the one written."""
+    directory.mkdir(mode=0o700, exist_ok=True)
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         tmp = f".{name}.{secrets.token_hex(8)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
@@ -1115,7 +1071,7 @@ def install_credential_file(name: str, data: str):
                 live = os.stat(name, dir_fd=dfd, follow_symlinks=False)
             except FileNotFoundError:
                 live = None
-            if live is not None and stat.S_ISREG(live.st_mode):
+            if keep_previous and live is not None and stat.S_ISREG(live.st_mode):
                 try:
                     os.unlink(name + ".prev", dir_fd=dfd)
                 except FileNotFoundError:
@@ -1586,8 +1542,10 @@ def gateway_post(cfg: dict, path: str, body: dict, cookie=None):
     return status, payload if isinstance(payload, dict) else {}, answer_headers
 
 
-def unlock_cookie(cfg: dict) -> str:
-    status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": read_line("Panel PIN code: ", secret=True)})
+def unlock_cookie(cfg: dict, pin: str | None = None) -> str:
+    if pin is None:
+        pin = read_line("Panel PIN code: ", secret=True)
+    status, payload, headers = gateway_post(cfg, "/rotate/unlock", {"pin": pin})
     if status != 200:
         raise Refused(f"{payload.get('error') or f'unlock refused (HTTP {status})'}; nothing changed")
     jar = http.cookies.SimpleCookie()
@@ -2466,6 +2424,8 @@ def build_parser():
     add("activate", cmd_activate, "enable/restart the service if the configuration is complete, else stop and disable it")
     add("check", cmd_check, "exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid")
     add("init", cmd_init, "create or adopt /etc/claude-rotate (run by install.sh)")
+    add("migrate-access", cmd_migrate_access, "move devices, grants, pins and API keys from config.json to the "
+        "state directory, keeping a backup (run by install.sh)")
     return parser
 
 
