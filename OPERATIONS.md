@@ -917,7 +917,10 @@ The command answers from the gateway's cache when it was computed with the same
 written since in memory; it leaves the file alone. Otherwise, or with the cache
 missing or damaged, it scans the audit files that reach into the N days and the
 history since then, a line at a time, oldest first: about half a second of CPU
-per day of audit at 3 MB a day on a desktop CPU, more on a small VPS. The first output line says which; `--json` has it in
+per day of audit at 3 MB a day on a desktop CPU, more on a small VPS. The two
+can differ in the first segment of each limit: the cache started its reading
+filter at its oldest reading, a scan at the oldest line it read, so the first
+stretches until a reset or drop can start at other readings. The first output line says which; `--json` has it in
 `computed_from`.
 
 The summary shows each limit's latest use, Value ($/$) (API-equivalent dollars

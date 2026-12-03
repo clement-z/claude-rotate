@@ -315,6 +315,7 @@ class QuotaCache:
         self.provider_hw = {}
         self.errors = {}
         self.skipped_files = {}  # rotated audit file skipped -> warning, kept until it is pruned
+        self.from_start = False  # built from every rotated file there was, none left out for its age
         self.incomplete = False  # a build that could not read the audit: report it, do not keep it
         self.updated_at = None
         self.built_at = None
@@ -621,8 +622,9 @@ class QuotaCache:
                 del hours[hour]
 
     def covers(self, now, days):
-        """Whether the cache holds what a scan of the last `days` days would read."""
-        return self.horizon <= now - days * DAY or (self.earliest is not None and self.horizon <= self.earliest)
+        """Whether the cache holds what a scan of the last `days` days would read: it reaches back that
+        far, or it was built from every audit file there was."""
+        return self.horizon <= now - days * DAY or self.from_start
 
     # -------------------------------------------------- reading the sources
 
@@ -699,6 +701,7 @@ class QuotaCache:
             if building:
                 plan = [(name, 0, ended is None) for _, name, ended in files
                         if not (since is not None and ended is not None and ended < since)]
+                self.from_start = len(plan) == len(files)
                 ingested = [ident for ident, _, _ in files]
                 live_offset = 0
             else:
@@ -1071,7 +1074,7 @@ class QuotaCache:
             "series": series,
             "legacy_hours": {name: sorted(hours.items()) for name, hours in self.legacy_hours.items()},
             "sample_keys": [[*key, at] for key, at in self.sample_keys.items()],
-            "skipped_files": self.skipped_files,
+            "skipped_files": self.skipped_files, "from_start": self.from_start,
             "buffer": [item(entry) for entry in self.buffer],
         }
         data = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
@@ -1083,7 +1086,7 @@ class QuotaCache:
         other prices, accounts, providers, step or code."""
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-                raw = stream.read(CACHE_MAX_BYTES + 1)
+                raw = read_bounded(stream, CACHE_MAX_BYTES)
             if len(raw) > CACHE_MAX_BYTES:
                 return None
             doc = json.loads(raw)
@@ -1126,6 +1129,7 @@ class QuotaCache:
                 cache.legacy_hours[name].update((int(h), int(n)) for h, n in hours)
             cache.sample_keys = {tuple(k[:4]): k[4] for k in doc["sample_keys"]}
             cache.skipped_files = {str(k): str(v) for k, v in doc["skipped_files"].items()}
+            cache.from_start = bool(doc["from_start"])
             for at, rank, seq, kind, key, payload in doc["buffer"]:
                 if kind == "r":
                     payload = RequestUsage(payload[0], None if payload[1] is None else tuple(payload[1]),
@@ -1137,7 +1141,7 @@ class QuotaCache:
                 cache.buffer.append([at, rank, seq, kind, None if key is None else tuple(key), payload])
             return cache
         except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, IndexError, AttributeError,
-                RecursionError):
+                RecursionError, OverflowError):
             return None
 
 
@@ -1533,7 +1537,7 @@ def audit_log_lines(audit_path, scan, stop=None, *, errors=None, since=None, max
                     break  # a numbered copy last written before `since`
                 if name.endswith(".gz"):
                     try:
-                        data = gzip.GzipFile(fileobj=stream).read(AUDIT_GZ_READ_MAX + 1)
+                        data = read_bounded(gzip.GzipFile(fileobj=stream), AUDIT_GZ_READ_MAX)
                         if len(data) > AUDIT_GZ_READ_MAX:
                             raise OSError(f"over {AUDIT_GZ_READ_MAX >> 20} MiB uncompressed")
                     except (OSError, EOFError, zlib.error) as exc:
@@ -1564,6 +1568,19 @@ def audit_log_lines(audit_path, scan, stop=None, *, errors=None, since=None, max
         errors.append(f"{name} could not be read")
     finally:
         os.close(directory)
+
+
+def read_bounded(stream, limit, chunk=1 << 20):
+    """Up to limit + 1 bytes of a stream, read a MiB at a time: one read(limit + 1) reserves that much
+    memory up front (Python 3.12 and later)."""
+    parts, size = [], 0
+    while size <= limit:
+        part = stream.read(min(chunk, limit + 1 - size))
+        if not part:
+            break
+        parts.append(part)
+        size += len(part)
+    return b"".join(parts)
 
 
 def quota_history_file(path, default, warnings):
