@@ -333,6 +333,7 @@ def history_cutoff(now: float) -> int:
 class QuotaHistory:
     def __init__(self):
         self.series: dict = {}  # (limit, minutes) -> UTC bucket -> observation
+        self.evicted: list = []  # (limit, minutes, point) dropped by a bound, for the archive
         self.dirty = False
 
     def add(self, limit, minutes, point) -> None:
@@ -349,7 +350,7 @@ class QuotaHistory:
         if prior is None or seen >= prior[0]:
             points[bucket] = point
             if len(points) > QUOTA_MAX_POINTS:
-                del points[min(points)]
+                self.evicted.append((limit, minutes, points.pop(min(points))))
             self.dirty = True
 
     def cap_series(self) -> None:
@@ -358,7 +359,7 @@ class QuotaHistory:
             oldest = sorted(self.series, key=lambda key: (
                 max(self.series[key].values())[0], len(self.series[key]), key))
             for key in oldest[:excess]:
-                del self.series[key]
+                self.evicted += [(*key, point) for point in sorted(self.series.pop(key).values())]
             self.dirty = True
 
     def expired(self, cutoff: float) -> list:

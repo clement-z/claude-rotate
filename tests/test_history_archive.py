@@ -102,24 +102,51 @@ check("a year served is at most about 1500 points per series and well under 1 MB
       len(records) <= 3 * 1600 and served < 400_000)
 check("a short archive keeps 30-minute steps", A.step_for(20 * D) == 1800 and A.step_for(365 * D) == 21600)
 
-# A damaged file is skipped with a warning, and replaced (kept aside) when its day is written again.
+# A damaged file gives what it still holds, with a warning; writing its day again keeps that, and the
+# file itself aside as .damaged.
 bad = store.path(A.utc_day(day0 + D))
+rec = lambda t, used=1: ["openai", "codex", 300, [t, used, None, "usage"]]  # noqa: E731
+good = [rec(day0 + D + 600), rec(day0 + D + 2400)]
 bad.write_bytes(b"\x1f\x8b not gzip")
-store.append([["openai", "codex", 300, [day0 + 1, 1, None, "usage"]]])  # another day: the cache is dropped
+store.append([rec(day0 + 1)])  # another day: the cache is dropped
 records, damaged = store.window(day0, day0 + 3 * D)
-check("a damaged file is skipped with its name", [n for n, _ in damaged] == [bad.name]
+check("an unreadable file is skipped with its name", [n for n, _ in damaged] == [bad.name]
       and all(r[3][0] < day0 + D or r[3][0] >= day0 + 2 * D for r in records))
-damaged = store.append([["openai", "codex", 300, [day0 + D + 60, 1, None, "usage"]]])
-check("writing its day again keeps it aside as .damaged and starts the file anew",
-      [n for n, _ in damaged] == [bad.name] and bad.with_name(bad.name + ".damaged").exists()
-      and store.read_day(A.utc_day(day0 + D)) == [["openai", "codex", 300, [day0 + D + 60, 1, None, "usage"]]])
-bad.write_bytes(gzip.compress(b'{"ts": 1}\n[1, 2]\nnot json\n'))
-check("a file with a line that is not JSON is damaged; invalid records alone are dropped",
-      len(store.window(day0, day0 + 3 * D)[1]) == 1)
-bad.write_bytes(gzip.compress(b'[1, 2]\n["openai","codex",300,[1,2,3,"usage"]]\n'))
+lines = "".join(json.dumps(r) + "\n" for r in good)
+bad.write_bytes(gzip.compress((lines + "not json\n[1, 2]\n").encode()))
 store.append([])
-check("records of the wrong shape are dropped", store.read_day(A.utc_day(day0 + D)) == [
-    ["openai", "codex", 300, [1, 2, 3, "usage"]]])
+records, damaged = store.window(day0 + D, day0 + 2 * D)
+check("a line that is not JSON costs that line only; records of the wrong shape are dropped",
+      records == good and [n for n, _ in damaged] == [bad.name])
+first_member = gzip.compress(lines.encode())
+whole = first_member + gzip.compress(json.dumps(rec(day0 + D + 4200)).encode() + b"\n")
+bad.write_bytes(whole[:len(first_member) + 12])  # the second member cut off after its header
+check("a truncated file keeps its complete members",
+      store.read_day(A.utc_day(day0 + D))[0] == good and isinstance(store.read_day(A.utc_day(day0 + D))[1], EOFError))
+damaged = store.append([rec(day0 + D + 60)])
+check("writing its day again keeps what it held, and the file aside as .damaged",
+      [n for n, _ in damaged] == [bad.name] and bad.with_name(bad.name + ".damaged").read_bytes() == whole[:len(first_member) + 12]
+      and store.read_day(A.utc_day(day0 + D)) == ([rec(day0 + D + 60)] + good, None))
+
+# An error reading a file (EIO, too many open files) is not the file's fault: the result is not cached.
+original_read = A.Archive.read_day
+with patch.object(A.Archive, "read_day", side_effect=OSError(5, "Input/output error")):
+    records, damaged = store.window(day0, day0 + 3 * D)
+check("a read error is reported", len(damaged) == len(store.days()) and not records)
+check("and not cached: the next request reads again",
+      store.window(day0, day0 + 3 * D) == (store.at(store.dir).window(day0, day0 + 3 * D)[0], []))
+
+# A reader holding the archive does not make a write wait on the event loop.
+store.lock.acquire()
+try:
+    try:
+        store.append([rec(day0 + 7)])
+        busy = False
+    except A.Busy:
+        busy = True
+finally:
+    store.lock.release()
+check("an append while a read holds the archive raises Busy at once", busy)
 
 # --- the weekly history ---
 R.STATE["accounts"] = {"a": {"util_7d": 0.4, "reset_7d": NOW + 3 * D,
@@ -163,6 +190,23 @@ check("an older reading loaded after a stop is archived, not dropped",
       R.QUOTA_ARCHIVE.window(cutoff - 10 * D, cutoff)[0][0][3] == [cutoff - 5 * D, 10, cutoff, "usage"])
 
 
+# A failed archive write keeps the quota readings live (and in the live file); the next save archives them.
+for t in range(cutoff - D, cutoff, 1800):
+    OAI.quota_history.add("codex", 300, [t + 7, 20, t + D, "usage"])
+with patch.object(R.QUOTA_ARCHIVE, "append", side_effect=OSError(28, "No space left")):
+    R.save_quota_history(NOW)
+kept = [p for p in json.loads(R.QUOTA_HISTORY_PATH.read_text())["providers"]["openai"][0]["points"] if p[0] < cutoff]
+check("a failed quota archive write keeps the readings in the live file, with a storage error",
+      len(kept) == 48 and R.STORAGE_ERRORS["quota_history_archive"]["count"] == 1)
+with patch.object(R.QUOTA_ARCHIVE, "append", side_effect=A.Busy):
+    R.save_quota_history(NOW)
+check("a busy archive keeps them too, without a storage error",
+      R.STORAGE_ERRORS["quota_history_archive"]["count"] == 1
+      and min(p[0] for e in R.quota_history_snapshot(NOW)["openai"] for p in e["points"]) < cutoff)
+R.save_quota_history(NOW)
+check("the next save archives them", min(p[0] for e in R.quota_history_snapshot(NOW)["openai"] for p in e["points"]) >= cutoff
+      and len([r for r in R.QUOTA_ARCHIVE.window(cutoff - D, cutoff)[0] if r[2] == 300]) == 48)
+
 # --- serving ---
 async def serve():
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy")
@@ -176,15 +220,18 @@ async def serve():
     long = (await get("/rotate/status?days=60")).json()["weekly"]
     check("more than 31 days adds the archived samples before the live ones",
           [p[0] for p in long["series"]] == [s["ts"] for s in moved] + [s["ts"] for s in R.HISTORY] + [long["series"][-1][0]]
-          and long["series"][0][1:] == [25.0, 100.0] and long["archive_step"] == 1800 and "archive_step" not in short)
+          and long["series"][0][1:] == [25.0, 100.0] and long["archive_step"] == 1800 and "archive_step" not in short
+          and long["archive_until"] == R.HISTORY[0]["ts"] and "archive_until" not in short)
     year = (await get("/rotate/quota-history?days=365")).json()
     check("the response gives the archive's thinning step, for the panel's line gaps",
           year["archive_step"] == A.step_for(P.history_cutoff(NOW) - (NOW - 365 * D)) == 19800 and "archive_step" not in quota_short)
-    entry = (await get("/rotate/quota-history?days=60")).json()["providers"]["openai"][0]
-    live = R.quota_history_snapshot(NOW)["openai"][0]["points"]
+    weekly_entry = lambda series: next(e for e in series if e["limit"] == "codex" and e["minutes"] == 10080)  # noqa: E731
+    entry = weekly_entry((await get("/rotate/quota-history?days=60")).json()["providers"]["openai"])
+    live = weekly_entry(R.quota_history_snapshot(NOW)["openai"])["points"]
     check("and the archived quota readings before the live ones, the projection from the live part",
           entry["points"][0] == [cutoff - 5 * D, 10, cutoff, "usage"] and entry["points"][-len(live):] == live
-          and len(entry["points"]) == len(live) + 1 + 2 * 48 and "projection" in entry)
+          and len(entry["points"]) == len(live) + 1 + 2 * 48 and "projection" in entry
+          and entry["archive_until"] == live[0][0])
     R.WEEKLY_ARCHIVE.path(A.utc_day(moved[0]["ts"])).write_bytes(b"damaged")
     R.WEEKLY_ARCHIVE.append([])  # a write: the cache is dropped
     long = (await get("/rotate/status?days=60")).json()
@@ -194,4 +241,13 @@ async def serve():
 
 
 asyncio.run(serve())
+
+# Series beyond the 16 kept per provider go to the archive.
+for i in range(P.QUOTA_MAX_SERIES + 1):
+    OAI.quota_history.add(f"extra_{i}", 60, [NOW - 3600 + i, 5, None, "inference"])
+OAI.quota_history.cap_series()
+R.save_quota_history(NOW)
+evicted = [r for r in R.QUOTA_ARCHIVE.window(cutoff, NOW)[0] if r[1] in ("codex", "extra_0")]  # live readings
+check("a series the 16-series bound drops is archived", len(OAI.quota_history.series) == P.QUOTA_MAX_SERIES
+      and {r[1] for r in evicted} == {"codex", "extra_0"} and not OAI.quota_history.evicted)
 print(f"\nall {PASS} checks passed")

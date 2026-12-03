@@ -36,6 +36,7 @@ A device key given as a string reaches the Claude accounts only; an object
 import asyncio
 import base64
 import binascii
+import concurrent.futures
 import copy
 import gzip
 import hashlib
@@ -2064,6 +2065,7 @@ def save_quotas() -> None:
 QUOTA_HISTORY_PATH = STATE_PATH.with_name("provider_quota_history.json")
 QUOTA_HISTORY_VERSION = 1
 QUOTA_HISTORY_CLEANUP = False
+QUOTA_ORPHANS: dict = {}  # removed providers' saved history -> QuotaHistory, until archived
 ARCHIVE_DIR = STATE_PATH.with_name("history")
 
 
@@ -2087,6 +2089,8 @@ def archive_records(store: history_archive.Archive, records: list, operation: st
     """Append records that leave the live window; False (and a storage error) if they must stay in it."""
     try:
         damaged = store.append(records)
+    except history_archive.Busy:
+        return False  # a request is reading it: the next cycle writes
     except OSError as exc:
         storage_error(operation, exc)
         return False
@@ -2095,8 +2099,12 @@ def archive_records(store: history_archive.Archive, records: list, operation: st
     return True
 
 
+# Archive reads get a thread of their own, so a cold read never waits behind the proxy's to_thread work.
+ARCHIVE_READER = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="history-archive")
+
+
 async def read_archived(store: history_archive.Archive, start: float, end: float) -> list:
-    records, damaged = await asyncio.to_thread(store.window, start, end)
+    records, damaged = await asyncio.get_running_loop().run_in_executor(ARCHIVE_READER, store.window, start, end)
     for _, exc in damaged:
         storage_error("history_archive_damaged", exc)
     return records
@@ -2126,7 +2134,12 @@ def load_quota_history() -> None:
         print(f"warning: ignoring {QUOTA_HISTORY_PATH} (unsupported history format)", file=sys.stderr)
         return
     now = time.time()
-    for name, history in quota_histories().items():
+    QUOTA_ORPHANS.clear()
+    histories = quota_histories()
+    for name in saved["providers"]:
+        if isinstance(name, str) and name not in histories:  # a removed provider: its history goes to the archive
+            histories[name] = QUOTA_ORPHANS[name] = providers.QuotaHistory()
+    for name, history in histories.items():
         series = saved["providers"].get(name)
         if not isinstance(series, list):
             continue
@@ -2137,7 +2150,8 @@ def load_quota_history() -> None:
                 # Readings older than the live window stay until the next save archives them.
                 if isinstance(point, list) and len(point) == 4 and providers.number(point[0]) and point[0] <= now:
                     history.add(entry.get("limit"), entry.get("minutes"), point)
-        history.cap_series()
+        if name not in QUOTA_ORPHANS:
+            history.cap_series()
         history.dirty = False
     QUOTA_HISTORY_CLEANUP = saved["providers"] != quota_history_snapshot(now)
 
@@ -2149,10 +2163,18 @@ def save_quota_history(now: float) -> None:
     for history in histories:
         history.prune(now, float("-inf"))  # thin first: the archive gets what the live file kept
     cutoff = providers.history_cutoff(now)
-    expired = [[name, limit, minutes, point] for name, history in by_name.items()
-               for limit, minutes, point in history.expired(cutoff)]
-    if expired and not archive_records(QUOTA_ARCHIVE, expired, "quota_history_archive"):
-        cutoff = float("-inf")
+    # Readings leaving the live window, those a bound evicted, and every reading of a removed provider.
+    batch = [[name, limit, minutes, point] for name, history in by_name.items()
+             for limit, minutes, point in history.expired(cutoff) + history.evicted]
+    batch += [[name, limit, minutes, point] for name, history in QUOTA_ORPHANS.items()
+              for limit, minutes, point in history.expired(float("inf"))]
+    if batch and not archive_records(QUOTA_ARCHIVE, batch, "quota_history_archive"):
+        cutoff = float("-inf")  # kept live (and removed providers in the live file) until it can be written
+    elif batch:
+        QUOTA_HISTORY_CLEANUP = QUOTA_HISTORY_CLEANUP or bool(QUOTA_ORPHANS)
+        QUOTA_ORPHANS.clear()
+        for history in histories:
+            history.evicted.clear()
     for history in histories:
         history.prune(now, cutoff)
     if not QUOTA_HISTORY_CLEANUP and not any(h.dirty for h in histories):
@@ -2162,7 +2184,8 @@ def save_quota_history(now: float) -> None:
         with tempfile.NamedTemporaryFile(mode="w", dir=QUOTA_HISTORY_PATH.parent,
                                          prefix=".provider_quota_history.", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
-            json.dump({"version": QUOTA_HISTORY_VERSION, "providers": quota_history_snapshot(now)}, f)
+            json.dump({"version": QUOTA_HISTORY_VERSION, "providers": quota_history_snapshot(now) | {
+                name: series for name, history in QUOTA_ORPHANS.items() if (series := history.snapshot(now))}}, f)
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(QUOTA_HISTORY_PATH)
@@ -2643,6 +2666,7 @@ async def rotate_status(request: Request):
         samples = await read_archived(WEEKLY_ARCHIVE, start, end)
         weekly["series"] = archived_series([s for s in samples if s["ts"] < live]) + weekly["series"]
         weekly["archive_step"] = history_archive.step_for(end - start)
+        weekly["archive_until"] = live  # points before it come from the archive, thinned
     weekly["history_from"] = min(t for t in (WEEKLY_ARCHIVE.oldest(), live) if t is not None)
     accounts = {}
     for name in ACCOUNTS:
@@ -2746,8 +2770,9 @@ async def rotate_quota_history(request: Request):
                 entry = {"limit": limit, "minutes": minutes, "points": []}
                 series.append(entry)
                 series.sort(key=lambda e: (e["limit"], e["minutes"]))
-            first = entry["points"][0][0] if entry["points"] else float("inf")
+            first = entry["points"][0][0] if entry["points"] else now
             entry["points"] = [p for p in points if p[0] < first] + entry["points"]
+            entry["archive_until"] = first
     if days:  # after the projection, which needs the whole window
         for series in snapshot.values():
             for entry in series:

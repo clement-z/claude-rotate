@@ -435,7 +435,7 @@ async def history_checks():
             check("?days=N trims the weekly series in status and keeps the projection",
                   status_full["weekly"].pop("history_from") and status_full["weekly"] == outlook
                   and status_day["weekly"]["series"] == outlook["series"][1:]
-                  and year.pop("history_from") and year.pop("archive_step") and year == outlook
+                  and year.pop("history_from") and year.pop("archive_step") and year.pop("archive_until") and year == outlook
                   and status_day["weekly"]["projection"] == outlook["projection"])
             for bad in ("0", "366", "x", "1.5", "-1", "", "\u0661", "9" * 5000):
                 replies = [await get(f"/rotate/{path}?days={bad}") for path in ("status", "quota-history")]
@@ -487,8 +487,14 @@ async def history_checks():
         R.save_quota_history(now)
         check("a loaded reading older than the live window goes to the archive at the next save",
               R.quota_history_snapshot(now)["openai"][0]["points"] == [good, [start + 300, 20, reset, "usage"]]
-              and R.QUOTA_ARCHIVE.window(now - 40 * 86400, now)[0] == [
+              and [r for r in R.QUOTA_ARCHIVE.window(now - 40 * 86400, now)[0] if r[0] == "openai"] == [
                   ["openai", "codex", 300, [now - 32*86400, 70, None, "usage"]]])
+        archived = R.QUOTA_ARCHIVE.window(now - 40 * 86400, now + 1)[0]
+        check("the saved history of providers no longer configured goes to the archive, not away",
+              {r[0] for r in archived} == {"openai", "lan", "removed"} and not R.QUOTA_ORPHANS
+              and [r[3] for r in archived if r[0] == "removed"] == sorted(
+                  [r[3] for r in archived if r[0] == "removed"]) and len([r for r in archived if r[0] == "removed"]) >= 2
+              and set(json.loads(R.QUOTA_HISTORY_PATH.read_text())["providers"]) == {"openai"})
         OAI.record_quotas({"short": {"primary": {"window_minutes": 0, "used_percent": 10, "resets_at": reset}},
                            "overflow": {"primary": {"window_minutes": 300, "used_percent": 101, "resets_at": reset}}},
                           "usage", now)

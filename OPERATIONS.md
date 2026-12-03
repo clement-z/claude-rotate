@@ -357,10 +357,10 @@ All take the same access as the panel, preferably as `Authorization: Bearer KEY`
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included, and with archived history `weekly.archive_step` the thinning step in seconds. |
+| `GET /rotate/status` | Accounts with `claims`, `active_by_family` (`active_account` is the default route), effective `device_pins` with their source, `recent_events`, `providers` with `quotas`, `runway`, `usage_resets`, `storage_errors`, and health: `last_loop_ok`, `refresh_loop_dead`, `quota_by_family` with `all_accounts_spent` and `earliest_relief`. Per account: `last_quota_header_at`, `answers_without_quota_headers` and token rejection state. `?days=N` (1 to 365) keeps only the last N days of `weekly.series` and the newest sample before them; above 31 the older part comes from the [history archive](#history-archive). `weekly.history_from` is the oldest time with history, archive included, and with archived history `weekly.archive_step` the thinning step in seconds and `weekly.archive_until` the first live sample: points before it come from the archive. |
 | `GET /rotate/stats` | Rollups, alerts, the longer `periods`, `billing` and `provider_billing`, paid API totals. |
 | `GET /rotate/quota-rate` | The last [quota rate](#quota-rate) summary with its computation time, or `"status": "computing"`; read errors in `source_errors`. |
-| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null; with archived points, `archive_step` is their thinning step in seconds. |
+| `GET /rotate/quota-history` | Observed OpenAI quota series per provider, with `as_of`; the Codex weekly entry adds `projection`, `eta` and `note`. `?days=N` (1 to 365) keeps only the last N days of points and the newest one before them, so a provider with no reading in the range keeps its last one; the projection still uses the live points. Above 31 the older points come from the [history archive](#history-archive). `history_from` is the oldest time with a reading, archive included, or null; with archived points, `archive_step` is their thinning step in seconds and each entry's `archive_until` its first live point. |
 | `GET /rotate/ratelimits` | The rate-limit header table behind `claude-rotate-admin ratelimits`. |
 
 ### Panel PIN code
@@ -744,16 +744,22 @@ day, at the first maintenance after midnight UTC, the day before that moves to
 the archive. The day file is written first and renamed into place, then the live
 file; a crash in between leaves the day in both, and it reads back once. If the
 archive cannot be written (`history_archive` or `quota_history_archive` in
-`storage_errors`), the history stays in the live files until it can.
+`storage_errors`), or a request is reading it, the history stays in the live
+files until the next maintenance can. Readings the live file cannot keep go to
+the archive too: those of a provider removed from the configuration (at the
+first save after startup) and series beyond the 16 kept per provider.
 
 Nothing reads the archive at startup or for a request of 31 days or less. A
 request for more (`?days=N` up to 365 on `/rotate/status` and
-`/rotate/quota-history`) reads the day files it needs in a worker thread, keeps
+`/rotate/quota-history`) reads the day files it needs in a thread of its own, keeps
 the latest reading per series every 30 minutes, coarser beyond about 31 days of
 archive so a year is about 1,500 points per series (300 KB for three OpenAI
-series), and caches the result until the next archive write. A damaged file is
-skipped and counted as `history_archive_damaged` in `storage_errors`; when its
-day is written again it is kept aside with a `.damaged` suffix.
+series), and caches the result until the next archive write. A damaged file
+gives what still reads (lines that are not JSON, or a truncated end, are
+skipped) and counts as `history_archive_damaged` in `storage_errors`; when its
+day is written again, that content is kept and the file itself set aside with a
+`.damaged` suffix. A file that cannot be read (an I/O error) is skipped the same
+way but not cached, so the next request tries again.
 
 A month of the demo data (two Claude accounts; one OpenAI provider with three
 series) is 30 KB of weekly files and 33 KB of quota files, about 240 KB on disk
@@ -858,8 +864,8 @@ estimates the API-equivalent dollars and tokens behind one quota percentage
 point, per limit. It scans the audit logs back to N days ago (the live file and
 each rotated file that ends after then) and the last N days of weekly and OpenAI
 history; defaults are 14 days and a 5-point step. `--days`
-accepts 1 to 365, but the gateway keeps 31 days of history, so more reads nothing
-older. `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
+accepts 1 to 365; the weekly and OpenAI history comes from the live files, which
+hold about 31 days (quota-rate does not read the [history archive](#history-archive)). `--days 30` reads 30 days of readings (the OpenAI ones one per 30 minutes
 past 14 days); intervals that start before the oldest scanned audit record have
 no requests to price and are skipped. Readings form
 intervals that end once usage rose by the step; a drop or reported reset starts
