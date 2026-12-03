@@ -109,7 +109,8 @@ buffered responses 502; streams are not capped. Each request keeps its body in
 memory until it ends, so 48 requests can hold 192 MiB. Under a provider with
 `"images": true` bodies may reach 32 MiB, capped together by
 `max_image_bytes_in_flight` (64 MiB). uvicorn's own `limit_concurrency=96` also
-counts idle keep-alive connections. There is no CPU quota.
+counts idle keep-alive connections, which it keeps 30 seconds (longer than the
+5-second `Retry-After` of its 503s). There is no CPU quota.
 
 `MemoryHigh` is where the kernel starts slowing every allocation of the
 service. The event loop then stalls, and a stall past `WatchdogSec=45s` gets

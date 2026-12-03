@@ -161,6 +161,9 @@ async def run():
             http="h11",
             workers=1,
             limit_concurrency=LIMIT_CONCURRENCY,
+            # Longer than the 5 s Retry-After of a 503: a client that waits it and reuses
+            # its pooled connection would otherwise meet uvicorn closing it (5 s default).
+            timeout_keep_alive=30,
             access_log=False,
             log_level="warning",
             timeout_graceful_shutdown=30,

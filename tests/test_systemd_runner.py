@@ -392,6 +392,9 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {'rotator': fake}), patch.object(runner, 'SystemdServer', FakeServer):
             await runner.run()
         self.assertEqual(seen['config'].limit_concurrency, runner.LIMIT_CONCURRENCY)
+        # A client that waits a 503's Retry-After (5 s) and reuses its pooled connection
+        # must not meet uvicorn closing it at the same moment.
+        self.assertGreaterEqual(seen['config'].timeout_keep_alive, 30)
         self.assertEqual(admission, 48)
         self.assertGreaterEqual(runner.LIMIT_CONCURRENCY, 64 + 32)
 
