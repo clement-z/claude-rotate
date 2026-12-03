@@ -47,7 +47,7 @@ user and restart as above. On a host not yet migrated they run
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
-| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on: it also moves `api-keys/` files of keys `config.json` no longer lists into the backup and restarts a running service. An interrupted `--finish` is completed only while `config.json` and `tokens/` are as it left them; otherwise they are compared as above. `install.sh` runs the copy and `--finish`; reruns do nothing. |
+| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release (an `openrouter` set gets back the `upstream` releases before its fixed upstream need) and renames `access.json` and `api-keys/` with a `.reverted-TIME` suffix. When both hold differing entries it refuses and lists their names; `--keep-access` keeps what this release runs on, `--keep-config` (refused when `config.json` lists no devices) what an older release ran on: it also moves `api-keys/` files of keys `config.json` no longer lists into the backup and restarts a running service. An interrupted `--finish` is completed only while `config.json` and `tokens/` are as it left them; otherwise they are compared as above. `install.sh` runs the copy and `--finish`; reruns do nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -729,7 +729,7 @@ sudo claude-rotate-admin add-api-key claude-paid claude-1 --provider anthropic
 sudo claude-rotate-admin add-api-key claude-paid claude-2
 sudo claude-rotate-admin pin-api-key-set laptop claude-paid
 
-sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter --upstream https://openrouter.ai/api
+sudo claude-rotate-admin add-api-key router-paid router-1 --provider openrouter
 sudo claude-rotate-admin grant laptop openrouter
 sudo claude-rotate-admin pin-api-key-set laptop router-paid
 ```
@@ -738,7 +738,15 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 | --- | --- | --- |
 | `anthropic` | `https://HOST` | `https://api.anthropic.com` with `x-api-key` and `anthropic-version` |
 | `openai` | `https://HOST/openai/v1` | `https://api.openai.com` with Bearer auth |
-| `openrouter` or another name | `https://HOST/NAME/v1` | the set's `--upstream` with Bearer auth |
+| `openrouter` | `https://HOST/openrouter/v1` | `https://openrouter.ai/api` with Bearer auth |
+| another name | `https://HOST/NAME/v1` | the set's `--upstream` (OpenAI-compatible) with Bearer auth |
+
+The upstreams of `anthropic`, `openai` and `openrouter` are fixed, and their sets
+store none. `--upstream` with that URL, with or without a trailing `/` or `/v1`, is
+accepted and not stored, so a set added with `--upstream https://openrouter.ai/api`
+keeps loading; any other URL for them is refused. For another endpoint of the same
+service, such as a proxy, give the set a provider name of its own (for example
+`--provider myproxy --upstream https://proxy.example/v1`).
 
 `add-api-key` reads the key from a hidden prompt, stdin or `--token-file` (through
 the running gateway, the panel PIN code comes first, then the key); the same set

@@ -37,7 +37,7 @@ cfg = {
         "claude-paid": {"provider": "anthropic", "keys": ["primary", "backup", "last"]},
         "gpt-paid": {"provider": "openai", "keys": ["missing-first", "openai-paid"]},
         "down-set": {"provider": "openai", "keys": ["missing-only"]},
-        "router": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["router-paid"]},
+        "router": {"provider": "openrouter", "keys": ["router-paid"]},  # the fixed upstream, not stored
     },
     "prices_per_mtok": {"paid-model": [2, 4]},
 }
@@ -105,7 +105,7 @@ def answer(req):
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
     else:
         doc = {"usage": {"input_tokens": 1000, "output_tokens": 500}}
-        if req.url.host == "openrouter.ai":
+        if req.url.host == "openrouter.ai" and not req.headers.get("x-mock-no-cost"):
             doc["usage"]["cost"] = 0.017
             if json.loads(req.content).get("stream"):
                 doc["usage"]["cost"] = 0
@@ -217,6 +217,15 @@ async def main():
         row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
         assert row["billed_cost_usd"] == 0 and row["list_cost_usd"] == 0.004
         assert row["billed_cost_source"] == "upstream" and row["api_key_set"] == "router"
+        response = await client.post("/openrouter/v1/responses", headers=headers | {"x-mock-no-cost": "1"},
+                                     json={"model": "paid-model"})
+        row = json.loads(R.AUDIT_PATH.read_text().splitlines()[-1])
+        assert response.status_code == 200 and row["api_key_set"] == "router"
+        assert row["billed_cost_usd"] is None and "billed_cost_source" not in row, row  # OpenRouter is not list-priced
+        status = (await client.get("/rotate/status", headers=headers)).json()
+        assert status["api_key_sets"]["router"]["upstream"] == "https://openrouter.ai/api"
+        assert status["api_key_sets"]["gpt-paid"]["upstream"] == "https://api.openai.com"
+        assert status["api_key_providers"] == R.api_key_config.API_ORIGINS
         response = await client.post("/v1/messages", headers={"x-api-key": "fake-desk-key",
                                      "anthropic-version": "2025-01-01"}, content=body)
         assert response.status_code == 200 and seen[-1].headers["x-api-key"] == "fake-secret-primary"
@@ -297,7 +306,7 @@ def validate_startup():
     for section, name, value, message in (
         ("api_key_sets", "duplicate", {"provider": "openai", "keys": ["primary"]}, "unique across sets"),
         ("api_key_sets", "native", {"provider": "anthropic", "upstream": "https://fake.test", "keys": ["extra"]},
-         "needs provider and keys"),
+         "anthropic always uses https://api.anthropic.com"),
         ("api_key_sets", "bad", {"provider": "v1", "keys": ["extra"]}, "valid provider"),
         ("api_key_sets", "bad", {"provider": "test", "upstream": "https://u@fake.test", "keys": ["extra"]},
          "upstream"),

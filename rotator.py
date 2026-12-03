@@ -2510,8 +2510,8 @@ async def rotate_status(request: Request):
         "storage_errors": STORAGE_ERRORS,
         "ratelimits_available": True,
         "weekly": weekly,
-        "api_key_sets": {name: route.status() | {"upstream": route.upstream if route.name not in api_key_config.API_ORIGINS
-                                                 else None} for name, route in API_KEY_SETS.items()},
+        "api_key_sets": {name: route.status() | {"upstream": route.upstream} for name, route in API_KEY_SETS.items()},
+        "api_key_providers": api_key_config.API_ORIGINS,
         "grantable_providers": sorted(api_key_config.known_providers(CFG)),
         "restart_available": restart_available(),
         "runway": runway_report(now),
@@ -4629,7 +4629,7 @@ function renderAdmin(st,roster){
   $('restart').hidden=st.restart_available===false;
   if(st.restart_available===false)$('restart-state').textContent='Not available: no systemd or launchd would start the gateway again.';
   $('key-sets').innerHTML=sets.length?'<tr><th>Set</th><th class="l">Provider</th><th class="l">Keys, in order</th></tr>'
-    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
+    +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream&&!(st.api_key_providers||{})[s.provider]?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
       +s.keys.map((k,i)=>`<span class="sub">${i+1}. ${esc(k)}${s.unavailable.includes(k)?' (unavailable)':s.rejected.includes(k)?' (rejected)':''} <button class="linkbtn" data-key-set="${esc(set)}" data-key="${esc(k)}" aria-label="Remove ${esc(k)} from ${esc(set)}">Remove</button></span>`).join('')+'</td></tr>').join('')
     :'<tr><td class="muted">No API key sets</td></tr>';
   const options=sets.map(([n])=>`<option value="${esc(n)}">`).join('');
@@ -5595,6 +5595,9 @@ async def api_key_proxy(request: Request, route, device: str):
             hold.release()
 
 
+LIST_PRICED = {"anthropic", "openai"}  # bill at list prices; OpenRouter reports its own charge
+
+
 def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
     if api_key:
         usage = rec.get("usage") or {}
@@ -5605,7 +5608,7 @@ def audit_api_answer(rec: dict, api_key: bool, openrouter: bool) -> None:
         rec["list_cost_usd"] = list_cost
         if openrouter and charge is not None:
             rec.update(billed_cost_usd=charge, billed_cost_source="upstream")
-        elif rec["provider"] in api_key_config.API_ORIGINS and list_cost is not None:
+        elif rec["provider"] in LIST_PRICED and list_cost is not None:
             rec.update(billed_cost_usd=list_cost, billed_cost_source="list-price")
         else:
             rec["billed_cost_usd"] = None

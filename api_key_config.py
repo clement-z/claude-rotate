@@ -11,7 +11,10 @@ from urllib.parse import urlsplit
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 PROVIDER = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-API_ORIGINS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
+# Providers with a fixed upstream. Their sets store no upstream; the origin given with or
+# without a trailing / or /v1 is accepted (and not stored by add_api_key).
+API_ORIGINS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com",
+               "openrouter": "https://openrouter.ai/api"}
 RESERVED = {"v1", "api", "rotate", "docs", "redoc"}
 
 
@@ -39,6 +42,46 @@ def valid_upstream(value) -> bool:
         return False
 
 
+def is_origin(provider: str, value) -> bool:
+    """Whether value is the fixed upstream of a known provider, with or without a trailing / or /v1."""
+    origin = API_ORIGINS.get(provider)
+    if origin is None or not valid_upstream(value):
+        return False
+    text = value.rstrip("/")
+    text = text[:-3].rstrip("/") if text.endswith("/v1") else text
+    url, known = urlsplit(text), urlsplit(origin)
+    return (url.scheme.lower(), url.netloc.lower(), url.path, url.query) == (known.scheme, known.netloc, known.path, "")
+
+
+def set_upstream(label: str, provider: str, upstream) -> str:
+    """The upstream a set on this provider uses; raises ConfigError naming `label`."""
+    origin = API_ORIGINS.get(provider)
+    if origin is not None:
+        if upstream is None or is_origin(provider, upstream):
+            return origin
+        raise ConfigError(f"{label}: {provider} always uses {origin}; leave the URL out, or give the set "
+                          "a provider name of its own for another OpenAI-compatible endpoint")
+    if upstream is None:
+        raise ConfigError(f"{label} needs an upstream URL: only {', '.join(API_ORIGINS)} have a fixed one")
+    if not valid_upstream(upstream):
+        raise ConfigError(f"{label} needs an HTTP(S) upstream URL with a host and no credentials, query or fragment")
+    return upstream.rstrip("/")
+
+
+def older_release_sets(sets: dict) -> dict:
+    """The sets as a release before the fixed OpenRouter upstream reads them: openrouter sets
+    with their upstream, anthropic and openai sets without one."""
+    older = {}
+    for name, spec in sets.items():
+        spec = dict(spec)
+        if spec.get("provider") == "openrouter":
+            spec = {"provider": "openrouter", "upstream": API_ORIGINS["openrouter"], "keys": spec.get("keys")}
+        elif spec.get("provider") in API_ORIGINS:
+            spec.pop("upstream", None)
+        older[name] = spec
+    return older
+
+
 def key_sets(cfg: dict) -> dict:
     table = cfg.get("api_key_sets", {})
     if not isinstance(table, dict):
@@ -58,18 +101,16 @@ def key_sets(cfg: dict) -> dict:
         provider = spec.get("provider")
         if not isinstance(provider, str) or not PROVIDER.fullmatch(provider) or provider in RESERVED:
             raise ConfigError(f"{label} needs a valid provider")
-        native = provider in API_ORIGINS
-        fields = {"provider", "keys"} if native else {"provider", "upstream", "keys"}
-        if set(spec) != fields or (not native and not valid_upstream(spec["upstream"])):
-            needed = "provider and keys" if native else "provider, keys and an HTTP(S) upstream"
-            raise ConfigError(f"{label} needs {needed}")
+        if "keys" not in spec or set(spec) - {"provider", "upstream", "keys"}:
+            raise ConfigError(f"{label} holds provider, keys and, unless the provider is one of "
+                              f"{', '.join(API_ORIGINS)}, upstream; nothing else")
+        upstream = set_upstream(label, provider, spec.get("upstream"))
         if provider != "anthropic":
             registered = prefixes.get("/" + provider)
             shared_openai = (provider == "openai" and registered == "openai"
                              and providers["openai"].get("kind") == "openai-siwc")
             if (registered is not None or provider in providers) and not shared_openai:
                 raise ConfigError(f"{label} conflicts with an existing provider name or prefix")
-        upstream = API_ORIGINS[provider] if native else spec["upstream"].rstrip("/")
         if origins.setdefault(provider, upstream) != upstream:
             raise ConfigError(f"{label}: sets on the same provider path must use the same upstream")
         names = spec["keys"]
@@ -404,15 +445,21 @@ def add_api_key(cfg: dict, body: dict) -> dict:
     table = key_sets(cfg)
     spec = table.get(set_name)
     provider, upstream = body.get("provider"), body.get("upstream")
+    label = f"API key set '{set_name}'"
     if spec is None:
         if provider is None:
-            raise ConfigError("--provider is required for a new API key set")
-        spec = {"provider": provider, "keys": []}
-        if upstream is not None:
-            spec["upstream"] = upstream
-    elif (provider is not None and provider != spec["provider"]) or (upstream is not None
-                                                                     and upstream != spec.get("upstream")):
-        raise ConfigError("the provider and upstream of an existing API key set are fixed")
+            raise ConfigError(f"{label} is new: give its provider (--provider)")
+        if not PROVIDER.fullmatch(provider) or provider in RESERVED:
+            raise ConfigError(f"{label}: the provider name must be 1-32 lowercase ASCII letters, digits, '_' or '-', "
+                              f"starting with a letter or digit, and not one of {', '.join(sorted(RESERVED))}")
+        url = set_upstream(label, provider, upstream)
+        spec = {"provider": provider, "keys": []} | ({} if provider in API_ORIGINS else {"upstream": upstream})
+    else:
+        url = set_upstream(label, spec["provider"], spec.get("upstream"))
+        if (provider is not None and provider != spec["provider"]) or (
+                upstream is not None and not (upstream == spec.get("upstream") or is_origin(spec["provider"], upstream))):
+            raise ConfigError(f"{label} exists with provider {spec['provider']} at {url}; the provider and URL of "
+                              "an existing set are fixed")
     replacing = name in spec["keys"]
     position = body.get("position")
     if position is not None and (type(position) is not int or not 0 <= position <= len(spec["keys"]) - replacing):
@@ -424,7 +471,7 @@ def add_api_key(cfg: dict, body: dict) -> dict:
     key_sets(cfg)
     stored = cfg["api_key_sets"][set_name]
     return done(f"API key '{name}' in '{set_name}'", set=set_name, api_key=name, replacing=replacing,
-                keys=stored["keys"], provider=stored["provider"], upstream=stored.get("upstream"),
+                keys=stored["keys"], provider=stored["provider"], upstream=url,
                 position=stored["keys"].index(name))
 
 
