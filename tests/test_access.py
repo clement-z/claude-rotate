@@ -210,6 +210,10 @@ class Access(unittest.IsolatedAsyncioTestCase):
         audit = R.AUDIT_PATH.read_text()
         self.assertNotIn("fake-secret", audit)
         self.assertIn('"api_key": "router-two"', audit)
+        added = [json.loads(line) for line in audit.splitlines() if '"access_add_api_key"' in line]
+        self.assertEqual([(r["set"], r["provider"], r["upstream"], r["position"]) for r in added],
+                         [("router", "openrouter", "https://openrouter.ai/api", 0),
+                          ("groq", "groq", "https://api.groq.example/openai", 0)])
 
     async def test_refusals(self):
         before = R.CFG["access_doc"]
@@ -251,12 +255,36 @@ class Access(unittest.IsolatedAsyncioTestCase):
                       "upstream": "https://x.example"},
                      {"action": "add_device", "device": "x", "secret": "fake-s"},
                      {"action": "remove_api_key", "set": "router", "api_key": "router-one", "confirm": True},
-                     {"action": "remove_api_key", "set": "router", "api_key": "nope", "confirm": True}):
+                     {"action": "remove_api_key", "set": "router", "api_key": "nope", "confirm": True},
+                     {"action": ["remove_device"], "device": "desk", "confirm": True},
+                     {"action": "pin_key_set", "device": "laptop", "set": ["router"]},
+                     {"action": "unpin_key_set", "device": "desk", "provider": ["openrouter"]},
+                     {"action": "add_device", "device": 7},
+                     {"action": "grant", "device": "laptop", "providers": "openrouter"},
+                     {"action": "add_api_key", "set": "router", "api_key": "k", "position": "1", "secret": "fake-s"},
+                     {"action": "pin_account", "device": "laptop", "account": {"a": 1}, "mode": "strict"}):
             answer = await self.act(admin, body, 400)
             self.assertNotIn("fake-s", json.dumps(answer))
         self.assertEqual(R.CFG["access_doc"], before)
         self.assertFalse((BASE / "api-keys" / "api-key.k.token").exists())
         self.assertFalse(any(secret in text for text in self.answers for secret in SECRETS))
+
+    async def test_storage_failure_says_what_may_have_changed(self):
+        admin = await self.admin()
+        original = R.providers.write_private
+
+        def failing(path, text, **kwargs):
+            if path.name == "access.json":
+                raise OSError(28, "No space left on device")
+            return original(path, text, **kwargs)
+
+        with patch.object(R.providers, "write_private", failing), redirect_stderr(io.StringIO()):
+            answer = await self.act(admin, {"action": "add_api_key", "set": "router", "api_key": "router-one",
+                                            "secret": "fake-secret-router-new", "confirm": True}, 500)
+        self.assertEqual(answer["reason"], "storage")
+        self.assertNotIn("nothing changed", answer["error"])
+        self.assertIn("may already", answer["error"])
+        self.assertNotIn("fake-secret", json.dumps(answer))
 
     async def test_no_lockout_from_the_panel(self):
         admin = await self.admin()
@@ -281,7 +309,15 @@ class Access(unittest.IsolatedAsyncioTestCase):
     async def test_restart_answers_then_shuts_down(self):
         admin = await self.admin()
         shutdown = Mock()
-        with patch.object(R, "request_shutdown", shutdown):
+        with patch.dict(os.environ, {"INVOCATION_ID": ""}), patch.object(R, "request_shutdown", shutdown):
+            os.environ.pop("INVOCATION_ID")
+            os.environ.pop("XPC_SERVICE_NAME", None)
+            self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], False)
+            r = await admin.post("/rotate/restart", content=b'{"confirm": true}', headers=JSON)
+            self.assertEqual((r.status_code, r.json()["reason"]), (409, "no_supervisor"))
+        shutdown.assert_not_called()
+        with patch.dict(os.environ, {"INVOCATION_ID": "fake-invocation"}), patch.object(R, "request_shutdown", shutdown):
+            self.assertIs((await admin.get("/rotate/status")).json()["restart_available"], True)
             locked = self.client()
             r = await locked.post("/rotate/restart", content=b'{"confirm": true}', headers=JSON)
             self.assertEqual(r.status_code, 401)
@@ -323,7 +359,7 @@ class RealRestart(unittest.TestCase):
             "anthropic": "claude-paid"}, "providers": ["anthropic"]}},
                "api_key_sets": {"claude-paid": {"provider": "anthropic", "keys": ["primary"]}}}
         (base / "access.json").write_text(json.dumps(doc))
-        env = dict(os.environ, CLAUDE_ROTATE_CONFIG=str(base / "config.json"),
+        env = dict(os.environ, INVOCATION_ID="fake-systemd-invocation", CLAUDE_ROTATE_CONFIG=str(base / "config.json"),
                    CLAUDE_ROTATE_STATE=str(base / "state.json"), CLAUDE_ROTATE_AUDIT=str(base / "audit.jsonl"))
         # rotator's own uvicorn.run, with flush_state marking that the lifespan shutdown ran.
         runner = ("import sys, uvicorn; sys.path.insert(0, sys.argv[1]); import rotator as R\n"

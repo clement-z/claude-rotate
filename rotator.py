@@ -2513,6 +2513,7 @@ async def rotate_status(request: Request):
         "api_key_sets": {name: route.status() | {"upstream": route.upstream if route.name not in api_key_config.API_ORIGINS
                                                  else None} for name, route in API_KEY_SETS.items()},
         "grantable_providers": sorted(api_key_config.known_providers(CFG)),
+        "restart_available": restart_available(),
         "runway": runway_report(now),
         "usage_resets": usage_resets_view(now),
         "panel_pin_configured": PANEL_PIN is not None,
@@ -2949,7 +2950,7 @@ async def rotate_device_pin(request: Request):
 # Live device and API key administration: one read-modify-write of access.json at a time.
 ACCESS_LOCK = asyncio.Lock()
 ACCESS_AUDIT_FIELDS = ("device", "providers", "account_pin", "api_key_pins", "set", "api_key", "replacing",
-                       "set_removed", "removed_placeholders")
+                       "provider", "upstream", "position", "set_removed", "removed_placeholders")
 
 
 def stored_access() -> dict:
@@ -3030,6 +3031,8 @@ async def rotate_access(request: Request):
         return access_refusal("body must be a JSON object")
     confirm, secret = body.pop("confirm", None), body.pop("secret", None)
     action = body.get("action")
+    if not isinstance(action, str) or action not in api_key_config.ACTIONS:
+        return access_refusal(f"action must be one of: {', '.join(api_key_config.ACTIONS)}")
     if (secret is None) != (action != "add_api_key") or (secret is not None and not api_key_config.valid_secret(secret)):
         return access_refusal("add_api_key needs a secret of printable ASCII without spaces, at most 8192 bytes; "
                               "no other action takes one")
@@ -3069,8 +3072,10 @@ async def rotate_access(request: Request):
             return access_refusal(str(exc))
         except OSError as exc:
             storage_error("access_write", exc)
-            return access_refusal(f"writing {ACCESS_PATH.name} failed ({type(exc).__name__}); nothing changed",
-                                  500, "storage")
+            return access_refusal(f"writing {ACCESS_PATH.name} failed ({type(exc).__name__}): the gateway still runs "
+                                  "on the previous devices and keys, but a new or replaced API key secret may already "
+                                  "be on disk and a removed one already deleted; check the data disk and send the "
+                                  "change again", 500, "storage")
         use_access(*tables)
     audit_admin({"admin": "access_" + action, "identity": panel_identity(request)}
                 | {field: result[field] for field in ACCESS_AUDIT_FIELDS if field in result})
@@ -3079,6 +3084,11 @@ async def rotate_access(request: Request):
         answer |= {"key": result["key"], "lines": api_key_config.device_lines(cfg, result["device"], result["key"],
                                                                               result["providers"])}
     return answer
+
+
+def restart_available() -> bool:
+    """Only under a supervisor that starts the process again: systemd, or launchd with KeepAlive."""
+    return bool(os.environ.get("INVOCATION_ID") or os.environ.get("XPC_SERVICE_NAME"))
 
 
 def request_shutdown() -> None:
@@ -3092,6 +3102,9 @@ async def rotate_restart(request: Request):
     if refusal := panel_write_refusal(request):
         return refusal
     body = await json_object(request)
+    if not restart_available():
+        return access_refusal("no service manager would start the gateway again; restart it where it runs",
+                              409, "no_supervisor")
     if body != {"confirm": True}:
         return access_refusal("confirm the restart with {\"confirm\": true}", reason="confirm")
     audit_admin({"admin": "restart", "identity": panel_identity(request)})
@@ -4505,8 +4518,12 @@ $('pills').onclick=$('accounts').onclick=e=>{const b=e.target.closest&&e.target.
     :`Prefer <b>${esc(body.account)}</b> for ${eligible(ST.accounts[body.account]).map(familyLabel).join(' and ')} automatic traffic? The preference lasts until a switch threshold or quota limit is reached, or the account is disabled.`)};
 $('cf-no').onclick=()=>$('confirm').close();
 $('cf-yes').onclick=async()=>{$('cf-yes').disabled=true;
-  try{const r=await panelWrite(PENDING.path,PENDING.body);
-    if(r.ok){$('confirm').close(); (PENDING.then||refresh)(r.data)} else $('cf-err').textContent=r.data.error??'error '+r.status}
+  // A list of bodies is one confirmed change sent in order; it stops at the first refusal.
+  const bodies=Array.isArray(PENDING.body)?PENDING.body:[PENDING.body];
+  try{let r;
+    for(const [i,body] of bodies.entries()){r=await panelWrite(PENDING.path,body);
+      if(!r.ok){$('cf-err').textContent=(r.data.error??'error '+r.status)+(i?' (the steps before it were saved)':''); if(i)refresh(); return}}
+    $('confirm').close(); (PENDING.then||refresh)(r.data)}
   catch(err){$('cf-err').textContent='request failed'} finally{$('cf-yes').disabled=false}};
 const RESET_TYPES={'5h':'5h','weekly':'weekly','fable':'Fable'};
 function expiry(ts){return new Date(ts*1000).toLocaleString([],{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
@@ -4595,6 +4612,8 @@ function renderAdmin(st,roster){
   if(DEVICE_GRANTS.join()!==names.join()){DEVICE_GRANTS=names;
     $('device-grants').innerHTML=names.map((n,i)=>`<label class="small"><input type="checkbox" id="device-grant-${i}"${n==='anthropic'?' checked':''}> ${esc(n)}</label>`).join(' ')}
   const sets=Object.entries(st.api_key_sets||{});
+  $('restart').hidden=st.restart_available===false;
+  if(st.restart_available===false)$('restart-state').textContent='Not available: no systemd or launchd would start the gateway again.';
   $('key-sets').innerHTML=sets.length?'<tr><th>Set</th><th class="l">Provider</th><th class="l">Keys, in order</th></tr>'
     +sets.map(([set,s])=>`<tr><td><b>${esc(set)}</b></td><td class="l" data-l="Provider">${esc(s.provider)}${s.upstream?'<span class="sub">'+esc(s.upstream)+'</span>':''}</td><td class="l" data-l="Keys">`
       +s.keys.map((k,i)=>`<span class="sub">${i+1}. ${esc(k)}${s.unavailable.includes(k)?' (unavailable)':s.rejected.includes(k)?' (rejected)':''} <button class="linkbtn" data-key-set="${esc(set)}" data-key="${esc(k)}" aria-label="Remove ${esc(k)} from ${esc(set)}">Remove</button></span>`).join('')+'</td></tr>').join('')
@@ -4605,11 +4624,10 @@ function renderAdmin(st,roster){
 $('device-add').onclick=async()=>{
   const device=$('device-name').value.trim(), providers=checkedOf('device-grant-',DEVICE_GRANTS);
   if(!device||!providers.length){$('device-error').textContent='Name the device and pick at least one provider.'; return}
-  $('device-add').disabled=true;
-  try{const r=await panelWrite('/rotate/access',{action:'add_device',device,providers});
-    if(r.ok){$('device-error').textContent=''; $('device-name').value=''; $('device-new-lines').textContent=r.data.lines.join('\\n'); $('device-new').hidden=false; refresh()}
-    else $('device-error').textContent=r.data.error??'error '+r.status}
-  catch(err){$('device-error').textContent='request failed'} finally{$('device-add').disabled=false}};
+  $('device-error').textContent='';
+  confirmWrite('/rotate/access',{action:'add_device',device,providers},'Add device',
+    `Add device <b>${esc(device)}</b> with a new key reaching ${providers.map(esc).join(', ')}? The key is shown once.`,
+    data=>{$('device-name').value=''; $('device-new-lines').textContent=data.lines.join('\\n'); $('device-new').hidden=false; refresh()})};
 $('device-new-done').onclick=()=>{$('device-new-lines').textContent=''; $('device-new').hidden=true};
 function openAccess(name){
   const d=ROSTER[name]; if(!d)return;
@@ -4627,39 +4645,49 @@ function openAccess(name){
   $('access-form').showModal();
 }
 $('access-cancel').onclick=()=>$('access-form').close();
-$('access-save').onclick=async()=>{
+// The Access dialog's changes as ordered /rotate/access steps, checked before any is sent:
+// grants first, unpins before what they block, the ungrant last. Returns [steps, error].
+function accessSteps(d,want,keyPins,pin){
+  const device=d.name, old=d.api_key_pins||{}, steps=[], text=[];
+  if(!want.length)return [[],'Keep at least one provider; Revoke removes the key.'];
+  for(const p of Object.keys(keyPins))if(!want.includes(p))return [[],`Grant ${p} to pin a key set on it, or choose None.`];
+  if(pin&&keyPins.anthropic)return [[],'Choose a Claude account pin or an Anthropic key set, not both.'];
+  const added=want.filter(n=>!d.providers.includes(n)), removed=d.providers.filter(n=>!want.includes(n));
+  if(added.length){steps.push({action:'grant',device,providers:added}); text.push('grant '+added.join(', '))}
+  for(const p of Object.keys(old))if(old[p]!==keyPins[p]){steps.push({action:'unpin_key_set',device,provider:p}); text.push(`unpin the ${p} key set ${old[p]}`)}
+  if(d.account_pin&&ACCOUNT_PIN(d.account_pin)!==pin){steps.push({action:'unpin_account',device}); text.push('clear the Claude account pin')}
+  for(const [p,set] of Object.entries(keyPins))if(old[p]!==set){steps.push({action:'pin_key_set',device,set}); text.push(`pin the ${p} key set ${set}`)}
+  if(pin&&ACCOUNT_PIN(d.account_pin)!==pin){const [account,mode]=pin.split('|'); steps.push({action:'pin_account',device,account,mode}); text.push(`pin Claude to ${account} (${mode})`)}
+  if(removed.length){steps.push({action:'ungrant',device,providers:removed,confirm:true}); text.push('revoke '+removed.join(', '))}
+  return [steps,null,text];
+}
+$('access-save').onclick=()=>{
   const name=accessDevice, d=ROSTER[name]; if(!d)return;
   const want=checkedOf('access-grant-',ACCESS_GRANTS), keyPins={};
-  ACCESS_KEY_PROVIDERS.forEach((p,i)=>{const v=$('access-key-pin-'+i).value; if(v)keyPins[p]=v});
-  const old=d.api_key_pins||{}, pin=$('access-pin').value, device=name, steps=[];
-  const added=want.filter(n=>!d.providers.includes(n)), removed=d.providers.filter(n=>!want.includes(n));
-  if(added.length)steps.push({action:'grant',device,providers:added});
-  for(const p of Object.keys(old))if(old[p]!==keyPins[p])steps.push({action:'unpin_key_set',device,provider:p});
-  if(d.account_pin&&ACCOUNT_PIN(d.account_pin)!==pin)steps.push({action:'unpin_account',device});
-  for(const [p,set] of Object.entries(keyPins))if(old[p]!==set)steps.push({action:'pin_key_set',device,set});
-  if(pin&&ACCOUNT_PIN(d.account_pin)!==pin){const [account,mode]=pin.split('|'); steps.push({action:'pin_account',device,account,mode})}
-  if(removed.length)steps.push({action:'ungrant',device,providers:removed,confirm:true});
-  $('access-save').disabled=true;
-  try{for(const step of steps){const r=await panelWrite('/rotate/access',step);
-      if(!r.ok){$('access-error').textContent=(r.data.error??'error '+r.status)+(steps.indexOf(step)?' (earlier changes were saved)':''); refresh(); return}}
-    $('access-form').close(); refresh()}
-  catch(err){$('access-error').textContent='request failed'} finally{$('access-save').disabled=false}};
+  ACCESS_KEY_PROVIDERS.forEach((p,i)=>{const v=$('access-key-pin-'+i).value; if(v&&want.includes(p))keyPins[p]=v});
+  const [steps,error,text]=accessSteps({...d,name},want,keyPins,want.includes('anthropic')?$('access-pin').value:'');
+  if(error){$('access-error').textContent=error; return}
+  if(!steps.length){$('access-form').close(); return}
+  $('access-form').close();
+  confirmWrite('/rotate/access',steps,'Save',`For <b>${esc(name)}</b>, at once: ${text.map(esc).join('; ')}?`)};
 $('key-sets').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-key]'); if(!b)return;
   confirmWrite('/rotate/access',{action:'remove_api_key',set:b.dataset.keySet,api_key:b.dataset.key,confirm:true},'Remove',
     `Remove API key <b>${esc(b.dataset.key)}</b> from <b>${esc(b.dataset.keySet)}</b> and delete its secret?`)};
 function clearKeyForm(){for(const id of ['key-name','key-secret','key-position'])$(id).value=''}
-$('key-add').onclick=async()=>{
+$('key-add').onclick=()=>{
   const body={action:'add_api_key',set:$('key-set').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
   const provider=$('key-provider').value.trim(), upstream=$('key-upstream').value.trim(), position=$('key-position').value;
   if(provider)body.provider=provider; if(upstream)body.upstream=upstream; if(position)body.position=Number(position)-1;
-  $('key-add').disabled=true;
-  try{const r=await panelWrite('/rotate/access',body);
-    if(r.ok){$('key-error').textContent=''; clearKeyForm(); refresh()}
-    else if(r.data.reason==='confirm')confirmWrite('/rotate/access',{...body,confirm:true},'Replace',
-      `Replace the secret of API key <b>${esc(body.api_key)}</b> in <b>${esc(body.set)}</b>?`,()=>{clearKeyForm(); refresh()});
-    else $('key-error').textContent=r.data.error??'error '+r.status}
-  catch(err){$('key-error').textContent='request failed'} finally{$('key-add').disabled=false}};
-// Restart: the gateway answers, shuts down cleanly and systemd starts it again about 10 s later.
+  if(!body.set||!body.api_key||!body.secret){$('key-error').textContent='Give the set, the key name and its secret.'; return}
+  $('key-error').textContent='';
+  const set=(ST.api_key_sets||{})[body.set], replacing=!!set&&set.keys.includes(body.api_key);
+  if(replacing)body.confirm=true;
+  confirmWrite('/rotate/access',body,replacing?'Replace':'Add key',replacing
+    ?`Replace the secret of API key <b>${esc(body.api_key)}</b> in <b>${esc(body.set)}</b>?`
+    :`Add API key <b>${esc(body.api_key)}</b> to ${set?'':'a new '}set <b>${esc(body.set)}</b>`
+      +` (${esc(set?set.provider:provider||'?')}${upstream?' at '+esc(upstream):''})`
+      +(position?`, position ${esc(position)}`:', last')+'?',()=>{clearKeyForm(); refresh()})};
+// Restart: the gateway answers, shuts down cleanly and systemd (or launchd) starts it again.
 async function waitForGateway(){
   const started=Date.now(), sleep=ms=>new Promise(r=>setTimeout(r,ms)); let down=false;
   $('restart').disabled=true;
@@ -4672,7 +4700,7 @@ async function waitForGateway(){
   $('restart-state').textContent='No answer after 2 min: check journalctl -u claude-rotate'; $('restart').disabled=false;
 }
 $('restart').onclick=()=>confirmWrite('/rotate/restart',{confirm:true},'Restart',
-  'Restart the gateway? Requests in flight finish first; new ones fail for about 10 s. The panel PIN code unlock ends.',waitForGateway);
+  'Restart the gateway? Requests in flight get up to 30 s to finish; then it is down for about 10 s plus its startup. The panel PIN code unlock ends.',waitForGateway);
 async function refresh(){
   updateQuotaRateAge();
   const sent=++refreshSent;

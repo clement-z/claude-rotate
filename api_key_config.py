@@ -422,8 +422,10 @@ def add_api_key(cfg: dict, body: dict) -> dict:
         keys.insert(len(keys) if position is None else position, name)
         cfg["api_key_sets"] = table | {set_name: spec | {"keys": keys}}
     key_sets(cfg)
+    stored = cfg["api_key_sets"][set_name]
     return done(f"API key '{name}' in '{set_name}'", set=set_name, api_key=name, replacing=replacing,
-                keys=cfg["api_key_sets"][set_name]["keys"])
+                keys=stored["keys"], provider=stored["provider"], upstream=stored.get("upstream"),
+                position=stored["keys"].index(name))
 
 
 def remove_api_key(cfg: dict, body: dict) -> dict:
@@ -468,6 +470,10 @@ def apply(cfg: dict, body: dict) -> dict:
     if action is None:
         raise ConfigError(f"action must be one of: {', '.join(ACTIONS)}")
     function, required, optional = action
+    for field, value in body.items():
+        kind = list if field == "providers" else int if field == "position" else str
+        if not (isinstance(value, kind) and type(value) is not bool):
+            raise ConfigError(f"{field} must be a {'list' if kind is list else 'whole number' if kind is int else 'string'}")
     fields = set(body) - {"action", "what"}
     if not required <= fields or fields - required - optional:
         raise ConfigError(f"{body['action']} needs {', '.join(sorted(required))}"

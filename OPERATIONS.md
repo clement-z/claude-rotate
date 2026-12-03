@@ -307,16 +307,23 @@ the address bar and polls with headers, so a reload needs the original link.
   over 100% means every account would have run out.
 - Devices: every device, and removed ones with history, with last seen, last
   model, pin, usage over 24 h, 7 d, 30 d and all time, and a 30-day cost trend.
-  **Add device** mints a key for the chosen providers and shows the key, the
-  `export` lines and the panel link once. Per device, **Access** edits its
-  providers, saved account pin and API key set pins, and **Revoke** removes its
-  key after a confirmation.
+  **Add device** mints a key for the chosen providers, after a confirmation, and
+  shows the key, the `export` lines and the panel link once. Per device,
+  **Access** edits its providers, saved account pin and API key set pins; **Save**
+  checks the combination, lists the steps in one confirmation (an unpin before the
+  revocation it needs) and sends them in order, stopping at the first refusal.
+  **Revoke** removes its key after a confirmation.
 - API keys: each set with its provider, upstream and keys in order, with
   **Remove**; a form adds a key (set, provider and upstream for a new set, name,
-  secret, order). A secret is never shown; the field is cleared once sent.
-- Gateway: **Restart gateway**, after a confirmation. The gateway answers, shuts
-  down cleanly (state saved) and systemd starts it again about 10 seconds later;
-  the panel waits until it answers. Without systemd, the gateway stays stopped.
+  secret, order) after a confirmation, or replaces an existing key's secret. A
+  secret is never shown; the field is cleared once the key is saved.
+- Gateway: **Restart gateway**, after a confirmation. The gateway answers, lets
+  requests in flight finish for up to 30 s, saves its state and exits; systemd
+  starts it again after `RestartSec` (10 s) plus its startup, and the panel waits
+  until it answers. The button shows only under systemd (`INVOCATION_ID`) or
+  launchd (`XPC_SERVICE_NAME`; the example plist has `KeepAlive`): otherwise
+  nothing would start the gateway again, `/rotate/status` has `restart_available:
+  false` and `POST /rotate/restart` answers 409 `"reason": "no_supervisor"`.
 - By model, by account (24 h), by API key and API key use by device (24 h), and
   recent switches.
 - Usage resets, the last card.
@@ -368,9 +375,12 @@ nor takes that grant from the last device holding it: both get 409 with `"reason
 warning.
 
 The rules are the admin's: a refusal is 400 with the reason and changes nothing,
-a missing confirmation adds `"reason": "confirm"`, and a failed write is 500 with
-`"reason": "storage"`. Answers carry names, never a secret. Each change is audited
-as `access_ACTION` with the names it touched. `POST /rotate/restart` with
+a missing confirmation adds `"reason": "confirm"`, a field of the wrong JSON type
+is 400, and a failed write of `access.json` is 500 with `"reason": "storage"`: the
+gateway keeps its previous tables, but a new or replaced secret may already be on
+disk and a removed one deleted. Answers carry names, never a secret. Each change
+is audited as `access_ACTION` with the names it touched, and `add_api_key` with
+the set's provider, upstream and the key's position. `POST /rotate/restart` with
 `{"confirm": true}` is audited as `restart`, answers `{"restarting": true}`, then
 shuts the gateway down cleanly.
 

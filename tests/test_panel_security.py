@@ -649,7 +649,11 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   for(const id of ['key-sets','device-grants','devices'])assert(!elements[id].innerHTML.includes('<mark'),id+' escapes names');
   field('device-name').value='phone'; field('device-grant-0').checked=true; field('device-grant-1').checked=true;
   replies['/rotate/access']=[answer(200,{lines:['  export CLAUDE_CODE_OAUTH_TOKEN='+value]})];
-  await elements['device-add'].onclick();
+  let sent=accessBodies().length;
+  elements['device-add'].onclick();
+  assert(elements.confirm.open&&elements['cf-text'].innerHTML.includes('phone')&&!elements['cf-text'].innerHTML.includes('<mark'),'adding a device asks first');
+  assert.equal(accessBodies().length,sent,'nothing sent before the confirmation');
+  await elements['cf-yes'].onclick();
   assert.deepEqual(accessBodies().pop(),{action:'add_device',device:'phone',providers:['anthropic',value]});
   assert(!elements['device-new'].hidden&&elements['device-new-lines'].textContent.includes(value)&&!elements['device-new-lines'].innerHTML);
   elements['device-new-done'].onclick();
@@ -658,21 +662,48 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(elements['access-form'].open&&!elements['access-key-pins'].innerHTML.includes('<mark')&&!elements['access-pin'].innerHTML.includes('<mark'));
   field('access-grant-0').checked=true; field('access-grant-1').checked=true;
   field('access-key-pin-0').value=value; field('access-pin').value=value+'2|strict';
-  let sent=accessBodies().length;
-  await elements['access-save'].onclick();
+  sent=accessBodies().length;
+  elements['access-save'].onclick();
+  assert(!elements['access-form'].open&&elements.confirm.open&&accessBodies().length===sent,'Save asks first, listing its steps');
+  assert(elements['cf-text'].innerHTML.includes('grant')&&elements['cf-text'].innerHTML.includes('pin Claude to')&&!elements['cf-text'].innerHTML.includes('<mark'));
+  await elements['cf-yes'].onclick();
   assert.deepEqual(accessBodies().slice(sent),[{action:'grant',device:value,providers:[value]},
     {action:'pin_key_set',device:value,set:value},{action:'pin_account',device:value,account:value+'2',mode:'strict'}]);
-  assert(!elements['access-form'].open);
+  // Unchecking a provider with a key-set pin queues the unpin before the ungrant; a bad combination sends nothing.
+  Object.assign(stats.devices[value],{providers:['anthropic',value],api_key_pins:{[value]:value},account_pin:null});
+  await timers.get(10000)();
+  elements.devices.onclick({target:{closest:()=>({dataset:{access:value}})}});
+  field('access-grant-0').checked=true; field('access-grant-1').checked=false; field('access-key-pin-0').value=value; field('access-pin').value='';
+  sent=accessBodies().length;
+  elements['access-save'].onclick();
+  await elements['cf-yes'].onclick();
+  assert.deepEqual(accessBodies().slice(sent),[{action:'unpin_key_set',device:value,provider:value},
+    {action:'ungrant',device:value,providers:[value],confirm:true}]);
+  elements.devices.onclick({target:{closest:()=>({dataset:{access:value}})}});
+  field('access-grant-0').checked=false; field('access-grant-1').checked=false;
+  sent=accessBodies().length;
+  elements['access-save'].onclick();
+  assert(elements['access-form'].open&&elements['access-error'].textContent.includes('at least one provider')&&accessBodies().length===sent);
+  elements['access-cancel'].onclick();
   elements.devices.onclick({target:{closest:()=>({dataset:{revoke:value}})}});
   assert(elements.confirm.open&&!elements['cf-text'].innerHTML.includes('<mark'));
   await elements['cf-yes'].onclick();
   assert.deepEqual(accessBodies().pop(),{action:'remove_device',device:value,confirm:true});
   field('key-set').value=value; field('key-name').value='k1'; field('key-secret').value='fake-secret';
   field('key-position').value='1'; field('key-provider').value=''; field('key-upstream').value='';
-  await elements['key-add'].onclick();
+  sent=accessBodies().length;
+  elements['key-add'].onclick();
+  assert(elements.confirm.open&&elements['cf-yes'].textContent==='Add key'&&accessBodies().length===sent,'a key is added after a confirmation');
+  await elements['cf-yes'].onclick();
   assert.deepEqual(accessBodies().pop(),{action:'add_api_key',set:value,api_key:'k1',secret:'fake-secret',position:0});
   assert.equal(field('key-secret').value,'','the secret leaves the form once sent');
-  // Restart: confirm, then wait until the gateway answers again after it was down.
+  // Restart: hidden without a service manager; otherwise confirm, then wait until the gateway answers again.
+  status.restart_available=false;
+  await timers.get(10000)();
+  assert(elements.restart.hidden&&elements['restart-state'].textContent.includes('Not available'));
+  status.restart_available=true;
+  await timers.get(10000)();
+  assert(!elements.restart.hidden);
   elements.restart.onclick();
   assert(elements.confirm.open);
   await elements['cf-yes'].onclick();

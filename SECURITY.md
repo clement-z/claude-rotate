@@ -12,6 +12,11 @@ with the `anthropic` grant, or reaches the panel as a tailnet user with
 grants and pins, add and remove API keys and restart the gateway. A new device
 key from the panel can reach every provider, so the PIN code guards every
 credential the gateway holds: keep it to the people who administer the host.
+With `panel_tailnet`, the gateway trusts `Tailscale-User-Login` from any loopback
+client (CR-028), so any process on the server, or anything that tunnels to the
+port, that knows the PIN code can add a device without a device key. The panel
+never revokes the key or `anthropic` grant of the device it runs as, nor that
+grant from the last device holding it; root's `claude-rotate-admin` can.
 
 ## Network
 
@@ -41,7 +46,11 @@ wrong codes from one identity within 15 minutes lock out that identity for 15
 minutes; 20 from everyone together lock out everyone, so one user cannot lock
 out the others with a few guesses. A restart clears lockouts. Revoking a device,
 removing a grant or an API key, replacing a key's secret and restarting also
-need `"confirm": true`, which the panel sends after its own confirmation dialog.
+need `"confirm": true`. The panel asks before every one of its writes: adding a
+device or an API key, each Access change (one dialog listing its steps), a
+revocation, a removal and a restart. A refusal of the PIN code never blocks root:
+`claude-rotate-admin` then writes the files and restarts, or does so at once with
+`--offline`.
 Answers and audit records name devices, sets and keys but carry no secret; the
 one exception is the new key `add_device` returns once, which the panel shows
 until dismissed and never stores.
