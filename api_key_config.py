@@ -11,9 +11,10 @@ from urllib.parse import urlsplit
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 PROVIDER = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-# Known providers' upstreams. A set on one stores none; that URL given with or without a
-# trailing / or /v1 is accepted and not stored. Anthropic and OpenAI take no other URL. An
-# openrouter set may store another (an EU endpoint, a proxy), as before this was a default.
+# Known providers' upstreams. A set on one stores none. Anthropic and OpenAI take no other
+# URL. An openrouter set may store another (an EU endpoint, a proxy), used as stored, as
+# before this was a default. An upstream is the URL before /v1 (clients use .../NAME/v1):
+# a URL given with a new set loses a trailing /v1; a stored one is used as it is.
 API_ORIGINS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com",
                "openrouter": "https://openrouter.ai/api"}
 FIXED_ORIGINS = {"anthropic", "openai"}
@@ -44,21 +45,28 @@ def valid_upstream(value) -> bool:
         return False
 
 
-def is_origin(provider: str, value) -> bool:
-    """Whether value is the fixed upstream of a known provider, with or without a trailing / or /v1."""
+def without_v1(url: str) -> str:
+    url = url.rstrip("/")
+    return url[:-3].rstrip("/") if url.endswith("/v1") else url
+
+
+def is_origin(provider: str, value, *, v1=False) -> bool:
+    """Whether value is a known provider's upstream up to a trailing /, or with `v1` also /v1."""
     origin = API_ORIGINS.get(provider)
     if origin is None or not valid_upstream(value):
         return False
-    text = value.rstrip("/")
-    text = text[:-3].rstrip("/") if text.endswith("/v1") else text
-    url, known = urlsplit(text), urlsplit(origin)
+    url, known = urlsplit(without_v1(value) if v1 else value.rstrip("/")), urlsplit(origin)
     return (url.scheme.lower(), url.netloc.lower(), url.path, url.query) == (known.scheme, known.netloc, known.path, "")
 
 
-def set_upstream(label: str, provider: str, upstream) -> str:
-    """The upstream a set on this provider uses; raises ConfigError naming `label`."""
+def set_upstream(label: str, provider: str, upstream, *, given=False) -> str:
+    """The upstream a set on this provider uses; raises ConfigError naming `label`. `given`: a
+    URL given with a new set, which loses a trailing /v1. Anthropic and OpenAI, which never
+    stored a URL, accept theirs with /v1 anywhere."""
+    if given and isinstance(upstream, str):
+        upstream = without_v1(upstream)
     origin = API_ORIGINS.get(provider)
-    if origin is not None and (upstream is None or is_origin(provider, upstream)):
+    if origin is not None and (upstream is None or is_origin(provider, upstream, v1=provider in FIXED_ORIGINS)):
         return origin
     if provider in FIXED_ORIGINS:
         raise ConfigError(f"{label}: {provider} always uses {origin}; leave the URL out, or give the set "
@@ -77,8 +85,8 @@ def older_release_sets(sets: dict) -> dict:
     for name, spec in sets.items():  # a malformed entry is left as it is, for the release to refuse
         if isinstance(spec, dict) and spec.get("provider") == "openrouter":
             upstream = spec.get("upstream")
-            spec = {"provider": "openrouter", "keys": spec.get("keys"), "upstream": API_ORIGINS["openrouter"]
-                    if upstream is None or is_origin("openrouter", upstream) else upstream}
+            spec = spec | {"upstream": API_ORIGINS["openrouter"]
+                           if upstream is None or is_origin("openrouter", upstream) else upstream}
         elif isinstance(spec, dict) and spec.get("provider") in API_ORIGINS:
             spec = {field: value for field, value in spec.items() if field != "upstream"}
         older[name] = spec
@@ -455,12 +463,13 @@ def add_api_key(cfg: dict, body: dict) -> dict:
         if not PROVIDER.fullmatch(provider) or provider in RESERVED:
             raise ConfigError(f"{label}: the provider name must be 1-32 lowercase ASCII letters, digits, '_' or '-', "
                               f"starting with a letter or digit, and not one of {', '.join(sorted(RESERVED))}")
-        url = set_upstream(label, provider, upstream)
-        spec = {"provider": provider, "keys": []} | ({} if url == API_ORIGINS.get(provider) else {"upstream": upstream})
+        url = set_upstream(label, provider, upstream, given=True)
+        spec = {"provider": provider, "keys": []} | ({} if url == API_ORIGINS.get(provider) else {"upstream": url})
     else:
         url = set_upstream(label, spec["provider"], spec.get("upstream"))
         if (provider is not None and provider != spec["provider"]) or (
-                upstream is not None and upstream != spec.get("upstream") and set_upstream(label, spec["provider"], upstream) != url):
+                upstream is not None and upstream != spec.get("upstream")
+                and set_upstream(label, spec["provider"], upstream, given=True) != url):
             raise ConfigError(f"{label} exists with provider {spec['provider']} at {url}; the provider and URL of "
                               "an existing set are fixed")
     replacing = name in spec["keys"]
@@ -471,7 +480,14 @@ def add_api_key(cfg: dict, body: dict) -> dict:
         keys = [k for k in spec["keys"] if k != name]
         keys.insert(len(keys) if position is None else position, name)
         cfg["api_key_sets"] = table | {set_name: spec | {"keys": keys}}
-    key_sets(cfg)
+    try:
+        key_sets(cfg)
+    except ConfigError as exc:  # say which set, as the panel and the CLI show no entry numbers
+        entry = re.match(r"api_key_sets entry (\d+)", str(exc))
+        names = list(cfg["api_key_sets"])
+        if entry is None or not 0 < int(entry[1]) <= len(names):
+            raise
+        raise ConfigError(f"API key set '{names[int(entry[1]) - 1]}'" + str(exc)[entry.end():]) from None
     stored = cfg["api_key_sets"][set_name]
     return done(f"API key '{name}' in '{set_name}'", set=set_name, api_key=name, replacing=replacing,
                 keys=stored["keys"], provider=stored["provider"], upstream=url,

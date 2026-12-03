@@ -734,11 +734,11 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   sent=accessBodies().length;
   elements['key-add'].onclick();
   assert(elements['key-error'].textContent.includes('base URL')&&accessBodies().length===sent,'Other without a URL sends nothing');
-  field('key-upstream').value=' https://lan.example/v1 ';
+  field('key-upstream').value=' https://lan.example/base/v1/ ';
   elements['key-add'].onclick();
-  assert(elements['cf-text'].innerHTML.endsWith('to a new set <b>lan</b> (lan at https://lan.example/v1), last?'),elements['cf-text'].innerHTML);
+  assert(elements['cf-text'].innerHTML.endsWith('to a new set <b>lan</b> (lan at https://lan.example/base), last?'),elements['cf-text'].innerHTML);
   await elements['cf-yes'].onclick();
-  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'lan',api_key:'k2',secret:'fake-secret',provider:'lan',upstream:'https://lan.example/v1'}]);
+  assert.deepEqual(accessBodies().slice(sent),[{action:'add_api_key',set:'lan',api_key:'k2',secret:'fake-secret',provider:'lan',upstream:'https://lan.example/base'}],'the URL before /v1 is shown and sent');
   field('key-set').value=''; elements['key-set'].onchange();
   field('key-set-name').value=value; field('key-name').value='k3'; field('key-secret').value='fake-secret';
   sent=accessBodies().length;

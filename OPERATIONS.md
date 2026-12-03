@@ -741,21 +741,23 @@ sudo claude-rotate-admin pin-api-key-set laptop router-paid
 | `openrouter` | `https://HOST/openrouter/v1` | `https://openrouter.ai/api`, or the set's `--upstream`, with Bearer auth |
 | another name | `https://HOST/NAME/v1` | the set's `--upstream` (OpenAI-compatible) with Bearer auth |
 
-A set on `anthropic`, `openai` or `openrouter` needs no `--upstream` and stores
-none. That provider's URL given anyway, with or without a trailing `/` or `/v1`, is
-accepted and not stored. `anthropic` and `openai` take no other URL: for another
-endpoint, such as a proxy, give the set a provider name of its own (for example
-`--provider myproxy --upstream https://proxy.example/v1`). An `openrouter` set may
-take another URL from the command line, such as `https://eu.openrouter.ai/api`;
-billing from OpenRouter's reported cost applies on `openrouter.ai` and
-`eu.openrouter.ai`. The panel adds `openrouter` sets on the default URL only.
+The upstream is the URL before `/v1`: a client on `https://HOST/NAME/v1/chat/completions`
+reaches `UPSTREAM/v1/chat/completions`. A URL given with a new set loses a trailing
+`/v1`; a stored one is used as it is. A set on `anthropic`, `openai` or `openrouter`
+needs no `--upstream` and stores none; that provider's URL given anyway is accepted
+and not stored. `anthropic` and `openai` take no other URL: for another endpoint,
+such as a proxy, give the set a provider name of its own (for example
+`--provider myproxy --upstream https://proxy.example`). An `openrouter` set may take
+another URL from the command line, such as `https://eu.openrouter.ai/api`; billing
+from OpenRouter's reported cost applies on `openrouter.ai` and `eu.openrouter.ai`.
+The panel adds `openrouter` sets on the default URL only.
 
 `add-api-key` reads the key from a hidden prompt, stdin or `--token-file` (through
 the running gateway, the panel PIN code comes first, then the key); the same set
 and key name replaces it, a new name is appended. The panel's API keys card does
 the same and can place a key at any position: pick a set, or New set with its name
 and provider (Anthropic, OpenAI, OpenRouter, or Other with a provider name and an
-OpenAI-compatible base URL). The URL field shows the fixed URL of a known provider
+OpenAI-compatible base URL before `/v1`). The URL field shows the fixed URL of a known provider
 and an existing set's provider and URL, read-only. `access.json` holds only the ordered
 names in `api_key_sets.SET.keys` and each device's `api_key_pins`. Key names are
 unique across sets, and sets for one provider path share an upstream. Each key is

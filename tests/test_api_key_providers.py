@@ -68,9 +68,15 @@ def test_known_providers():
     message = refusal(K.key_sets, cfg_with({"s": {"provider": "openrouter", "keys": ["k"], "extra": 1}}))
     check("unknown fields are still refused", message is not None and "api_key_sets entry 1" in message, message)
     sets = {"a": {"provider": "openrouter", "keys": ["k"]},
-            "b": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/v1", "keys": ["l"]}}
-    check("sets on the openrouter path with and without the stored origin share one upstream",
+            "b": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/", "keys": ["l"]}}
+    check("sets on the openrouter path with and without the stored default URL share one upstream",
           refusal(K.key_sets, cfg_with(sets)) is None)
+    check("a stored openrouter upstream ending in /v1 is used as stored, as before, not as the default",
+          K.set_upstream("x", "openrouter", "https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1"
+          and refusal(K.key_sets, cfg_with({"a": sets["a"], "b": sets["b"] | {"upstream": "https://openrouter.ai/api/v1"}}))
+          is not None)
+    check("anthropic and openai, which never took a URL, still accept theirs with /v1",
+          K.set_upstream("x", "openai", "https://api.openai.com/v1") == "https://api.openai.com")
 
 
 def add_body(cfg, body):
@@ -124,8 +130,34 @@ def test_add_api_key():
           and result["upstream"] == "https://eu.openrouter.ai/api", result)
     add(eu, set="eu", api_key="f", upstream="https://eu.openrouter.ai/api/")
     check("and that URL again is no change of URL", eu["api_key_sets"]["eu"]["keys"] == ["e", "f"])
-    result = add(cfg_with({}), set="lan", api_key="l", provider="lan", upstream="https://lan.test/v1/")
-    check("a custom provider's set stores its URL", result["upstream"] == "https://lan.test/v1", result)
+    eu = cfg_with({})
+    result = add(eu, set="eu", api_key="e", provider="openrouter", upstream="https://eu.openrouter.ai/api/v1/")
+    check("a URL given with a new openrouter set loses a trailing /v1",
+          eu["api_key_sets"]["eu"]["upstream"] == "https://eu.openrouter.ai/api" == result["upstream"], result)
+    lan = cfg_with({})
+    result = add(lan, set="lan", api_key="l", provider="lan", upstream="https://lan.test/base/v1/")
+    check("a new custom set stores its URL before /v1, since clients use https://HOST/NAME/v1",
+          lan["api_key_sets"]["lan"] == {"provider": "lan", "upstream": "https://lan.test/base", "keys": ["l"]}
+          and result["upstream"] == "https://lan.test/base", result)
+    stored = cfg_with({"lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["a"]}})
+    add(stored, set="lan", api_key="b", upstream="https://lan.test/v1")
+    check("an existing custom set stored with /v1 keeps it and takes its own URL again",
+          stored["api_key_sets"]["lan"] == {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["a", "b"]})
+    # Refusals of the closing check name the set they are about, not an entry number.
+    for sets, body, expected in (
+            ({"a": {"provider": "openai", "keys": ["k"]}}, {"set": "b", "api_key": "k", "provider": "openai"},
+             "API key set 'b': a key name must be unique"),
+            ({"eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["e"]}},
+             {"set": "Test", "api_key": "t", "provider": "openrouter"},
+             "API key set 'Test': sets on the same provider path must use the same upstream"),
+            ({}, {"set": "Static", "api_key": "s", "provider": "openrouter"},
+             "API key set 'Static' conflicts with an existing provider name or prefix")):
+        cfg = cfg_with(sets)
+        cfg["providers"] = {"openrouter": {"kind": "static-bearer", "upstream": "https://openrouter.ai/api",
+                                           "token_file": "tokens/or.token"}} if body["set"] == "Static" else {}
+        message = refusal(add_body, cfg, body)
+        check(f"refused by name: {expected}", message is not None and message.startswith(expected)
+              and "api_key_sets entry" not in message, message)
 
 
 def old_module():
@@ -145,21 +177,28 @@ def test_older_release_form():
     sets = {"claude": {"provider": "anthropic", "keys": ["a"]},
             "gpt": {"provider": "openai", "upstream": "https://api.openai.com/v1", "keys": ["b"]},
             "router": {"provider": "openrouter", "keys": ["c"]},
-            "router-stored": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/v1", "keys": ["d"]},
+            "router-stored": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/", "keys": ["d"]},
             "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]},
-            "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]}}
+            "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]},
+            "router-v1": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/v1", "keys": ["g"]}}
     before = deepcopy(sets)
     older = K.older_release_sets(sets)
-    check("the older form writes the default URL for an openrouter set without one or with it, keeps another, "
+    check("the older form writes the default URL for an openrouter set without one or with it up to a /, "
+          "keeps another (/v1 included) as stored, "
           "and drops it for anthropic and openai",
           older == {"claude": {"provider": "anthropic", "keys": ["a"]},
                     "gpt": {"provider": "openai", "keys": ["b"]},
                     "router": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["c"]},
                     "router-stored": {"provider": "openrouter", "upstream": "https://openrouter.ai/api", "keys": ["d"]},
                     "lan": {"provider": "lan", "upstream": "https://lan.test/v1", "keys": ["e"]},
-                    "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]}}
+                    "router-eu": {"provider": "openrouter", "upstream": "https://eu.openrouter.ai/api", "keys": ["f"]},
+                    "router-v1": {"provider": "openrouter", "upstream": "https://openrouter.ai/api/v1", "keys": ["g"]}}
           and sets == before, older)
-    paths = [{k: v for k, v in older.items() if k != "router-eu"}, {"router-eu": older["router-eu"]}]
+    check("and keeps an openrouter entry's other fields",
+          K.older_release_sets({"o": {"provider": "openrouter", "keys": ["g"], "extra": 1}})
+          == {"o": {"provider": "openrouter", "keys": ["g"], "extra": 1, "upstream": "https://openrouter.ai/api"}})
+    paths = [{k: v for k, v in older.items() if k not in ("router-eu", "router-v1")}, {"router-eu": older["router-eu"]},
+             {"router-v1": older["router-v1"]}]
     check("this release reads the older form", all(refusal(K.key_sets, cfg_with(part)) is None for part in paths))
     check("a malformed entry passes through unchanged", K.older_release_sets({"x": ["junk"]}) == {"x": ["junk"]})
     old = old_module()
@@ -198,7 +237,8 @@ def test_stored_openrouter_upstreams():
     for upstream, url, billed in (
             ("https://eu.openrouter.ai/api", "https://eu.openrouter.ai/api/v1/chat/completions", [0.25, "upstream"]),
             ("https://proxy.test/router/", "https://proxy.test/router/v1/chat/completions", [None, None]),
-            (None, "https://openrouter.ai/api/v1/chat/completions", [0.25, "upstream"])):
+            (None, "https://openrouter.ai/api/v1/chat/completions", [0.25, "upstream"]),
+            ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/v1/chat/completions", [0.25, "upstream"])):
         base = Path(tempfile.mkdtemp())
         (base / "tokens").mkdir()
         (base / "tokens" / "sub.token").write_text("fake-subscription")

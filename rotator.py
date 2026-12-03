@@ -3988,7 +3988,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #pin-form label:not([hidden]){display:grid;gap:4px;margin-top:12px}
  #pin-form select{width:100%;font:inherit;padding:4px}
  [hidden]{display:none!important}
- .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} .admin-form :is(input,select):disabled{color:var(--muted);border-style:dashed} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+ .admin-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px} .admin-form :is(input,select),#access-form select{font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px} .admin-form :is(input,select):disabled{color:var(--muted);border-style:dashed} #key-upstream{flex:1 1 16em;min-width:0} #access-form{width:400px} #access-form label{display:grid;gap:4px;margin-top:12px} #access-form fieldset{border:1px solid var(--border);border-radius:6px;margin-top:12px} #device-new pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
  #unlock-pin,#reset-form :is(input,select){font:inherit;padding:4px 6px;background:var(--page);color:var(--ink);border:1px solid var(--border);border-radius:6px}
  #unlock-pin{width:100%;margin-top:8px} #reset-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
  #reset-note{flex:1;min-width:140px} #resets td{white-space:normal;overflow-wrap:anywhere} #resets td:last-child{white-space:nowrap}
@@ -4041,7 +4041,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
   <input id="key-set-name" maxlength="64" placeholder="New set name" aria-label="New set name">
   <select id="key-provider" aria-label="Provider"></select>
   <input id="key-provider-name" maxlength="32" placeholder="Provider name" aria-label="Provider name, for an OpenAI-compatible provider" hidden>
-  <input id="key-upstream" maxlength="2048" placeholder="Base URL (OpenAI-compatible)" aria-label="Upstream URL">
+  <input id="key-upstream" maxlength="2048" placeholder="Base URL, before /v1 (OpenAI-compatible)" aria-label="Upstream URL, before /v1">
   <input id="key-name" maxlength="64" placeholder="Key name" aria-label="Key name">
   <input id="key-secret" type="password" autocomplete="off" placeholder="Secret" aria-label="Secret">
   <input id="key-position" type="number" min="1" step="1" placeholder="Order (blank: last)" aria-label="Order in the set, 1 first">
@@ -4621,6 +4621,8 @@ let refreshSent=0, refreshShown=0;  // an answer older than the one on screen is
 // Devices, grants, pins and API keys: /rotate/access, applied at once and saved in access.json.
 let ROSTER={}, accessDevice=null, DEVICE_GRANTS=[], ACCESS_GRANTS=[], ACCESS_KEY_PROVIDERS=[];
 const KEY_LABELS={anthropic:'Anthropic',openai:'OpenAI',openrouter:'OpenRouter'};
+// An upstream is the URL before /v1: clients use https://HOST/NAME/v1. The server drops it too.
+const keyBase=url=>{url=url.replace(/[/]+$/,''); return url.endsWith('/v1')?url.slice(0,-3).replace(/[/]+$/,''):url};
 let KEY_ORIGINS={}, KEY_SET_OPTIONS=null, KEY_PROVIDER_OPTIONS=null, KEY_SET_WANTED=null, KEY_FILLED={url:false,name:false};
 const checkedOf=(prefix,names)=>names.filter((n,i)=>$(prefix+i).checked);
 const ACCOUNT_PIN=p=>p?p.account+'|'+p.mode:'';
@@ -4720,7 +4722,7 @@ $('key-add').onclick=()=>{
   const chosen=$('key-set').value, sets=ST.api_key_sets||{}, set=sets[chosen], other=!set&&$('key-provider').value==='';
   const body={action:'add_api_key',set:set?chosen:$('key-set-name').value.trim(),api_key:$('key-name').value.trim(),secret:$('key-secret').value};
   const provider=set?set.provider:other?$('key-provider-name').value.trim():$('key-provider').value;
-  const url=set?set.upstream||KEY_ORIGINS[provider]||'':other?$('key-upstream').value.trim():KEY_ORIGINS[provider];
+  const url=set?set.upstream||KEY_ORIGINS[provider]||'':other?keyBase($('key-upstream').value.trim()):KEY_ORIGINS[provider];
   const position=$('key-position').value, fail=text=>{$('key-error').textContent=text};
   if(!body.set||!body.api_key||!body.secret)return fail('Give the set, the key name and its secret.');
   if(!set&&Object.hasOwn(sets,body.set))return fail(`Set ${body.set} exists: choose it in the Set list.`);

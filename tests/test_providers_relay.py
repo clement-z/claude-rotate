@@ -579,7 +579,6 @@ async def main():
           all(resp.status_code == 200 for resp, _ in finished) and gate().active == 0)
 
     check("no provider request touched the Claude state", R.STATE == start_state)
-
     check("no provider request called the Anthropic client", claude.calls == [])
 
     # 8. Provider 429s leave Claude alone

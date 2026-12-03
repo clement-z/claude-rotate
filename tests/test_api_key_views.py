@@ -5,6 +5,7 @@ audit-tail cache) or longer (the daily rollup, rebuilt from the audit log or kep
 
   python3 tests/test_api_key_views.py
 """
+import asyncio
 import copy
 import datetime as dt
 import json
@@ -13,6 +14,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -155,32 +158,77 @@ def test_periods():
           keys)
 
 
+LIMITED = {"anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-5h-utilization": "1.0",
+           "anthropic-ratelimit-unified-7d-utilization": "0.99", "anthropic-ratelimit-unified-5h-reset": "4000000000",
+           "anthropic-ratelimit-unified-7d-reset": "4000000000", "x-codex-primary-used-percent": "99",
+           "x-codex-primary-window-minutes": "10080", "x-codex-primary-reset-at": "4000000000"}
+
+
+def paid_upstream(request):
+    """An API key upstream that answers with plan quota headers: none may reach a plan's state."""
+    return httpx.Response(200, headers=LIMITED, json={"usage": {"input_tokens": 1000, "output_tokens": 500}})
+
+
+async def proxied():
+    for route in R.API_KEY_SETS.values():
+        route.client._mounts.clear()
+        route.client._transport = httpx.MockTransport(paid_upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=R.app), base_url="http://proxy") as client:
+        for path, key in (("/v1/messages", "fake-desk-key"), ("/openai/v1/responses", "fake-laptop-key")):
+            response = await client.post(path, json={"model": "paid-model"}, headers={"authorization": f"Bearer {key}"})
+            assert response.status_code == 200, (path, response.text)
+
+
 def test_live():
-    """audit() as a request ends: the rollup, burn and runway, and the weekly chart."""
+    """Proxied API key requests as they end: the rollup, burn and runway, the weekly chart."""
+    t = time.time()
+    R.STATE.setdefault("accounts", {})["sub"] = {"claims": {
+        "7d": {"utilization": 0.4, "reset": t + 3 * 86400, "seen_at": t - 60},
+        "5h": {"utilization": 0.2, "reset": t + 3600, "seen_at": t - 60}}}
+    R.RUNWAY_BURNS.clear()
     days, total = copy.deepcopy(R.ROLLUP["days"]), copy.deepcopy(R.ROLLUP["total"])
     ledgers = copy.deepcopy({k: R.ROLLUP[k] for k in ("accounts", "providers")})
-    burns, weekly = list(R.RUNWAY_BURNS), R.weekly_outlook(time.time())
-    for rec in paid(time.time()):
-        rec.pop("ts")
-        R.audit(rec)
-    check("a live API key request adds nothing to the device and model totals or the billing ledgers",
+    accounts, weekly = copy.deepcopy(R.STATE["accounts"]), R.weekly_outlook(t)
+    quotas = copy.deepcopy(getattr(R.PROVIDERS["openai"], "quotas", None))
+    asyncio.run(proxied())
+    check("a proxied API key request adds nothing to the device and model totals or the billing ledgers",
           R.ROLLUP["days"] == days and R.ROLLUP["total"] == total
           and {k: R.ROLLUP[k] for k in ("accounts", "providers")} == ledgers)
     today = time.strftime("%Y-%m-%d")
-    check("and goes to the API key ledger", requests(R.ROLLUP["api_keys"][today]["by_key"], "primary") == 2)
-    check("burn rate and runway device shares see no API key request", list(R.RUNWAY_BURNS) == burns)
+    check("and goes to the API key ledger", requests(R.ROLLUP["api_keys"][today]["by_key"], "primary") == 2
+          and requests(R.ROLLUP["api_keys"][today]["by_key"], "gpt-key") == 2)
+    check("its plan quota headers reach no account or provider quota, so the weekly chart is unchanged",
+          R.STATE["accounts"] == accounts and R.weekly_outlook(t) == weekly
+          and getattr(R.PROVIDERS["openai"], "quotas", None) == quotas, R.STATE["accounts"])
+    check("burn rate sees neither request", list(R.RUNWAY_BURNS) == [])
+    # Only the api_key_set guard keeps this one out: without a provider field it reads as a Claude request.
+    R.note_burn({"device": "desk", "path": "/v1/messages", "model": "paid-model", "api_key_set": "claude-paid",
+                 "usage": USAGE})
+    check("an API key record without a provider field is kept out of the burn by its set name",
+          list(R.RUNWAY_BURNS) == [])
     for rec in subscription(time.time())[:1]:
         rec.pop("ts")
         R.audit(rec)
     shares = R.runway_report(time.time())["anthropic"]
-    check("runway device shares list the laptop's plan request only",
-          all("desk" not in (entry.get("devices") or {}) for entry in shares.values())
-          and [burn[2] for burn in list(R.RUNWAY_BURNS)[len(burns):]] == ["laptop"], shares)
-    check("the weekly chart comes from quota readings, unchanged by API key requests",
-          R.weekly_outlook(time.time()) == weekly)
+    check("runway device shares exist and give the laptop's plan request all of it",
+          shares["default"]["devices"] == {"laptop": 1.0} and all(
+              "desk" not in (entry.get("devices") or {}) for entry in shares.values()), shares)
     stats = R.aggregate_audit()
-    check("24 h by device after the live requests: the desk still absent",
+    check("24 h by device after the proxied requests: the desk still absent",
           "desk" not in stats["by_device"] and requests(stats["api_keys"]["by_device"], "desk") == 2, stats["by_device"])
+    # Lead ruling: the last-hour counters and the token alert count API key traffic, so a
+    # runaway device on paid keys still alerts.
+    desk = stats["devices"]["desk"]
+    check("the desk's last-hour requests and tokens count its API key request",
+          desk["req_1h"] == 1 and desk["tokens_1h"] == 1500, desk)
+    limit = R.ALERT_CFG["device_tokens_per_hour"]
+    R.ALERT_CFG["device_tokens_per_hour"] = 1000
+    try:
+        alerts = [alert["text"] for alert in R.aggregate_audit()["alerts"]]
+    finally:
+        R.ALERT_CFG["device_tokens_per_hour"] = limit
+    check("and the token alert fires for a device on API keys only",
+          any(text.startswith("desk consumed 1,500 tokens") for text in alerts), alerts)
 
 
 def test_quota_rate():
