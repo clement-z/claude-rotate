@@ -219,9 +219,20 @@ the address bar and polls with headers, so a reload needs the original link.
   **Resume auto**. A reading more than 10 minutes older than the account's last
   answer shows its age.
 - OpenAI cards: meters for the plan's latest figures per limit and window
-  (5h, 7d, images 24h), warning at 90%.
-- Weekly quota chart: each provider's share of its own weekly quota used over
-  the last 7 days, with a sentence per provider above it. Anthropic is red; each
+  (5h, 7d, images 24h), warning at 90%. The images meter shows only above 5%
+  used; the images badge shows whether images work.
+- Section explanations sit behind the (i) button in each section title (Weekly
+  quota, Quota rates, Subscriptions, By model for the cost figures, Usage
+  resets): hover for the text, or press to show it under the title.
+- Weekly quota chart: one band per provider, stacked on one vertical scale: each
+  `openai-siwc` provider at the bottom, Anthropic above. A band's height is the
+  provider's weekly capacity in Claude Max weeks: the summed plan weights of the
+  enabled accounts for Anthropic (two Ultra accounts are 4), the provider's
+  `weight` for OpenAI (see [ChatGPT and Codex](#chatgpt-and-codex)). Each band
+  has its own 0% baseline and its limit line in the provider's colour, with ticks
+  at 0 and 100% (and 50% when the band has room) of that provider's own limit.
+  Inside its band, each line shows the share of the provider's weekly quota used,
+  with a sentence per provider above the chart. Anthropic is red; each
   `openai-siwc` provider is blue, its line ending at its last reading. Each has
   a dashed projection when there is enough history; the OpenAI sentence gives the
   run-out time when it comes before the window's reset, as the Anthropic one does,
@@ -232,20 +243,21 @@ the address bar and polls with headers, so a reload needs the original link.
   bottom right, or the top right at the bottom of the plot, or to the left of the
   dot when the dot is at the plot's right edge (no projection on a narrow chart);
   labels that would overlap stack in the order of their dots. An OpenAI dot shows no percentage
-  once its weekly window has reset. 100% is the limit. Red hatching (45°) marks
-  time when every Anthropic account is at its limit, blue hatching (135°) time
-  when an OpenAI provider's weekly window is at 100%, past or projected; where
-  both apply they cross. When the
-  chart is under 600 px wide it covers about 3 days either side of now. Tap or
-  hover for values. **Table** has a row every 6 hours over all the history the
-  server keeps (14 days) and the projection: a % column per provider, and an
+  once its weekly window has reset. Red hatching (45°) fills the Anthropic band
+  for time when every Anthropic account is at its limit, blue hatching (135°) an
+  OpenAI band for time when that provider's weekly window is at 100%, past or
+  projected. The switch in the title picks the range: 3, 7, 14 or 30 days back,
+  and the projection up to that many days ahead (at most 7.5). The default is
+  7 days, 3 when the chart is under 600 px wide; a choice is remembered in the
+  browser's local storage. Tap or hover for values. **Table** covers the same
+  range with a row every 3, 6, 12 or 24 hours: a % column per provider, and an
   "Anthropic used" column with the summed usage of the combined limit, such as
   "140% of 200%". After now only the projections have values; the tooltip and
   the cells of a line without one show "–". With several OpenAI providers the table can
   scroll sideways. The Anthropic line
   is `weekly` in `/rotate/status`: the enabled accounts' general weekly use
   summed against their combined capacity (each account weighted by plan),
-  sampled every 30 minutes into `usage_history.json` and kept 14 days. Its
+  sampled every 30 minutes into `usage_history.json` and kept 31 days. Its
   projection spends the last 24 h rate consume-first and drops at each projected
   reset. The OpenAI lines come from `/rotate/quota-history`, where the Codex
   weekly window (`limit` `codex`, `minutes` 10080) also carries `projection`
@@ -262,6 +274,7 @@ the address bar and polls with headers, so a reload needs the original link.
   reset time; a window already at 100% then still shows flat at 100% until its
   reset and 0 after it.
 - Quota rates: the [quota rate](#quota-rate) summary, recomputed every 10 minutes.
+  The images row shows only above 5% used.
 - Subscriptions: per account or provider with `billing`, the last 13 billing
   periods with prorated price, weekly quota use, hours at the limit and
   API-equivalent cost. The last column shows the most of the combined weekly
@@ -271,7 +284,7 @@ the address bar and polls with headers, so a reload needs the original link.
   model, pin, usage over 24 h, 7 d, 30 d and all time, and a 30-day cost trend.
 - By model, by account (24 h), by API key and API key use by device (24 h), and
   recent switches.
-- Usage resets, the last card, after the cost footnote.
+- Usage resets, the last card.
 
 The 24 h figures come from the audit log, priced at read time. Longer periods
 come from `device_usage.json` (daily totals per device and model for 31 days,
@@ -493,6 +506,16 @@ down. When a refresh answer is lost, the gateway notes it, backs off and sends t
 same refresh token once more; if OpenAI had rotated it, that try is refused as
 reused and the provider goes down.
 
+`weight` sizes the provider's band in the panel's weekly chart: its weekly
+capacity relative to a Claude Max week, where Ultra is 2. It is a positive
+number, default 1. OpenAI and Anthropic publish no common unit, so the value for
+a ChatGPT plan such as Pro is an estimate (see the research note); the panel
+demo uses 0.9:
+
+```json
+"providers": {"openai": {"kind": "openai-siwc", "weight": 0.9}}
+```
+
 Provider states in `status` and `/rotate/status`: `ok`; `unavailable` when the
 access token expired and no refresh can be made yet; `down` after a refusal or
 without a credential (503 with the reason). `unsaved` (`NOT ON DISK` in `status`)
@@ -608,8 +631,11 @@ answers, so with an images login the gateway reads it every 5 minutes from
 `https://chatgpt.com/backend-api/wham/usage`, without a model call. Whether plan
 route requests count against that `codex` limit is not documented; watch the
 weekly figure move with Codex traffic before relying on it. Up to 16 series per
-provider are kept in `provider_quota_history.json`, the latest reading per UTC
-five-minute bucket, saved during maintenance and on shutdown.
+provider are kept in `provider_quota_history.json` for 31 days: the latest reading
+per UTC five-minute bucket for the last 14 days, one per 30 minutes before that,
+saved during maintenance and on shutdown. `/rotate/quota-history` serves the
+same; a 30-day demo history of the 5-hour and weekly Codex windows is about
+345 KB (290 KB with 14 days kept, 620 KB for 31 days unthinned).
 
 ## API key sets
 
@@ -681,7 +707,7 @@ renewal date stays. Record a downgrade on the renewal date it takes effect. A
 broken entry is ignored and shown as a panel alert. Built-in plans are `pro`
 ($20, weight 0.2), `max` ($100, 1) and `ultra` ($200, 2); `weight` is weekly quota
 relative to Max and Claude plans need it. OpenAI plans need only a `price`, under
-a name of their own. The Subscriptions card flags a configured OpenAI plan that
+a name of their own; an OpenAI provider's capacity is its own `weight`. The Subscriptions card flags a configured OpenAI plan that
 differs from the one ChatGPT reports.
 
 ### Prices

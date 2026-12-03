@@ -163,15 +163,19 @@ Images and web search need a second login; see
 Open `https://HOST.TAILNET.ts.net/rotate/panel?key=DEVICE-KEY`, or set
 `panel_tailnet` to open it without a key from the tailnet
 ([SECURITY.md](SECURITY.md)). It shows when the general weekly quota runs out,
-a meter per account and quota window, and one "Weekly quota" chart: each
-provider's share of its own weekly quota used over the last 7 days and projected
-7.5 days ahead, Anthropic in red and each OpenAI (Codex) provider in blue, with a
-sentence per provider above it that says when the quota runs out. 100% is the
-limit; red hatching marks time, past or projected, when every Anthropic account
-is at its limit, and blue hatching when an OpenAI provider is at 100%. The legend
-names the lines; each line ends in a dot with its percentage. On a phone the
-chart covers about 3 days either side of now and never scrolls sideways. Tap for
-values, or switch to a table. The OpenAI cards keep their quota meters. Below
+a meter per account and quota window, and one "Weekly quota" chart with a band
+per provider: each OpenAI (Codex) provider in blue at the bottom, Anthropic in red
+above, each band as tall as that provider's weekly capacity in Claude Max weeks
+(two Ultra accounts are 4, an OpenAI provider its configured `weight`). Inside
+its band a line shows the share of the provider's own limit used, from 0 to
+100%, with a projection and a sentence per provider above the chart that says
+when the quota runs out. Red hatching marks time, past or projected, when every
+Anthropic account is at its limit, and blue hatching when an OpenAI provider is
+at 100%. The legend names the lines; each line ends in a dot with its percentage.
+A switch picks 3, 7, 14 or 30 days back (7 by default, 3 on a phone, remembered
+by the browser); the chart never scrolls sideways. Tap for values, or switch to a
+table. The OpenAI cards keep their quota meters; the images meter shows only
+above 5% used. The (i) button next to a section title explains it. Below
 come quota rates, subscriptions
 with their billing periods, devices with their pins, usage and API-equivalent
 cost by device, model and API key, recent switches, and the usage resets card
