@@ -190,7 +190,7 @@ def test_add_user_activation_and_duplicates(f):
     r = f.run("add-user", "alice-laptop")
     assert r.returncode == 0, r
     cfg = f.view()
-    assert "devices" not in f.cfg(), "devices live in access.json"
+    assert f.cfg()["devices"] == {}, "devices live in access.json; config.json keeps its copy until --finish"
     key = cfg["devices"]["alice-laptop"]
     assert key.startswith("dev-alice-laptop-") and len(key) == len("dev-alice-laptop-") + 32
     assert f"export CLAUDE_CODE_OAUTH_TOKEN={key}" in r.stdout

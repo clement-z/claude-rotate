@@ -54,9 +54,11 @@ in `0750` directories, private `0700` state and log directories, no core dumps.
 Device keys, grants, pins and API keys live in the state directory
 (`access.json`, `api-keys/`, `0600`), writable by the service user so the panel
 can change them; the account tokens and `config.json` stay read-only to it.
-`migrate-access` leaves the pre-migration config and API key files in a root-only
-`/etc/claude-rotate/pre-access-TIME/`; delete it once a rollback to an older
-release is ruled out, since it keeps revoked keys.
+`migrate-access` leaves the pre-migration config and, after `--finish`, the API key
+files in a root-only `/etc/claude-rotate/pre-access-TIME-ID/`; delete it once a
+rollback to an older release is ruled out, since it keeps revoked keys. Until
+`--finish`, `config.json` and `tokens/` still hold the devices and keys as copied:
+a device revoked in between keeps a line there, which only an older release reads.
 Give the host nothing else to do: a compromise of the process, its user or the
 host exposes every credential at once. `setup.sh` keeps a standalone checkout's
 config and tokens at `0600` in a `0700` directory; protect hand-made files the

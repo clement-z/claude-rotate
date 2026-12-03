@@ -260,6 +260,9 @@ rollback_hint() {
     [ -n "$rollback_release" ] && [ -d "$rollback_release" ] || return 0
     echo "Rollback to the release that ran before this upgrade:" >&2
     echo "  sudo systemctl stop claude-rotate.service" >&2
+    echo "  # devices and API keys back into config.json and tokens/ (only needed once access.json exists):" >&2
+    printf '  sudo %s%q -I %q migrate-access --revert\n' "${P:+CLAUDE_ROTATE_PREFIX=$P }" \
+        "$release/.venv/bin/python" "$release/deploy/claude_rotate_admin.py" >&2
     printf '  sudo ln -sfnT -- %q %q\n' "$rollback_release" "$CURRENT" >&2
     if [ "$rollback_unit" -eq 1 ]; then
         printf '  sudo install -o root -g root -m 0644 -- %q %q\n' "$ROLLBACK_UNIT" "$UNIT" >&2
@@ -270,10 +273,13 @@ rollback_hint() {
     echo "  If this upgrade changed the state format, the older release moves state.json aside as" >&2
     echo "  $P/var/lib/claude-rotate/state.json.newer-<time> and starts from default rotation state;" >&2
     echo "  move that file back to state.json before upgrading again." >&2
-    echo "  A release older than the move of devices and API keys to access.json needs the" >&2
-    echo "  pre-migration config: copy $ETC/pre-access-<time>/config.json back to $ETC/config.json and" >&2
-    echo "  its tokens/api-key.*.token files back to $ETC/tokens/ (see deploy/README.md, Rollback)." >&2
 }
+
+# --- devices and API keys: copied to the state directory ----------------------------------------
+# A copy: config.json and tokens/ stay as they are, so the running (or a rolled-back) release
+# still starts. The check below then sees the copied layout. --finish runs after activation.
+CLAUDE_ROTATE_PREFIX="$P" "$release/.venv/bin/python" -I "$release/deploy/claude_rotate_admin.py" migrate-access \
+    || die "copying devices and API keys to $P/var/lib/claude-rotate failed; config.json and tokens/ are unchanged"
 
 # --- unit, admin command, current symlink -------------------------------------------------------
 unit_changed=0
@@ -321,11 +327,6 @@ fi
 # including an unexpected one under set -e, prints the way back.
 trap 'rc=$?; [ "$rc" -eq 0 ] || rollback_hint' EXIT
 
-# --- devices and API keys move to the state directory (once) ---------------------------------
-# After the check, so a refused upgrade leaves config.json as the running release reads it.
-CLAUDE_ROTATE_PREFIX="$P" "$release/.venv/bin/python" -I "$release/deploy/claude_rotate_admin.py" migrate-access \
-    || die "moving devices and API keys to $P/var/lib/claude-rotate failed; config.json is unchanged unless the output says otherwise"
-
 install -d -o root -g root -m 0755 -- "$WRAPPER_DIR"
 wrapper_tmp=$(mktemp -- "$WRAPPER_DIR/.claude-rotate-admin.XXXXXX")
 cat > "$wrapper_tmp" <<EOF
@@ -365,6 +366,9 @@ set -e
 case "$activate_rc" in
     0)
         rm -f -- "$ROLLBACK" "$ROLLBACK_UNIT"
+        # The new release runs: config.json and tokens/ can lose the copied entries now.
+        CLAUDE_ROTATE_PREFIX="$P" "$WRAPPER" migrate-access --finish \
+            || say "warning: migrate-access --finish failed; config.json keeps its devices (ignored by this release); rerun: sudo claude-rotate-admin migrate-access --finish"
         say "installed and running. Check with: sudo claude-rotate-admin status"
         ;;
     3)

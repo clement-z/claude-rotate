@@ -64,6 +64,7 @@ TOKENS = ETC / "tokens"
 STATE_DIR = P("/var/lib/claude-rotate")
 STATE = STATE_DIR / "state.json"
 ACCESS = STATE_DIR / api_key_config.ACCESS_NAME  # devices and API key sets, once migrated
+MIGRATION = ETC / "access-migration.json"  # the copy step's record, until migrate-access --finish
 API_KEYS = STATE_DIR / api_key_config.KEYS_DIR_NAME
 STARTUP_ERROR = STATE_DIR / "startup_error.json"
 RATELIMIT_HEADERS = STATE_DIR / "ratelimit_headers.json"
@@ -316,21 +317,31 @@ def load_config(overlay=True) -> dict:
     return cfg
 
 
+def read_regular(path: Path, limit=16 * 1024 * 1024) -> str:
+    """A file the service user may have replaced: no symlink, no FIFO, a regular file only."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError("not a regular file")
+            return handle.read(limit)
+    except (OSError, UnicodeError) as exc:
+        raise Refused(f"{path} could not be read ({type(exc).__name__}: {exc})")
+
+
 def read_access() -> dict:
     refuse_symlink(ACCESS, "access file")
-    try:
-        fd = os.open(ACCESS, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as handle:
-            text = handle.read(16 * 1024 * 1024)
-    except OSError as exc:
-        raise Refused(f"{ACCESS} could not be read ({type(exc).__name__})")
-    return api_key_config.parse_access(text)
+    return api_key_config.parse_access(read_regular(ACCESS))
 
 
-def write_config(cfg: dict):
-    """Devices and API key sets stay out of config.json once access.json holds them."""
-    if ACCESS.exists():
-        cfg = {k: v for k, v in cfg.items() if k not in api_key_config.ACCESS_FIELDS}
+def write_config(cfg: dict, entries=None):
+    """Write config.json. Once access.json exists, its devices and API key sets are not written
+    here: config.json keeps the entries it has on disk (until migrate-access --finish), or the
+    given entries ({} removes them)."""
+    if ACCESS.exists() or entries is not None:
+        if entries is None:
+            entries = config_entries(json.loads(CONFIG.read_text())) if CONFIG.exists() else {}
+        cfg = {k: v for k, v in cfg.items() if k not in api_key_config.ACCESS_FIELDS} | entries
     _, gid = service_ids()
     fd, tmp = tempfile.mkstemp(dir=ETC, prefix=".config.json.", suffix=".tmp")
     try:
@@ -843,61 +854,193 @@ def store_access(doc: dict, secrets_by_name=None, removed=()):
     as_service(write)
 
 
-def migrate_access() -> bool:
-    """Move devices, grants, pins and API key sets from config.json, and the API key files
-    from tokens/, to the state directory. The config before the move and the moved key
-    files are kept in a backup directory; config.json changes only once the new files read
-    back equal. Returns whether anything moved."""
+def config_entries(raw: dict) -> dict:
+    """config.json's own devices and api_key_sets, as written there."""
+    return {field: raw[field] for field in api_key_config.ACCESS_FIELDS if field in raw}
+
+
+def token_key_files() -> list:
+    return sorted(path for path in TOKENS.iterdir()
+                  if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file())
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(read_regular(path).encode()).hexdigest()
+
+
+def new_backup(kind: str) -> Path:
+    """A root-only directory holding config.json as it is now; unique even within one second."""
+    backup = ETC / f"{kind}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+    backup.mkdir(mode=0o700)
+    write_private_file(backup / "config.json", CONFIG.read_text(), 0o600, owner_uid(), os.getegid())
+    return backup
+
+
+def read_record():
+    if not MIGRATION.exists():
+        return None
+    try:
+        record = json.loads(read_regular(MIGRATION))
+        return record if isinstance(record, dict) and isinstance(record.get("backup"), str) else None
+    except ValueError:
+        return None
+
+
+def write_record(backup: Path, raw: dict):
+    record = {"backup": backup.name, "entries": config_entries(raw),
+              "keys": {path.name: digest(path) for path in token_key_files()}}
+    write_private_file(MIGRATION, json.dumps(record), 0o600, owner_uid(), os.getegid())
+
+
+def access_differences(raw: dict, doc: dict) -> list:
+    """What config.json (and tokens/) hold differently from access.json (and api-keys/), by name."""
+    lines = []
+    for field, what in (("devices", "device"), ("api_key_sets", "API key set")):
+        mine, theirs = object_fields(raw.get(field)), doc[field]
+        for name in sorted(set(mine) | set(theirs)):
+            if name not in theirs:
+                lines.append(f"{what} '{name}' only in config.json")
+            elif name not in mine:
+                lines.append(f"{what} '{name}' only in access.json")
+            elif mine[name] != theirs[name]:
+                lines.append(f"{what} '{name}' differs")
+    for path in token_key_files():
+        copy = API_KEYS / path.name
+        if not copy.is_file():
+            lines.append(f"API key file {path.name} only in tokens/")
+        elif digest(copy) != digest(path):
+            lines.append(f"API key file {path.name} differs")
+    return lines
+
+
+def unchanged_since_copy(raw: dict, record) -> bool:
+    return (record is not None and record.get("entries") == config_entries(raw)
+            and record.get("keys") == {path.name: digest(path) for path in token_key_files()})
+
+
+def copy_access(raw: dict) -> dict:
+    """Write access.json and api-keys/ from config.json and tokens/, which stay as they are."""
     cfg = load_config(overlay=False)
-    present = [field for field in api_key_config.ACCESS_FIELDS if field in json.loads(CONFIG.read_text())]
-    key_files = sorted(path for path in TOKENS.iterdir()
-                       if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file())
-    if not present and not key_files:
-        return False
-    secrets_by_name, skipped = {}, []
-    if ACCESS.exists():
-        doc = read_access()  # moved before; the copies left in config.json are ignored
-    else:
-        doc = api_key_config.access_doc(cfg)
-        sets = api_key_config.key_sets(cfg)
-        shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR, TOKENS)
-        for spec in sets.values():
-            for name in spec["keys"]:
-                path = TOKENS / api_key_config.token_name(name)
-                if path in key_files and name not in shared and stat.S_IMODE(path.stat().st_mode) == 0o600:
-                    secrets_by_name[name] = path.read_text().strip()
-                elif path in key_files:
-                    skipped.append(name)
-    backup = None
-    if any(cfg.get(field) for field in present) or key_files:
-        backup = ETC / f"pre-access-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-        backup.mkdir(mode=0o700)
-        write_private_file(backup / "config.json", CONFIG.read_text(), 0o600, owner_uid(), os.getegid())
-    if not ACCESS.exists():
-        store_access(doc, secrets_by_name)
-    if read_access() != doc or any((API_KEYS / api_key_config.token_name(name)).read_text() != secret
+    doc = api_key_config.access_doc(raw)
+    sets = api_key_config.key_sets(cfg | {field: doc[field] for field in api_key_config.ACCESS_FIELDS})
+    shared = api_key_config.shared_key_files(cfg, sets, CONFIG.parent, STATE_DIR, TOKENS)
+    secrets_by_name = {}
+    for spec in sets.values():
+        for name in spec["keys"]:
+            path = TOKENS / api_key_config.token_name(name)
+            if path in token_key_files():
+                if name in shared or stat.S_IMODE(path.lstat().st_mode) != 0o600:
+                    out(f"warning: API key '{name}' is not usable (shared or not mode 0600); not copied")
+                else:
+                    secrets_by_name[name] = read_regular(path).strip()
+    store_access(doc, secrets_by_name)
+    if read_access() != doc or any(read_regular(API_KEYS / api_key_config.token_name(name)) != secret
                                    for name, secret in secrets_by_name.items()):
-        raise Refused(f"{ACCESS} does not read back as written; config.json unchanged"
-                      + (f", backup in {backup}" if backup else ""))
-    write_config(cfg)
-    if key_files:
-        (backup / "tokens").mkdir(mode=0o700)
-        for path in key_files:
+        raise Refused(f"{ACCESS} does not read back as written; config.json unchanged")
+    return doc
+
+
+def migrate_access(keep=None) -> bool:
+    """Copy devices, grants, pins and API key sets from config.json, and the API key files from
+    tokens/, to access.json and api-keys/. config.json and tokens/ stay as they are, so the
+    previous release still starts; migrate-access --finish removes them once the new one runs.
+    With both holding entries that differ, refuse unless keep says which wins."""
+    raw = json.loads(CONFIG.read_text())
+    present = config_entries(raw)
+    if ACCESS.exists():
+        if not present and not token_key_files():
+            return False
+        record, doc = read_record(), read_access()
+        differences = [] if unchanged_since_copy(raw, record) else access_differences(raw, doc)
+        if not differences:
+            return False
+        if keep is None:
+            raise Refused("config.json and access.json both hold devices or API keys, and they differ:\n  "
+                          + "\n  ".join(differences) + "\nchoose with claude-rotate-admin migrate-access "
+                          "--keep-config (config.json and tokens/ replace access.json) or --keep-access "
+                          "(access.json stays; --finish moves config.json's copies to the backup); nothing changed")
+        backup = new_backup("pre-access")
+        if keep == "config":
+            write_private_file(backup / "access.json", api_key_config.access_text(doc), 0o600, owner_uid(),
+                               os.getegid())
+            copy_access(raw)
+            out(f"access.json replaced from config.json; the previous access.json is in {backup}")
+        else:
+            out(f"access.json kept; config.json's differing copies stay until --finish moves them to {backup}")
+        write_record(backup, raw)
+        return True
+    if not present and not token_key_files():
+        return False
+    backup = new_backup("pre-access")
+    write_record(backup, raw)
+    copy_access(raw)
+    out(f"copied devices and API key sets to {ACCESS}, API keys to {API_KEYS}; config.json and tokens/ "
+        f"are unchanged until migrate-access --finish (backup in {backup})")
+    return True
+
+
+def finish_migration() -> bool:
+    """After the new release has started: take the copies out of config.json and move the API
+    key files from tokens/ into the copy step's backup directory."""
+    if not ACCESS.exists():
+        raise Refused("no access.json: run claude-rotate-admin migrate-access first")
+    raw = json.loads(CONFIG.read_text())
+    keys = token_key_files()
+    record = read_record()
+    if not config_entries(raw) and not keys:
+        MIGRATION.unlink(missing_ok=True)
+        return False
+    if not unchanged_since_copy(raw, record) and (differences := access_differences(raw, read_access())):
+        raise Refused("config.json changed since the copy to access.json:\n  " + "\n  ".join(differences)
+                      + "\nrun claude-rotate-admin migrate-access --keep-config or --keep-access first; nothing changed")
+    backup = ETC / record["backup"] if record and (ETC / record["backup"]).is_dir() else new_backup("pre-access")
+    write_config(raw, entries={})
+    if keys:
+        (backup / "tokens").mkdir(mode=0o700, exist_ok=True)
+        for path in keys:
             os.rename(path, backup / "tokens" / path.name)
         fsync_dir(TOKENS)
-    out(f"moved devices and API key sets to {ACCESS}" + (f" and the API keys to {API_KEYS}" if secrets_by_name else ""))
-    for name in skipped:
-        out(f"warning: API key '{name}' was not usable (shared or not mode 0600); its file is only in the backup")
-    if backup:
-        out(f"the previous config.json and API key files are in {backup}; an older release needs them back")
+    MIGRATION.unlink(missing_ok=True)
+    out(f"config.json no longer lists devices or API key sets; its previous copy and the API key files from "
+        f"tokens/ are in {backup}")
+    return True
+
+
+def revert_migration() -> bool:
+    """Back to a release older than access.json: config.json gets access.json's devices, grants,
+    pins and API key sets (changes since the upgrade included) and tokens/ the API keys; then
+    access.json moves aside, so a later upgrade copies afresh."""
+    if not ACCESS.exists():
+        return False
+    if systemctl_available() and is_active():
+        raise Refused(f"stop the service first: sudo systemctl stop {UNIT_NAME}; nothing changed")
+    doc, raw = read_access(), json.loads(CONFIG.read_text())
+    backup = new_backup("pre-revert")
+    uid, gid = service_ids()
+    for path in sorted(API_KEYS.iterdir()) if API_KEYS.is_dir() else ():
+        if api_key_config.is_token_name(path.name) and not path.is_symlink() and path.is_file():
+            write_private_file(TOKENS / path.name, read_regular(path), 0o600, uid, gid)
+    write_config(raw, entries={field: doc[field] for field in api_key_config.ACCESS_FIELDS})
+    aside = ACCESS.with_name(f"{ACCESS.name}.reverted-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
+    os.rename(ACCESS, aside)
+    fsync_dir(STATE_DIR)
+    MIGRATION.unlink(missing_ok=True)
+    out(f"config.json and tokens/ hold the devices and API keys again (previous config.json in {backup}); "
+        f"access.json moved to {aside}")
     return True
 
 
 def cmd_migrate_access(args) -> int:
     with AdminLock():
         check_fixed_tree()
-        if not migrate_access():
-            out("nothing to migrate")
+        if args.revert:
+            done = revert_migration()
+        elif args.finish:
+            done = finish_migration()
+        else:
+            done = migrate_access("config" if args.keep_config else "access" if args.keep_access else None)
+        if not done:
+            out("nothing to migrate" if not args.revert else "nothing to revert: no access.json")
     return EXIT_OK
 
 
@@ -911,7 +1054,7 @@ def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, 
     with AdminLock():
         check_fixed_tree()
         if not ACCESS.exists():
-            migrate_access()
+            migrate_access()  # a copy: config.json keeps its entries until migrate-access --finish
         cfg = load_config()
         if live_admin(cfg):
             pin = read_line("Panel PIN code: ", secret=True)
@@ -2424,8 +2567,15 @@ def build_parser():
     add("activate", cmd_activate, "enable/restart the service if the configuration is complete, else stop and disable it")
     add("check", cmd_check, "exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid")
     add("init", cmd_init, "create or adopt /etc/claude-rotate (run by install.sh)")
-    add("migrate-access", cmd_migrate_access, "move devices, grants, pins and API keys from config.json to the "
-        "state directory, keeping a backup (run by install.sh)")
+    p = add("migrate-access", cmd_migrate_access, "copy devices, grants, pins and API keys from config.json to "
+            "the state directory (run by install.sh); --finish and --revert complete or undo it")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--finish", action="store_true", help="once the new release runs: remove the copies from "
+                      "config.json and move tokens/api-key.* to the backup")
+    mode.add_argument("--revert", action="store_true", help="for an older release: put access.json's entries "
+                      "and API keys back into config.json and tokens/, and move access.json aside")
+    mode.add_argument("--keep-config", action="store_true", help="when both differ, config.json wins")
+    mode.add_argument("--keep-access", action="store_true", help="when both differ, access.json wins")
     return parser
 
 

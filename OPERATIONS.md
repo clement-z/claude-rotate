@@ -23,7 +23,7 @@ for the [panel PIN code](#panel-pin-code) and go through the gateway, which appl
 the change at once, without a restart, and they print `gateway updated: ... is
 live`; `--no-restart` changes nothing there. Otherwise they write the files as the
 service user and restart as above. On a host not yet migrated they run
-`migrate-access` first.
+`migrate-access` first, which copies and leaves `config.json` as it is.
 
 | Command | What it does |
 | --- | --- |
@@ -46,7 +46,7 @@ service user and restart as above. On a host not yet migrated they run
 | `activate` | Validate `config.json` after a manual edit, then enable and restart the service, or stop and disable it if the configuration is not ready. |
 | `check` | Exit 0 if the configuration is complete, 3 if setup is needed, 1 if invalid. Run it before `activate` after a hand edit. |
 | `init` | Create or adopt `/etc/claude-rotate`; run by `install.sh`. |
-| `migrate-access` | Move `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory. The previous `config.json` and the moved key files stay in `/etc/claude-rotate/pre-access-TIME/`; `config.json` changes only after the new files read back equal. Run by `install.sh`; a second run does nothing. |
+| `migrate-access [--finish\|--revert\|--keep-config\|--keep-access]` | Copy `devices` and `api_key_sets` from `config.json`, and the `tokens/api-key.*.token` files, to `access.json` and `api-keys/` in the state directory, keeping `config.json` in `/etc/claude-rotate/pre-access-TIME-ID/`; `config.json` and `tokens/` stay as they are. `--finish`, once the new release runs, removes the copies from `config.json` and moves the key files into that backup. `--revert`, with the service stopped, puts `access.json`'s entries and keys back into `config.json` and `tokens/` for an older release and renames `access.json`. When both hold differing entries it refuses and lists their names; `--keep-config` or `--keep-access` chooses. `install.sh` runs the copy and `--finish`; reruns do nothing. |
 
 The service runs only with at least one enabled account token and one device
 key; otherwise the admin stops and disables it, so an unconfigured install does
@@ -137,7 +137,8 @@ Devices, their grants and pins, and the [API key sets](#api-key-sets) live in
 `/var/lib/claude-rotate/access.json` (`{"version": 1, "devices": {...},
 "api_key_sets": {...}}`, the config's form) and their secrets in
 `/var/lib/claude-rotate/api-keys/`, owned by the service user with mode `0600`.
-`install.sh` moves them there once with `migrate-access`. The gateway reads
+`install.sh` copies them there once with `migrate-access` and, after the new
+release has started, removes the copies with `migrate-access --finish`. The gateway reads
 `access.json` when it exists and ignores, with a startup warning, any `devices` or
 `api_key_sets` left in `config.json`; without it, it reads `config.json`, and its
 first live change writes `access.json` from what it runs on. A change from the

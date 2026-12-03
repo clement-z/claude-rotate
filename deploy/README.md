@@ -26,11 +26,15 @@ existing one and normalizes its ownership and modes. Before an upgrade changes
 anything it records the running release and its unit in
 `/opt/claude-rotate/rollback` and `rollback.service`, then checks the
 configuration as the service user with the new unit's environment and drop-ins.
-Once the check passes it runs `claude-rotate-admin migrate-access`, which moves
-devices, grants, pins and API key sets out of `config.json` into the state
-directory once (see [Upgrade and rollback](#upgrade-and-rollback)) and prints
-where it kept the previous config; then it installs the admin command, switches
-`current` atomically and restarts. A fresh install stays disabled and stopped and prints
+Before that check it runs `claude-rotate-admin migrate-access`, which copies
+devices, grants, pins and API key sets from `config.json` and `tokens/` into the
+state directory and leaves both as they are, so the check sees the copied layout
+and the running release still starts from `config.json` (see [Upgrade and
+rollback](#upgrade-and-rollback)). Once the check passes it installs the admin
+command, switches `current` atomically and restarts. Only when the new release is
+running does it run `migrate-access --finish`, which takes the copies out of
+`config.json` and moves `tokens/api-key.*.token` into the backup directory; a
+failed `--finish` is a warning, and the release ignores the copies until a rerun. A fresh install stays disabled and stopped and prints
 `installed: setup needed`.
 
 The installer refuses to proceed when the unit, the admin wrapper or `current`
@@ -69,7 +73,7 @@ space, restart counts and `storage_errors`.
 | `/usr/local/sbin/claude-rotate-admin` | root `0755` | Runs the admin from `current` with the release's interpreter |
 | `/etc/systemd/system/claude-rotate.service` | root `0644` | Copy of `deploy/claude-rotate.service` |
 | `/etc/claude-rotate/`, `tokens/` | `root:claude-rotate 0750` | `config.json`, account and static bearer tokens (`0640 root:claude-rotate`); before migration, API keys `tokens/api-key.KEY.token` (service user, `0600`) |
-| `/etc/claude-rotate/pre-access-TIME/` | root `0700` | Left by `migrate-access`: `config.json` as it was before the move and the moved `tokens/api-key.*.token` files; needed only to roll back to an older release |
+| `/etc/claude-rotate/pre-access-TIME-ID/` | root `0700` | Left by `migrate-access`: `config.json` as it was before the copy, and after `--finish` the `tokens/api-key.*.token` files it moved; `access-migration.json` (root `0600`) records it between the copy and `--finish`. `pre-revert-TIME-ID/` holds `config.json` before a `--revert`. |
 | `/var/lib/claude-rotate/` | `claude-rotate 0700` | `access.json` (devices, grants, pins, API key sets), `api-keys/api-key.KEY.token` (`0700` directory), `state.json`, `credentials/` (ChatGPT and Codex logins), `device_usage.json`, `usage_history.json`, `usage_resets.json`, `provider_quotas.json`, `provider_quota_history.json`, `ratelimit_headers.json`, `open_alerts.json`, `storage_errors.json`; files `0600` |
 | `/var/log/claude-rotate/` | `claude-rotate 0700` | `audit.jsonl` and its rotations |
 
@@ -214,18 +218,23 @@ State and config compatibility must be checked per release:
 - From usage resets on, every panel write needs the panel PIN code: run
   `set-panel-pin` after upgrading, and add `reset_expiring` to
   `alerts.webhook.events` if that list is explicit.
-- Before devices and API keys moved to the state directory: `install.sh` ran
-  `migrate-access`, which took `devices` and `api_key_sets` out of `config.json`
-  and moved `tokens/api-key.*.token` into `/etc/claude-rotate/pre-access-TIME/`.
-  An older release finds no devices in `config.json` and does not start. To roll
-  back, stop the service, copy `pre-access-TIME/config.json` back to
-  `/etc/claude-rotate/config.json` (`0640 root:claude-rotate`) and
-  `pre-access-TIME/tokens/*` back to `tokens/` (service user, `0600`), then
-  switch `current`. Devices, keys and pins changed since the upgrade are only in
-  `/var/lib/claude-rotate/access.json` and `api-keys/`; carry them over by hand.
-  The older release ignores those files; delete them before upgrading again only
-  if `config.json` is now the copy to keep, because `migrate-access` keeps an
-  existing `access.json` and only removes the config copies.
+- Before devices and API keys moved to the state directory: until the new release
+  has started, `config.json` and `tokens/` keep their devices and keys, so the
+  printed rollback commands work as they are. After `--finish`, an older release
+  finds no devices in `config.json` and does not start. To roll back, stop the
+  service and, before switching `current`, run the new release's admin:
+  `sudo /opt/claude-rotate/releases/NEW/.venv/bin/python -I
+  /opt/claude-rotate/releases/NEW/deploy/claude_rotate_admin.py migrate-access
+  --revert` (`install.sh` prints it with the path filled in). It keeps the current
+  `config.json` in `pre-revert-TIME-ID/`, writes `access.json`'s devices, grants,
+  pins and API key sets into it (changes since the upgrade included, so a
+  revocation holds), copies `api-keys/` back to `tokens/` (service user, `0600`)
+  and renames `access.json` to `access.json.reverted-TIME`, so the next upgrade
+  copies afresh. Other config changes since the upgrade (accounts, PIN code, URL)
+  stay. If both `config.json` and `access.json` hold entries that differ, for
+  example after a hand restore of an old `config.json`, `migrate-access` and
+  `install.sh` refuse and list the differing names: choose with `migrate-access
+  --keep-config` or `--keep-access`.
 - A credential from a build that kept it at `<state dir>/<provider>-credential.json`
   or in `credential_file`: remove `credential_file`, stop the service, and install
   the server's last copy (not the sign-in machine's, which is spent) with

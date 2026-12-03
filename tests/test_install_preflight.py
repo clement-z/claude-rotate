@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from test_access_admin import old_release_starts
 from test_admin import Fixture
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,7 +89,19 @@ def upgrade_case(name, *, problem):
         f.config.write_text(json.dumps({
             "accounts": [{"name": "example", "token_file": "fake-account", "weight": 0 if problem in ("config", "missing-token-config") else 1}],
             "devices": {"fixture": "fake-device"},
+            "api_key_sets": {"paid": {"provider": "anthropic", "keys": ["k1"]}},
         }))
+        (f.tokens / "api-key.k1.token").write_text("fake-k1")
+        (f.tokens / "api-key.k1.token").chmod(0o600)
+
+        def previous_release_starts():
+            """config.json and tokens/ as the release before access.json needs them."""
+            cfg = json.loads(f.config.read_text())
+            kept = (cfg.get("devices") == {"fixture": "fake-device"} and "paid" in cfg.get("api_key_sets", {})
+                    and (f.tokens / "api-key.k1.token").read_text() == "fake-k1")
+            # A config error or a missing token stops the previous release too; that is not the copy's doing.
+            return kept and (problem in ("config", "missing-token-config") or missing_token
+                             or old_release_starts(f.config))
         if problem == "drop-in":
             drop_ins = unit.with_suffix(".service.d")
             drop_ins.mkdir()
@@ -197,18 +210,28 @@ os.execve(arg, [arg, *args], env)
             assert r.returncode == 1 and errors[problem].lower() in r.stderr.lower(), r
             assert current.resolve() == previous and unit.read_text() == old_unit
             # A refused upgrade leaves the devices where the running release reads them.
-            assert "devices" in json.loads(f.config.read_text()) and not f.access.exists()
+            assert previous_release_starts()
             assert not any(line.startswith(("start", "restart")) for line in f.calls()), f.calls()
         else:
             assert r.returncode == 1 and "did not start" in r.stderr, r
             assert current.resolve() == release
             assert_rollback_hint(r)
-            # The devices moved before activation; the output names the backup an older release needs.
-            backup = next(f.etc.glob("pre-access-*"))
-            moved = first.stdout if problem == "interrupted" else r.stdout  # an interrupted run moved them first
-            assert f"are in {backup}" in moved and "pre-access-<time>/config.json" in r.stderr, (moved, r)
-            assert "devices" not in json.loads(f.config.read_text())
+            # Copied, not moved: the release before still starts, and the hint can put back
+            # what changed in access.json since.
             assert json.loads(f.access.read_text())["devices"] == {"fixture": "fake-device"}
+            assert previous_release_starts()
+            hint = r.stderr.splitlines()
+            revert = next(line for line in hint if "migrate-access --revert" in line)
+            assert hint.index(revert) < next(i for i, line in enumerate(hint) if "ln -sfnT" in line), r.stderr
+            assert str(release / "deploy/claude_rotate_admin.py") in revert
+            doc = json.loads(f.access.read_text())
+            doc["devices"]["added-after"] = "fake-device-2"
+            f.access.write_text(json.dumps(doc))
+            reverted = subprocess.run(["bash", "-c", revert.strip().removeprefix("sudo ")], env=f.env, text=True,
+                                      capture_output=True, timeout=30)
+            assert reverted.returncode == 0 and not f.access.exists(), reverted
+            assert json.loads(f.config.read_text())["devices"] == {"fixture": "fake-device", "added-after": "fake-device-2"}
+            assert old_release_starts(f.config) and (f.tokens / "api-key.k1.token").read_text() == "fake-k1"
             assert "restart claude-rotate.service" in f.calls()
             if problem == "startup":
                 # A rerun after the failed start, with a different unit installed meanwhile,
@@ -224,6 +247,10 @@ os.execve(arg, [arg, *args], env)
                                       capture_output=True, timeout=30)
                 assert done.returncode == 0, done
                 assert not (opt / "rollback").exists() and not (opt / "rollback.service").exists()
+                # Activated: --finish takes the copies out of config.json and tokens/ into the backup.
+                assert "devices" not in json.loads(f.config.read_text()) and not list(f.tokens.glob("api-key.*"))
+                assert any((b / "tokens/api-key.k1.token").exists() for b in f.etc.glob("pre-access-*")), done
+                assert "added-after" in json.loads(f.access.read_text())["devices"]
         print(f"ok   {name}")
     finally:
         f.cleanup()
