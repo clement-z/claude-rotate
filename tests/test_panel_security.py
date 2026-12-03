@@ -626,8 +626,12 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('panel che
   assert(!elements['unlock-form'].open&&!elements['reset-add'].disabled);
   status.panel_pin_configured=false;
   await timers.get(10000)();
-  assert(elements['reset-hint'].textContent.includes('set-panel-pin'));
+  assert(elements['reset-warning'].textContent.startsWith('Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'),
+    'without a PIN code the instruction is visible, not behind (i)');
+  status.panel_pin_configured=true;
+  await timers.get(10000)();
   assert.equal(elements['reset-warning'].textContent,'');
+  status.panel_pin_configured=false;
   status.usage_resets_unsaved=true;
   await timers.get(10000)();
   assert(elements['reset-warning'].textContent.includes('not saved'),'changes only in memory are flagged');

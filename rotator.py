@@ -3793,17 +3793,17 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 </section>
 <section class="accounts" id="accounts"></section>
 <section class="accounts" id="oai"></section>
-<section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart" title="Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.">i</button>
+<section class="card"><h2>Weekly quota <button class="info" id="i-weekly" aria-expanded="false" aria-controls="h-weekly" aria-label="About the weekly quota chart">i</button>
  <span class="seg" id="wk-range"></span><button class="linkbtn" id="tbl">Table</button></h2>
  <div class="help muted small" id="h-weekly" hidden>Each band is one provider's weekly quota, its height in proportion to the provider's capacity: a Claude Max week is 1, Ultra 2, and an OpenAI provider counts its weight from config.json. The lines show the share of each provider's own weekly limit used, with the latest value at the end. Anthropic sums its enabled accounts. Dashed: the last 24 h rate carried forward, spending the account whose weekly reset comes first. Hatched: every Anthropic account at its limit, or an OpenAI provider at 100%.</div>
  <div id="weekly">collecting data</div><div class="tip" id="tip"></div></section>
-<section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates" title="Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
+<section class="card"><h2>Quota rates <button class="info" id="i-rates" aria-expanded="false" aria-controls="h-rates" aria-label="About quota rates">i</button> <span id="quota-rate-age" class="muted" style="font-weight:400"></span></h2>
  <div class="help muted small" id="h-rates" hidden>Value is API-equivalent dollars at list prices per subscription dollar at full use of the window. Fable 7d assumes Fable-only use of the Fable allowance. Estimates skip detected outside-only rises and split at mid-window credits. Add billing to an account or OpenAI provider in config.json to show its value. See claude-rotate-admin quota-rate for details. The images row appears above 5% used.</div>
  <p id="quota-rate-empty" class="muted">Computing…</p>
  <table id="quota-rates" class="cards"></table><div id="quota-rate-fits" class="muted small"></div>
  <div id="quota-rate-errors" class="muted small"></div>
 </section>
-<section class="card"><h2>Subscriptions <button class="info" id="i-billing" aria-expanded="false" aria-controls="h-billing" aria-label="About subscriptions" title="Billing periods at USD list prices. Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.">i</button></h2>
+<section class="card"><h2>Subscriptions <button class="info" id="i-billing" aria-expanded="false" aria-controls="h-billing" aria-label="About subscriptions">i</button></h2>
  <div class="help muted small" id="h-billing" hidden>Billing periods at USD list prices. Weekly use: the share of its weekly quota the account used over the period, and in its busiest 7 days. All accounts: the same for the combined weekly quota, then with this account on the next plan down or up. An average over 100% cannot last (&#9888;); a busiest week over 100% can fit across weekly resets but means time at the limit.</div><div id="billing"></div></section>
 <section class="card"><h2>Devices</h2><table id="devices" class="cards"></table></section>
 <section class="split" id="api-key-costs" hidden>
@@ -3811,12 +3811,12 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  <div class="card"><h2>API key use by device, 24 h</h2><table id="api-key-devices" class="cards"></table></div>
 </section>
 <section class="split">
- <div class="card"><h2>By model <button class="info" id="i-costs" aria-expanded="false" aria-controls="h-costs" aria-label="About cost-equivalent figures" title="Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.">i</button> <span class="seg" id="period"></span></h2>
+ <div class="card"><h2>By model <button class="info" id="i-costs" aria-expanded="false" aria-controls="h-costs" aria-label="About cost-equivalent figures">i</button> <span class="seg" id="period"></span></h2>
  <div class="help muted small" id="h-costs" hidden>Cost-equivalent uses API list prices. The 24 h view uses current prices. Stored daily and all-time totals and billing periods keep prices from when requests were recorded. If the usage file is lost, startup rebuilds these figures from retained audit logs at current prices.</div><table id="models"></table></div>
  <div class="card"><h2>By account, 24 h</h2><table id="by-account"></table><h2 style="margin-top:20px">Recent switches</h2><div class="timeline" id="events"></div></div>
 </section>
-<section class="card"><h2>Usage resets <button class="info" id="i-resets" aria-expanded="false" aria-controls="h-resets" aria-label="About usage resets" title="Banked resets recorded by hand, with reminders before they expire. Changes need the panel PIN code; one entry unlocks them for 5 minutes.">i</button></h2>
- <div class="help muted small" id="h-resets" hidden>Banked resets recorded by hand, with reminders before they expire. <span id="reset-hint">Changes need the panel PIN code; one entry unlocks them for 5 minutes.</span></div>
+<section class="card"><h2>Usage resets <button class="info" id="i-resets" aria-expanded="false" aria-controls="h-resets" aria-label="About usage resets">i</button></h2>
+ <div class="help muted small" id="h-resets" hidden>Banked resets recorded by hand, with reminders before they expire. Changes need the panel PIN code; one entry unlocks them for 5 minutes.</div>
  <table id="resets" class="cards"></table>
  <div id="reset-form"><select id="reset-target" aria-label="Account or provider"></select>
   <select id="reset-type" aria-label="Type"><option value="5h">5h</option><option value="weekly">weekly</option><option value="fable">Fable</option></select>
@@ -4265,8 +4265,9 @@ $('tbl').onclick=()=>{showTable=!showTable; $('tbl').textContent=showTable?'Char
 $('period').onclick=e=>{const p=e.target.dataset&&e.target.dataset.p; if(p){period=p; refresh()}};
 $('wk-range').onclick=e=>{const r=e.target.dataset&&e.target.dataset.r;
   if(r){range=r; try{localStorage.setItem('claude-rotate.weekly-range',r)}catch(err){} refreshWeekly()}};
-// (i) buttons: each shows or hides its section's explanation.
+// (i) buttons: each shows or hides its section's explanation, which is also its hover title.
 for(const k of ['weekly','rates','billing','costs','resets']){let open=false; const b=$('i-'+k);
+  b.title=$('h-'+k).textContent;
   b.onclick=()=>{open=!open; $('h-'+k).hidden=!open; b.setAttribute('aria-expanded',String(open))}}
 const eligible=a=>Object.entries(a.eligible_by_family||{}).filter(([,ok])=>ok).map(([f])=>f);
 function confirmWrite(path,body,yes,text){
@@ -4299,14 +4300,12 @@ function renderResets(st){
   const targets=Object.entries(st.reset_targets||{}), select=$('reset-target'), keep=select.value;
   const options=targets.map(([n,k])=>`<option value="${esc(n)}">${esc(n)} (${k==='claude'?'Claude':'Codex'})</option>`).join('');
   if(select.innerHTML!==options){select.innerHTML=options; if(targets.some(([n])=>n===keep))select.value=keep}
-  $('reset-warning').textContent=[st.usage_resets_unsaved
+  $('reset-warning').textContent=[st.panel_pin_configured===false
+    ?'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.':'',st.usage_resets_unsaved
     ?'Changes are in memory only, not saved to usage_resets.json: they are lost if the gateway restarts. Check the data disk.':'',
     st.reset_reminders_enabled===false
     ?'No reminders will be sent: configure alerts.webhook, and add reset_expiring to its events list if it has one.':''
   ].filter(Boolean).join(' ');
-  $('reset-hint').textContent=st.panel_pin_configured===false
-    ?'Panel changes need a panel PIN code: run sudo claude-rotate-admin set-panel-pin.'
-    :'Changes need the panel PIN code; one entry unlocks them for 5 minutes.';
 }
 $('resets').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-reset-apply],button[data-reset-delete]'); if(!b) return;
   const apply=b.dataset.resetApply!=null, id=apply?b.dataset.resetApply:b.dataset.resetDelete;

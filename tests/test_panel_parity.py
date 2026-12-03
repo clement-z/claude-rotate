@@ -1,5 +1,6 @@
 """The weekly chart's stacked provider bands, its range switch, the images rows and the (i) explanations."""
 import ast
+import html
 import json
 import os
 import re
@@ -18,13 +19,14 @@ def main():
     pairs = []
     for b in buttons:
         bid, target = re.search(r'id="([^"]+)"', b), re.search(r'aria-controls="([^"]+)"', b)
-        assert bid and target and 'aria-expanded="false"' in b and re.search(r'title="[^"]{20,}"', b), b
-        assert re.search(r'<div class="help[^"]*" id="' + target[1] + r'" hidden>', main_html), "hidden text for " + b
-        pairs.append([bid[1], target[1]])
+        assert bid and target and 'aria-expanded="false"' in b and "title=" not in b, "one copy of the text: " + b
+        text = re.search(r'<div class="help[^"]*" id="' + target[1] + r'" hidden>(.*?)</div>', main_html, re.S)
+        assert text, "hidden text for " + b
+        pairs.append([bid[1], target[1], html.unescape(re.sub(r"<[^>]+>", "", text[1]))])
     # Explanations live only in the (i) texts.
-    outside = re.sub(r'<div class="help[^"]*" id="[^"]+" hidden>.*?</div>| title="[^"]*"', '', main_html, flags=re.S)
+    outside = re.sub(r'<div class="help[^"]*" id="[^"]+" hidden>.*?</div>', '', main_html, flags=re.S)
     for text in ("share of each provider", "Value is API-equivalent dollars", "Cost-equivalent uses API list prices",
-                 "Banked resets recorded by hand", "Billing periods", "reset-hint"):
+                 "Banked resets recorded by hand", "Billing periods", "unlocks them for 5 minutes"):
         assert text in main_html, "explanation kept: " + text
         assert text not in outside, "explanation left inline: " + text
     assert not re.search(r'<p class="muted[^"]*"(?! id="quota-rate-empty")', outside), "an explanatory paragraph is inline"
@@ -89,6 +91,7 @@ function load(width){
                   createElement:()=>new Element()};
   elements.weekly=new Element(); elements.weekly.clientWidth=width;
   elements.tip=new Element(); elements.tip.parentNode=new Element();
+  for(const [,target,text] of pairs) (elements[target]=new Element()).textContent=text;  // the page's static text
   const context=vm.createContext({URL,URLSearchParams,localStorage,location:{search:'',href:'http://proxy/rotate/panel'},
     history:{replaceState(){}},document,window:{addEventListener(){}},setInterval:(f,ms)=>timers.set(ms,f),setTimeout:(f,ms)=>timers.set(ms,f),
     fetch:async url=>({ok:true,json:async()=>url==='/rotate/status'?status:url==='/rotate/quota-history'?quotaHistory:url==='/rotate/quota-rate'?quotaRate():{}})});
@@ -191,8 +194,9 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
     assert(card.includes('images ok')&&rates.includes('>u1<'),'the images badge and other rows stay');
   }
   // Every (i) button toggles its text.
-  for(const [button,target] of pairs){
+  for(const [button,target,text] of pairs){
     const b=p.elements[button], t=p.context.document.getElementById(target);
+    assert(b.title===text&&text.length>40,button+' hover title is its explanation: '+b.title);
     assert.equal(typeof b.onclick,'function',button+' has a handler');
     b.onclick(); assert(t.hidden===false&&b['aria-expanded']==='true',button+' opens');
     b.onclick(); assert(t.hidden===true&&b['aria-expanded']==='false',button+' closes');
