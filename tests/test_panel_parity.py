@@ -33,6 +33,7 @@ def main():
     seg = re.search(r'<span class="seg" id="wk-range" role="group" aria-label="[^"]+">(.*?)</span>', main_html)
     assert seg and re.findall(r'<button id="wk-r(\d+)" data-r="(\d+) d" aria-pressed="false">\2 d</button>', seg[1]) \
         == [(d, d) for d in ("3", "7", "14", "30")], "the range switch is static, a labelled group of four toggle buttons"
+    assert re.search(r"\.info\{width:24px;height:24px;", panel), "the (i) tap target is at least 24 px"
     script = panel.split("<script>", 1)[1].split("</script>", 1)[0]
     assert "Weekly use: the share" not in script, "the billing explanation is not rendered under the tables"
     node = shutil.which("node")
@@ -197,6 +198,13 @@ process.on('exit',()=>{if(!finished&&!process.exitCode){console.error('parity ch
   p=load(360);
   await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
   assert.equal(p.run('WK.x0'),now-3*D,'a narrow chart defaults to 3 d');
+  for(const junk of ['constructor','toString','__proto__','90 d']){
+    store.set('claude-rotate.weekly-range',junk);
+    p=load(360);
+    await p.timers.get(10000)(); await p.timers.get(60000)(); await tick();
+    assert.equal(p.run('WK.x0'),now-3*D,'a stored '+junk+' falls back to the default');
+  }
+  store.clear();
   // Images: the meter and the quota-rate row show only above 5%; the badge stays.
   for(const [u,shown,passed] of [[0,false],[5,false],[6,true],[null,false],[40,false,true]]){
     setImages(u,passed);

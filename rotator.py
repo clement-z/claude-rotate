@@ -3779,7 +3779,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  #quota-rates td:is(:nth-child(-n+2),:nth-child(7)){white-space:normal;overflow-wrap:anywhere}
  #quota-rate-fits{overflow-wrap:anywhere}
  #quota-rate-fits div{margin-top:6px}
- .info{width:18px;height:18px;padding:0;border-radius:50%;border:1px solid var(--axis);background:none;color:var(--ink2);font:italic 600 11px/1 Georgia,serif;cursor:pointer}
+ .info{width:24px;height:24px;padding:0;border-radius:50%;border:1px solid var(--axis);background:none;color:var(--ink2);font:italic 600 12px/1 Georgia,serif;cursor:pointer}
  .info[aria-expanded="true"]{background:var(--grid);color:var(--ink)} .info:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
  .help{margin:-4px 0 12px;max-width:80ch}
  .seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-left:auto}
@@ -3807,6 +3807,7 @@ PANEL_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
  @media (max-width:600px){main{padding:12px 12px 32px;gap:12px}.card{padding:14px} .card h2{gap:6px} .seg button{padding:4px 7px}.cards tr{grid-template-columns:repeat(2,minmax(0,1fr))}
   th,td{padding:8px 6px} .split :is(th,td):nth-child(4){display:none}}
  @media (max-width:900px){.claim-meter .meter-row{grid-template-columns:66px 1fr}}
+ @media (max-width:400px){.card h2{gap:4px} .seg button{padding:4px 5px}}
 </style></head><body><main>
 <header><h1>claude-rotate</h1><span class="muted" id="host"></span><span id="pills"></span><span class="spacer"></span><span class="muted small" id="upd"></span></header>
 <div id="alerts"></div>
@@ -3876,7 +3877,7 @@ history.replaceState(null, '', cleanURL.pathname + cleanURL.search + cleanURL.ha
 const $=id=>document.getElementById(id), H=3600, D=86400, PERIODS={'24 h':'24h','7 d':'7d','30 d':'30d','All time':'all'};
 const RANGES={'3 d':3,'7 d':7,'14 d':14,'30 d':30};
 let range=null;  // the weekly chart's range; null picks by width
-try{range=RANGES[localStorage.getItem('claude-rotate.weekly-range')]?localStorage.getItem('claude-rotate.weekly-range'):null}catch(err){}
+try{const stored=localStorage.getItem('claude-rotate.weekly-range'); range=Object.hasOwn(RANGES,stored)?stored:null}catch(err){}
 let period='7 d', showTable=false, WK=null, ST={}, PENDING=null, weeklySelection=null;
 let quotaHistory=null, quotaHistoryFailed=false;
 let quotaRateComputedAt=null;
