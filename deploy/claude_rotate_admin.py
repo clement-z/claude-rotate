@@ -1054,6 +1054,7 @@ def change_access(args, body: dict, what: str, read_secret=None) -> tuple[dict, 
     with AdminLock():
         check_fixed_tree()
         if not ACCESS.exists():
+            api_key_config.apply(load_config(), dict(body))  # a refusal writes nothing, not even the copy
             migrate_access()  # a copy: config.json keeps its entries until migrate-access --finish
         cfg = load_config()
         if live_admin(cfg):

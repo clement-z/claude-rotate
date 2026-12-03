@@ -248,6 +248,10 @@ def test_commands_migrate_first():
     try:
         legacy(f)
         f.set_active(False)
+        before = f.snapshot()
+        r = f.run("add-user", "laptop", "--no-restart")
+        check("a refused device command on an unmigrated host writes nothing, not even the copy",
+              r.returncode == 1 and "already exists" in r.stderr and f.snapshot() == before, r)
         r = f.run("add-user", "phone", "--no-restart")
         check("a device command on an unmigrated host copies first and changes access.json only",
               r.returncode == 0 and "pre-access-" in r.stdout and "export CLAUDE_CODE_OAUTH_TOKEN=" in r.stdout

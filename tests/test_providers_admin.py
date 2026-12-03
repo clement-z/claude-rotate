@@ -303,11 +303,11 @@ def test_add_user_providers():
     check("the provider's base URL is named and the object entry passes readiness",
           "openai: base URL http://<this-host>:8484/openai/v1" in r.stdout and "is live" in r.stdout, r.stdout)
     for n, value in enumerate(("", ",", "openai,", " , openai", "openai,openai", "nope", "openai,nope")):
-        before = f.config.read_bytes()
+        before = f.snapshot()
         reset(f)
         r = f.run("add-user", f"refused-{n}", "--providers", value)
         check(f"add-user --providers {value!r} is refused with the config unchanged",
-              r.returncode == 1 and "--providers must list" in r.stderr and f.config.read_bytes() == before
+              r.returncode == 1 and "--providers must list" in r.stderr and f.snapshot() == before
               and f.calls() == [], r)
     r = f.run("add-user", "plain-box", "--no-restart")
     entry = f.view()["devices"].get("plain-box")
@@ -589,23 +589,23 @@ def test_grant_revoke():
           and any(c.split()[0] in ("start", "enable", "restart") for c in f.calls()), (r, f.calls()))
     for args, label in ((("grant", "laptop", "openai"), "a grant it already has"),
                         (("revoke", "laptop", "glm"), "a revoke of something it lacks")):
-        before = f.config.read_bytes()
+        before = f.snapshot()
         reset(f)
         r = f.run(*args)
         check(f"{label} changes nothing and leaves the service alone",
-              r.returncode == 0 and "nothing changed" in r.stdout and f.config.read_bytes() == before
+              r.returncode == 0 and "nothing changed" in r.stdout and f.snapshot() == before
               and f.calls() == [], (r, f.calls()))
     for args, label, word in ((("grant", "laptop", "nope"), "an unknown provider", "PROVIDERS must list"),
                               (("grant", "laptop", "openai,openai"), "a repeated name", "PROVIDERS must list"),
                               (("grant", "laptop", ""), "an empty list", "PROVIDERS must list"),
                               (("grant", "nobody", "openai"), "an unknown device", "no device 'nobody'"),
                               (("revoke", "laptop", "anthropic,openai"), "removing every grant", "remove-user")):
-        before = f.config.read_bytes()
+        before = f.snapshot()
         reset(f)
         r = f.run(*args)
         check(f"{args[0]} refuses {label} with the config unchanged",
               r.returncode == 1 and word in r.stderr and "nothing changed" in r.stderr
-              and f.config.read_bytes() == before and f.calls() == [], r)
+              and f.snapshot() == before and f.calls() == [], r)
     reset(f)
     r = f.run("revoke", "laptop", "anthropic", "--no-restart")
     check("revoke removes one grant, keeps the key, and --no-restart leaves the service alone",
@@ -615,11 +615,11 @@ def test_grant_revoke():
     r2 = f.run("revoke", "laptop", "openai", "--no-restart")
     check("a device left with the Claude accounts alone goes back to the plain string, same key",
           r.returncode == 0 and r2.returncode == 0 and f.view()["devices"]["laptop"] == LAPTOP_KEY, (r, r2))
-    before = f.config.read_bytes()
+    before = f.snapshot()
     r = f.run("grant", "laptop", "anthropic")
     check("grant anthropic on a plain string changes nothing",
           r.returncode == 0 and "already reaches anthropic; nothing changed" in r.stdout
-          and f.config.read_bytes() == before, r)
+          and f.snapshot() == before, r)
     set_cfg(f, devices={"laptop": LAPTOP_KEY, "old": {"key": "dev-old-0011223344556677",
                                                        "providers": ["anthropic", "openai", "gone"]}})
     check("a device naming a provider no longer configured fails check", f.run("check").returncode == 3)
@@ -639,10 +639,10 @@ def test_device_pin_commands():
           r.returncode == 0 and LAPTOP_KEY not in r.stdout and f.view()["devices"]["laptop"] == {
               "key": LAPTOP_KEY, "account_pin": strict}
           and not any(call.startswith(("start ", "stop ", "restart ")) for call in f.calls()), r)
-    before = f.config.read_bytes()
+    before = f.snapshot()
     r = f.run("remove-token", "acct-1", "--no-restart")
     check("removing a config-pinned account is refused before changing config or its token",
-          r.returncode == 1 and "pinned by laptop" in r.stderr and f.config.read_bytes() == before
+          r.returncode == 1 and "pinned by laptop" in r.stderr and f.snapshot() == before
           and (f.tokens / "acct-1.token").is_file(), r)
     r = f.run("grant", "laptop", "openai", "--no-restart")
     check("grant keeps the device pin and its key",
@@ -660,12 +660,12 @@ def test_device_pin_commands():
     r = f.run("revoke", "laptop", "anthropic", "--no-restart")
     check("revoking Anthropic clears the pin while preserving other grants and the key",
           r.returncode == 0 and f.view()["devices"]["laptop"] == {"key": LAPTOP_KEY, "providers": ["openai"]}, r)
-    before = f.config.read_bytes()
+    before = f.snapshot()
     r = f.run("pin-device", "laptop", "acct-1", "--mode", "strict")
     missing = f.run("pin-device", "laptop", "missing", "--mode", "strict")
     check("pin-device rejects provider-only devices and unknown accounts without editing config",
           r.returncode == missing.returncode == 1 and "anthropic grant" in r.stderr
-          and "not configured" in missing.stderr and f.config.read_bytes() == before, (r, missing))
+          and "not configured" in missing.stderr and f.snapshot() == before, (r, missing))
 
 
 # The real entry point with one os function replaced first; the child that writes

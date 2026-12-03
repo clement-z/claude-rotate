@@ -99,6 +99,13 @@ class Fixture:
             cfg.update({k: v for k, v in json.loads(self.access.read_text()).items() if k != "version"})
         return cfg
 
+    def snapshot(self):
+        """Everything a device or API key command may write: config, access.json, keys, backups."""
+        read = lambda p: p.read_bytes() if p.exists() else None  # noqa: E731
+        keys = sorted((p.name, p.read_bytes()) for p in self.api_keys.iterdir()) if self.api_keys.exists() else []
+        return (read(self.config), read(self.access), keys, sorted(p.name for p in self.etc.glob("pre-*")),
+                sorted((p.name, p.read_bytes()) for p in self.tokens.iterdir() if p.is_file()))
+
     def write_view(self, cfg):
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.access.write_text(json.dumps({"version": 1, "devices": cfg["devices"],
