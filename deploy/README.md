@@ -120,15 +120,17 @@ clients see 502 from Tailscale Serve meanwhile. `MemoryMax` is the hard ceiling
 bodies with 503 before reading them: beyond `max_image_bytes_in_flight`, and
 while it is above 90% of `MemoryHigh` (OPERATIONS.md, Configuration).
 
-Measured with `tests/load_images.py` on one CPU: Codex agents generating
-images back to back, with request bodies growing to 28 MiB, cost about 190 MB
-each while a request is in flight. With these limits, 4, 6 and 8 such agents
-ran 300 s each with no stall over 0.02 s, about 24-37 image turns in all, the
-other requests answered 503 and retried. With 256 MiB in flight, as before,
-4 agents stalled the loop for 140 s. With `MemoryHigh=768M`, `MemoryMax=1G`,
-6 agents completed 78 turns, also without a stall. Raise
-`max_image_bytes_in_flight` only together with `MemoryHigh`; a body costs 3-4
-times its size, so about 32 MiB per extra 128 MB (an estimate, not measured).
+Measured with `tests/load_images.py` on one CPU, 300 s per run: Codex agents
+generating images back to back, request bodies growing to 28 MiB. With these
+limits, 4, 6 and 8 such agents ran with no loop stall over 0.04 s and no
+`memory.high` event; the cgroup peaked at 247-288 MB and fell to 104-165 MB once
+they stopped. They completed 86, 116 and 136 image turns; the requests beyond
+`max_image_bytes_in_flight` got 503 and were retried, and 8 of 144 turns at 8
+agents failed after 4 retries. Until a large request's body and parsed text were
+freed when it ended rather than at the next full garbage collection, 4 agents
+stalled the loop for 140 s at these limits and 19-68 s at `MemoryHigh=768M`.
+`max_image_bytes_in_flight` is what bounds throughput now; raise it with care,
+since a body costs 3-4 times its size while it is read, parsed and sent.
 
 ### Resource overrides
 
