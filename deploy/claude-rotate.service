@@ -26,6 +26,9 @@ Environment=CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608
 # glibc hands blocks of 256 KiB and more straight back to the system when freed,
 # so the cgroup's memory follows what the gateway uses (tests/load_images.py).
 Environment=MALLOC_MMAP_THRESHOLD_=262144
+# Two malloc arenas: the helper threads (quota rate, archive, compression) otherwise each
+# keep freed memory in an arena of their own; 30 MB less at rest under image load.
+Environment=MALLOC_ARENA_MAX=2
 StateDirectory=claude-rotate
 StateDirectoryMode=0700
 LogsDirectory=claude-rotate

@@ -99,7 +99,7 @@ Backups: [OPERATIONS.md](../OPERATIONS.md#backups).
 | Proxy requests in flight | `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS=48` |
 | Audit cache | `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS=10000`, `CLAUDE_ROTATE_AUDIT_CACHE_BYTES=8388608` |
 | Audit rotation | `CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608` |
-| Memory | `MemoryHigh=512M`, `MemoryMax=768M`, `MemorySwapMax=128M`, `MALLOC_MMAP_THRESHOLD_=262144` (glibc returns freed blocks of 256 KiB and up at once) |
+| Memory | `MemoryHigh=512M`, `MemoryMax=768M`, `MemorySwapMax=128M`, `MALLOC_MMAP_THRESHOLD_=262144` (glibc returns freed blocks of 256 KiB and up at once), `MALLOC_ARENA_MAX=2` (threads share two heaps) |
 | Tasks, files | `TasksMax=64`, `LimitNOFILE=4096` |
 
 These fit a 2 GiB VPS with room for Tailscale. The 48-request limit covers the
