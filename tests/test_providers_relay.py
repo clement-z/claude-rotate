@@ -48,7 +48,7 @@ for _name in ("a", "lan"):
     "providers": {"lan": {"kind": "static-bearer", "upstream": "http://lan.test/base",
                           "token_file": "lan.token"},
                   "openai": {"kind": "openai-siwc"}},
-    "max_concurrent_requests": 2, "refresh_idle_s": 0, "hold_max_s": 0}))
+    "max_concurrent_requests": 2, "refresh_idle_s": 0, "hold_max_s": 0, "memory_shed_percent": 0}))
 for _var in list(os.environ):
     if _var.startswith("CLAUDE_ROTATE_") or _var.lower().endswith("_proxy"):
         del os.environ[_var]

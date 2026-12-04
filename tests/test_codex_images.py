@@ -13,6 +13,7 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import io
 import json
 import os
 import stat
@@ -107,7 +108,7 @@ CX_PATH.write_text(json.dumps(codex_record(1)))
                   "draw": {"kind": "openai-siwc", "images": True, "model_variants": [
                       {"slug": "astra-team", "base": "gpt-6.2-astra", "context_window": 700000,
                        "display_suffix": " (Team)"}]}},
-    "max_concurrent_requests": 32, "refresh_idle_s": 0, "hold_max_s": 0}))
+    "max_concurrent_requests": 32, "refresh_idle_s": 0, "hold_max_s": 0, "memory_shed_percent": 0}))
 for _var in list(os.environ):
     if _var.startswith("CLAUDE_ROTATE_") or _var.lower().endswith("_proxy"):
         del os.environ[_var]
@@ -245,18 +246,24 @@ async def call(method, path, content=None, headers=None, key=DESK):
     return r, rows()[before:]
 
 
-async def direct(method, path, body=b"", gone=None, cut_after_body=False, sent=None):
+async def direct(method, path, body=b"", gone=None, cut_after_body=False, sent=None, reads=None, headers=None,
+                 key=DESK, partial=False):
     """Run the app with a hand-made receive and send, as Uvicorn would (ASGI spec 2.3).
     receive hands over the body, then blocks until `gone` is set and reports a
     disconnect; cut_after_body sets `gone` at the first nonempty response chunk.
-    Returns (response start message, response body); `sent` collects the messages."""
+    Returns (response start message, response body); `sent` collects the messages,
+    `reads` one entry per receive() call; `partial` hands over half the body, then stalls."""
     gone = gone or asyncio.Event()
     sent, delivered = [] if sent is None else sent, False
 
     async def receive():
         nonlocal delivered
+        if reads is not None:
+            reads.append(1)
         if not delivered:
             delivered = True
+            if partial:
+                return {"type": "http.request", "body": body[:len(body) // 2], "more_body": True}
             return {"type": "http.request", "body": body, "more_body": False}
         await gone.wait()
         return {"type": "http.disconnect"}
@@ -266,9 +273,11 @@ async def direct(method, path, body=b"", gone=None, cut_after_body=False, sent=N
         if cut_after_body and message["type"] == "http.response.body" and message.get("body"):
             gone.set()
 
-    headers = [(b"host", b"proxy"), (b"authorization", f"Bearer {DESK}".encode())]
-    if body:
+    extra = headers
+    headers = [(b"host", b"proxy"), (b"authorization", f"Bearer {key}".encode())]
+    if body and extra is None:
         headers += [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+    headers += extra or []
     scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
              "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
              "query_string": b"", "root_path": "", "headers": headers,
@@ -1102,6 +1111,15 @@ async def variant_request_bytes():
     r, _ = await call("POST", "/openai/v1/responses", content=deep)
     check("a deeply nested request without a variant still reaches upstream unchanged",
           r.status_code == 200 and siwc["openai"].calls[-1].content == deep)
+    wide = b'{"model":' + alias + b',' + b'"":0,' * 200000 + b'"input":"x"}'
+    r, _ = await call("POST", "/openai/v1/responses", content=wide)
+    check("a variant request with too many members to map is refused, not sent with the variant slug",
+          r.status_code == 413 and "too many members" in r.text and siwc["openai"].calls[-1].content != wide)
+    wide = b'{"model":' + base + b',' + b'"":0,' * 200000 + b'"input":"x"}'
+    n = len(siwc["openai"].calls)
+    r, new = await call("POST", "/openai/v1/responses", content=wide)
+    check("a request with too many members and no variant is refused too: its model could not be read",
+          r.status_code == 413 and len(siwc["openai"].calls) == n)
 
 
 async def variant_catalog_head():
@@ -1246,9 +1264,9 @@ async def main():
     check("the images provider holds a Codex login, the other openai-siwc provider none",
           isinstance(OAI.images, P.CodexLogin) and OAI.images.down is None and PLAIN.images is None
           and OAI.images.path == CX_PATH)
-    check("default limits: 32 MiB image bodies, 256 MiB in flight, 2 image requests at once, 8 waiting",
+    check("default limits: 32 MiB image bodies, 64 MiB in flight, 2 image requests at once, 8 waiting",
           (R.MAX_IMAGE_REQUEST_BYTES, R.MAX_IMAGE_BYTES_IN_FLIGHT, R.MAX_CONCURRENT_IMAGES, R.IMAGE_LINE_MAX)
-          == (32 << 20, 256 << 20, 2, 8))
+          == (32 << 20, 64 << 20, 2, 8))
 
     # 1. Routing
     for endpoint in ("generations", "edits"):
@@ -1648,8 +1666,39 @@ async def main():
         r, _ = await call("POST", "/openai/v1/responses", content=js({"model": "gpt-5.1-codex"}))
         check("a body under max_request_bytes does not count and still goes", r.status_code == 200
               and R.LARGE_BODIES.held == len(big))
+        reads, before = [], len(rows())
+        start, _ = await direct("POST", "/openai/v1/responses", big, reads=reads)
+        check("its Content-Length alone refuses one over the budget: 503 before its body is read, audited "
+              "with the reason", start.get("status") == 503 and reads == []
+              and one(rows()[before:]) == {"device": "desk", "provider": "openai", "path": "/openai/v1/responses",
+                                           "method": "POST", "status": 503, "refused": "large requests in flight",
+                                           "request_bytes": len(big), "ts": one(rows()[before:]).get("ts")})
+        reads, before = [], len(rows())
+        start, _ = await direct("POST", "/openai/v1/responses", big, reads=reads,
+                                headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
+        check("one without a Content-Length reserves max_image_request_bytes up front, so it too is refused "
+              "before it is read, audited without a size",
+              start.get("status") == 503 and reads == []
+              and one(rows()[before:]).get("refused") == "large requests in flight"
+              and one(rows()[before:]).get("request_bytes") is None)
+        check("neither refusal keeps a share of the budget", R.LARGE_BODIES.held == len(big))
+        reads = []
+        start, _ = await direct("POST", "/openai/v1/responses", b"x" * 4001, reads=reads)
+        check("a declared length over max_image_request_bytes gets 413 without its body being read",
+              start.get("status") == 413 and reads == [])
         release.set()
         r, _ = await first
+        reads = []
+        start, _ = await direct("POST", "/openai/v1/responses", big, reads=reads,
+                                headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
+        check("with the budget free, one without a Content-Length goes, its reservation cut to its size once read",
+              start.get("status") == 200 and reads and R.LARGE_BODIES.held == 0)
+        before = len(rows())
+        with patch.object(R, "BODY_IDLE_S", 0.2):
+            start, _ = await direct("POST", "/openai/v1/responses", big, partial=True)
+        check("a large upload that stops sending gets 408 after BODY_IDLE_S, audited, and gives its share back",
+              start.get("status") == 408 and R.LARGE_BODIES.held == 0
+              and one(rows()[before:]).get("refused") == "request body stalled")
         check("the held request then completes and the budget is back to 0 after its stream",
               r.status_code == 200 and r.content == IMAGE and R.LARGE_BODIES.held == 0)
         sse = b'event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n'
@@ -1700,6 +1749,131 @@ async def main():
         (R.MAX_REQUEST_BYTES, R.MAX_IMAGE_REQUEST_BYTES, R.MAX_IMAGE_BYTES_IN_FLIGHT,
          R.MAX_CONCURRENT_IMAGES, R.IMAGE_LINE_MAX) = saved
         backend.answer = image_ok
+
+    # 4b. Memory-pressure shedding, against a fake cgroup and a fake malloc_trim
+    cgroup = tmp / "cgroup-root"
+    (cgroup / "system.slice" / "fake.service").mkdir(parents=True)
+    service = cgroup / "system.slice" / "fake.service"
+    (tmp / "proc-cgroup").write_text("0::/system.slice/fake.service\n")
+
+    def memory(current, high="1000000", file=0, limit="max"):
+        (service / "memory.current").write_text(f"{current}\n")
+        (service / "memory.high").write_text(f"{high}\n")
+        (service / "memory.max").write_text(f"{limit}\n")
+        (service / "memory.stat").write_text(f"anon {current - file}\nfile {file}\nkernel 0\n")
+
+    trims = []
+
+    def fake_trim(pad):  # what glibc would return to the system
+        trims.append(pad)
+        if trims_free[0]:
+            memory(500000)
+        return 1
+    trims_free = [False]
+    memory(500000)
+    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=90)
+    large = js({"model": "gpt-5.1-codex", "input": "x" * R.SHED_BODY_BYTES})
+    with patch.object(R, "MEMORY", pressure), patch.object(R.TRIM, "trim", fake_trim), \
+            patch.object(R.TRIM, "interval", 0):
+        r, new = await call("POST", "/openai/v1/responses", content=large)
+        check("below 90% of memory.high a large body goes", r.status_code == 200 and "refused" not in one(new))
+        check("and once it ends the heap is trimmed, so the cgroup's count follows live memory",
+              await until(lambda: len(trims) == 1) and trims == [0])
+        memory(950000)
+        r, new = await call("POST", "/openai/v1/responses", content=large)
+        check("above 90% with no large body in flight a large body still goes: refusing it would free nothing",
+              r.status_code == 200 and "refused" not in one(new))
+        release, entered = asyncio.Event(), []
+
+        async def held(request):  # the first request stays in flight; later ones answer at once
+            entered.append(request)
+            if len(entered) == 1:
+                await release.wait()
+            return httpx.Response(200, json={"ok": True})
+        siwc["openai"].answer = held
+        first = asyncio.create_task(call("POST", "/openai/v1/responses", content=large))
+        await until(lambda: len(entered) == 1)
+        trims.clear()
+        for path, provider in (("/openai/v1/responses", {"provider": "openai"}), ("/v1/messages", {})):
+            reads, before = [], len(rows())
+            start, _ = await direct("POST", path, large, reads=reads)
+            check(f"with one in flight, above 90% after a trim, a body over SHED_BODY_BYTES on {path} gets 503 "
+                  "with Retry-After before it is read, audited with the reason",
+                  start.get("status") == 503 and (b"retry-after", b"5") in start.get("headers", []) and reads == []
+                  and trims and one(rows()[before:]) == {
+                      "device": "desk", "path": path, "method": "POST", "status": 503, "refused": "memory pressure",
+                      "request_bytes": len(large), "ts": one(rows()[before:]).get("ts")} | provider)
+        reads = []
+        start, _ = await direct("POST", "/openai/v1/responses", b"{}", reads=reads,
+                                headers=[(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")])
+        check("and so does a body of undeclared length", start.get("status") == 503 and reads == [])
+        r, new = await call("POST", "/openai/v1/responses", content=js({"model": "gpt-5.1-codex"}))
+        check("a small request still goes", r.status_code == 200 and "refused" not in one(new))
+        r = await C.get("/rotate/status", headers={"authorization": f"Bearer {DESK}"})
+        check("and the panel's routes still answer", r.status_code == 200)
+        before = len(rows())
+        start, _ = await direct("POST", "/openai/v1/responses", large, key="unknown-key")
+        check("an unknown device is refused too but not audited", start.get("status") == 503 and rows()[before:] == [])
+        memory(950000, file=100000)
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("page cache does not count: memory.current less memory.stat's file pages is judged",
+              start.get("status") == 200)
+        memory(950000)
+        trims_free[0] = True
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("when the trim brings the heap back under 90%, the request goes", start.get("status") == 200)
+        trims_free[0] = False
+        memory(950000, high="max", limit="1000000")
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("without memory.high, memory.max is the limit", start.get("status") == 503)
+        memory(950000, high="max")
+        start, _ = await direct("POST", "/openai/v1/responses", large)
+        check("with neither, nothing is shed", start.get("status") == 200)
+        release.set()
+        await first
+        siwc["openai"].answer = ok
+    check("the shedding counters are back to 0", gate().active == 0 and gate().large == 0)
+    (tmp / "proc-cgroup").write_text("0::/system.slice/missing.service\n")
+    with patch("sys.stderr", new=io.StringIO()) as err:
+        off = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=90)
+        states = [off.near_high() for _ in range(3)]
+    check("unreadable cgroup files turn shedding off and say so once",
+          states == [False] * 3 and err.getvalue().count("shedding is off") == 1)
+    with patch("sys.stderr", new=io.StringIO()) as err:
+        off = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=0, percent=0)
+    check("memory_shed_percent 0 turns it off without a warning", off.near_high() is False and not err.getvalue())
+    (tmp / "proc-cgroup").write_text("0::/system.slice/fake.service\n")
+    memory(500000)
+    pressure = R.MemoryPressure(tmp / "proc-cgroup", cgroup, interval=3600, percent=90)
+    memory(999999)
+    check("a reading is kept for its interval", pressure.near_high() is False)
+    check("the suite runs with shedding off unless a test turns it on", R.MEMORY_SHED_PERCENT == 0)
+
+    # 4c. A large request's body is freed when it ends, not when the cyclic collector next runs
+    import gc
+    saved_interval, R.TRIM.interval = R.TRIM.interval, 0
+    sse = (b'event: response.completed\ndata: {"type":"response.completed","response":{"usage":'
+           b'{"input_tokens":1,"output_tokens":1}}}\n\n')
+    for label, answer in (
+            ("a streamed answer", lambda request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Body(sse[:10], sse[10:]))),
+            ("a buffered answer", lambda request: httpx.Response(200, json={"ok": True}))):
+        siwc["openai"].answer = answer
+        body = js({"model": "gpt-5.1-codex", "input": "y" * (4 * 2**20)})
+        await call("POST", "/openai/v1/responses", content=body)  # warm up
+        gc.collect()
+        gc.disable()
+        try:
+            tracemalloc.start()
+            r, _ = await call("POST", "/openai/v1/responses", content=body)
+            siwc["openai"].calls.clear()
+            left = tracemalloc.get_traced_memory()[0]
+            tracemalloc.stop()
+        finally:
+            gc.enable()
+        check(f"with {label}, the 4 MiB body is freed when the request ends, without the cyclic collector "
+              f"({left / 2**20:.1f} MiB left)", r.status_code == 200 and left < 2**20)
+    siwc["openai"].answer, R.TRIM.interval = ok, saved_interval
 
     # 5. Quotas
     OAI.quotas.clear()

@@ -82,7 +82,8 @@ standalone checkout) is read once at startup. Edit it with `sudoedit`, run
 | `alerts` | see below | `device_tokens_per_hour` (5000000) and `util_warn` (0.8) for panel alerts, `missing_quota_headers_after` (5), `runway_low_minutes` (60), `reset_reminders` (`[1440, 120, 30, 10]`), `webhook`. See [Alerts](#alerts). |
 | `max_request_bytes`, `max_response_bytes` | 32 MiB each | Request body limit (413 above it) and buffered response limit (502 above it). |
 | `max_concurrent_requests` | `0` (no limit) | Proxy requests in flight, streams and holds included; 503 with `Retry-After` above it. |
-| `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 256 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
+| `max_image_request_bytes`, `max_image_bytes_in_flight`, `max_concurrent_images` | 32 MiB, 64 MiB, 2 | Limits under a provider with `"images": true`. See [Image generation](#image-generation-and-web-search). |
+| `memory_shed_percent` | `90` | Under a memory limit, refuse large bodies above this percent of it; 0 is off. See below. |
 | `audit_max_bytes` | 16 MiB | Audit log rotation size, at least 4096. Rotated files are compressed and kept; see [Audit log](#audit-log-and-rate-limit-headers). `audit_backups` from older releases is accepted and ignored. |
 | `audit_keep_days` | 0 (keep all) | Deletes compressed audit files rotated more than this many days ago. |
 | `audit_cache_records`, `audit_cache_bytes` | 100000, 32 MiB | Audit records kept in memory for analytics. |
@@ -94,10 +95,26 @@ with a `CLAUDE_ROTATE_` prefix, for example `CLAUDE_ROTATE_MAX_REQUEST_BYTES`,
 `CLAUDE_ROTATE_MAX_IMAGE_REQUEST_BYTES`, `CLAUDE_ROTATE_MAX_IMAGE_BYTES_IN_FLIGHT`,
 `CLAUDE_ROTATE_MAX_CONCURRENT_IMAGES`, `CLAUDE_ROTATE_AUDIT_MAX_BYTES`,
 `CLAUDE_ROTATE_AUDIT_KEEP_DAYS`, `CLAUDE_ROTATE_AUDIT_BACKUPS` (ignored), `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS`,
-`CLAUDE_ROTATE_AUDIT_CACHE_BYTES` and `CLAUDE_ROTATE_REFRESH_IDLE_S`. The
+`CLAUDE_ROTATE_AUDIT_CACHE_BYTES`, `CLAUDE_ROTATE_MEMORY_SHED_PERCENT` and
+`CLAUDE_ROTATE_REFRESH_IDLE_S`. The
 Debian unit sets several of them ([unit defaults](deploy/README.md#unit-defaults)).
 `CLAUDE_ROTATE_CONFIG`, `CLAUDE_ROTATE_STATE` and `CLAUDE_ROTATE_AUDIT` set the
 config, state and audit paths. Invalid values fail startup.
+
+Under a memory limit (systemd's `MemoryHigh`, else `MemoryMax`), the gateway
+reads its own cgroup's `memory.current`, less the page cache in `memory.stat`,
+at most once a second. Above `memory_shed_percent` (90) of the limit, while
+another large body is in flight, it first returns the heap's free blocks to the
+system (glibc's `malloc_trim`) and reads again; if still above, a request whose
+body is over 1 MiB, or of undeclared length, gets 503 with `Retry-After: 5`
+before its body is read, audited with `refused: "memory pressure"`. Smaller
+requests and the panel keep working, and with no large body in flight nothing
+is refused, since refusing would free nothing. After each large request (at
+most once a second) the gateway also runs a full garbage collection and trims
+the heap, so memory follows what is in use. Past `MemoryHigh` the kernel slows
+every allocation of the process and the event loop can stall until the watchdog
+kills it, cutting every stream. Where the cgroup files cannot be read (no cgroup
+v2, macOS) this is off, and the journal says so once at start.
 
 ## Accounts and devices
 
@@ -717,7 +734,14 @@ get 503 while the login is missing or down, and 429 when 2 run and 8 wait
 (`max_concurrent_images`). Codex resends each generated image with every later
 request in its thread, so under such a provider a body may reach
 `max_image_request_bytes`, and bodies above `max_request_bytes` share
-`max_image_bytes_in_flight` (503 beyond it). Search uses `max_request_bytes`;
+`max_image_bytes_in_flight` (503 with `Retry-After` beyond it, decided from the
+`Content-Length` before the body is read, audited with
+`refused: "large requests in flight"`; a body of undeclared length reserves
+`max_image_request_bytes` until it is read). An upload holding such a share that
+sends nothing for 30 seconds gets 408, audited as `refused: "request body stalled"`.
+A `Content-Length` above the limit gets 413 without the body being read, and a
+body with more than 4,096 members in one object or array gets 413 when the
+provider maps model variants. Search uses `max_request_bytes`;
 its replies are buffered up to 4 MiB or `max_response_bytes`, whichever is lower,
 and audited as `route: "codex-search"` without the query or results. Image
 answers are audited as `route: "codex-images"` with duration and bytes. To turn it
@@ -1048,6 +1072,30 @@ same goes for the compressed audit files in `/var/log/claude-rotate`
   `CLAUDE_CODE_OAUTH_TOKEN`; start VS Code from a shell that has them.
 - Zlib or Brotli errors on the client: the gateway forces `accept-encoding:
   identity` upstream and drops `content-encoding`; a change to that broke it.
+- Clients get 502 from Tailscale Serve and the journal shows `Watchdog timeout`
+  then a restart: the event loop stalled for 45 seconds and systemd killed the
+  gateway. After 20 seconds of stall the gateway writes every thread's stack to
+  the journal, and again every 20 seconds while the stall lasts: a
+  `Timeout (0:00:20)!` line followed by one `Thread 0x... (most recent call first):`
+  block per thread, innermost call first. A second dump with the same stack
+  means the loop is stuck there; a different one means it is crawling. The
+  stacks hold file names, line numbers and function names, no request data or
+  credentials. Send the maintainer the journal from a minute before the timeout
+  to the restart, for example
+  `journalctl -u claude-rotate --since 23:41 --until 23:43`.
+  `CLAUDE_ROTATE_STALL_DUMP_S` in a drop-in changes the 20 seconds (at least 1,
+  and below `WatchdogSec` or no dump shows); 0 turns the dump off. Outside
+  systemd's watchdog nothing is armed. Send as well, before any restart, the
+  service's memory counters, each line prefixed with its file name:
+
+  ```
+  grep . /sys/fs/cgroup/system.slice/claude-rotate.service/memory.{peak,events,pressure}
+  ```
+
+  A growing `high` count in `memory.events` and a large `full` total in
+  `memory.pressure` mean the service sat above `MemoryHigh` and the kernel held
+  it back. The stack then shows wherever the gateway happened to allocate (a
+  socket read, a body being collected), not a code path that loops.
 
 ## Development
 
@@ -1059,3 +1107,16 @@ Keep these working: forward client headers untouched except `Authorization`;
 force `accept-encoding: identity` and drop `content-encoding`; read quota from
 `anthropic-ratelimit-unified-<claim>-*`; parse SSE `usage` while streaming chunks
 through untouched.
+
+`tests/load_images.py` is a load test outside the suite: Codex clients (4 by
+default) generating images back to back through a gateway run with the Debian
+unit's environment, pinned to CPU 0, in a user scope with the unit's memory
+limits when `systemd-run --user --scope` works, against a fake TLS upstream on
+127.0.0.1 (no real endpoint is reachable from the gateway it starts). It runs for
+`--duration` seconds (300 by default) and prints the event loop's worst lag,
+probe latencies, the longest gap between watchdog pings, peak RSS, the cgroup's
+memory counters, CPU time and every answer's status; `--root` runs another
+checkout, `--help` lists the load settings. Run it with the venv's python, on
+Linux with `taskset` and `openssl`; the memory scope needs a user systemd manager
+with the memory controller delegated, and the report says when the limits did
+not apply.

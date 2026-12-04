@@ -36,13 +36,17 @@ A device key given as a string reaches the Claude accounts only; an object
 import asyncio
 import base64
 import binascii
+import codecs
 import concurrent.futures
 import copy
+import ctypes
+import gc
 import gzip
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -286,9 +290,12 @@ MAX_CONCURRENT_REQUESTS = resource_limit("max_concurrent_requests", 0, allow_zer
 # Under a provider with "images": true, request bodies may reach max_image_request_bytes:
 # an edit carries reference images, and every request after a generation carries the
 # image back to the model. Bodies above max_request_bytes share max_image_bytes_in_flight,
-# since each stays in memory until its answer ends.
+# since each stays in memory until its answer ends. A large body costs 3-4 times its size
+# while it is read, parsed and sent, so the default admits two of the largest at once:
+# with MemoryHigh=512M, 256 MiB let four to six image agents stall the event loop
+# (tests/load_images.py).
 MAX_IMAGE_REQUEST_BYTES = resource_limit("max_image_request_bytes", 32 * 1024 * 1024)
-MAX_IMAGE_BYTES_IN_FLIGHT = resource_limit("max_image_bytes_in_flight", 256 * 1024 * 1024)
+MAX_IMAGE_BYTES_IN_FLIGHT = resource_limit("max_image_bytes_in_flight", 64 * 1024 * 1024)
 MAX_CONCURRENT_IMAGES = resource_limit("max_concurrent_images", 2)
 IMAGE_LINE_MAX = 8  # image requests that may wait for one of those slots
 AUDIT_CACHE_RECORDS = resource_limit("audit_cache_records", 100_000)
@@ -298,11 +305,121 @@ AUDIT_BACKUPS = resource_limit("audit_backups", 4)  # accepted from older config
 AUDIT_KEEP_DAYS = resource_limit("audit_keep_days", 0, allow_zero=True)  # 0 keeps every compressed audit file
 
 
+# Above this percent of the service's memory.high (memory.max without one), request bodies
+# over SHED_BODY_BYTES, or of undeclared length, are refused before they are read while
+# another large one is in flight. 0 turns it off.
+MEMORY_SHED_PERCENT = resource_limit("memory_shed_percent", 90, allow_zero=True)
+if MEMORY_SHED_PERCENT > 99:
+    raise SystemExit("memory_shed_percent must be an integer from 0 (off) to 99")
+SHED_BODY_BYTES = 1 << 20
+
+
+class HeapTrim:
+    """Gives the memory of ended large requests back, at most once an interval: a full
+    cyclic collection (a streamed answer leaves its request body in reference cycles,
+    which a young collection does not reach), then glibc's malloc_trim(0) in a thread
+    (freed blocks otherwise stay in the heap, and in the cgroup's count). A collection
+    of the gateway's ~80,000 objects took 14-16 ms. malloc_trim is absent outside glibc."""
+
+    def __init__(self, interval=1.0):
+        self.interval, self.last, self.task = interval, -math.inf, None
+        try:
+            self.trim = ctypes.CDLL(None).malloc_trim
+        except (OSError, AttributeError):
+            self.trim = None
+
+    def soon(self):
+        """Collect and start a trim unless that ran within the interval (a trim still
+        running is not started again); the trim task in progress, or None."""
+        if time.monotonic() - self.last >= self.interval:
+            self.last = time.monotonic()
+            gc.collect()
+            if self.trim is not None and (self.task is None or self.task.done()):
+                self.task = asyncio.ensure_future(asyncio.to_thread(self.trim, 0))
+        return self.task if self.task is not None and not self.task.done() else None
+
+    async def now(self) -> None:
+        if (task := self.soon()) is not None:
+            await asyncio.shield(task)
+
+
+TRIM = HeapTrim()
+
+
+class MemoryPressure:
+    """Whether the service's own cgroup (v2) is near its memory.high (memory.max without
+    one), from /proc/self/cgroup and /sys/fs/cgroup, read-only and at most once an
+    interval. memory.current counts page cache too, which the kernel reclaims first:
+    memory.stat's file pages are left out. Above MemoryHigh the kernel throttles every
+    allocation of the process and the event loop can stall until systemd's watchdog
+    kills it. Unreadable files turn this off, said once."""
+
+    def __init__(self, proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"), interval=1.0,
+                 percent=MEMORY_SHED_PERCENT):
+        self.interval, self.percent, self.path, self.near = interval, percent, None, False
+        self.checked = time.monotonic()
+        if not percent:
+            return
+        try:
+            line = next(line for line in proc.read_text().splitlines() if line.startswith("0::"))
+            self.path = root / line[3:].strip().lstrip("/")
+            self.near = self.read()
+        except (OSError, StopIteration, ValueError) as error:
+            self.off(error)
+
+    def off(self, error) -> None:
+        self.path, self.near = None, False
+        print(f"warning: memory-pressure shedding is off: the service's cgroup memory files are unreadable "
+              f"({type(error).__name__})", file=sys.stderr)
+
+    def read(self) -> bool:
+        limit = (self.path / "memory.high").read_text().strip()
+        if limit == "max":
+            limit = (self.path / "memory.max").read_text().strip()
+            if limit == "max":
+                return False
+        stat = dict(line.split() for line in (self.path / "memory.stat").read_text().splitlines() if line.strip())
+        used = int((self.path / "memory.current").read_text()) - int(stat.get("file", 0))
+        return used * 100 > self.percent * int(limit)
+
+    def near_high(self, fresh=False) -> bool:
+        if self.path is not None and (fresh or time.monotonic() - self.checked >= self.interval):
+            self.checked = time.monotonic()
+            try:
+                self.near = self.read()
+            except (OSError, ValueError) as error:
+                self.off(error)
+        return self.near
+
+    async def confirmed(self) -> bool:
+        """Still near the limit once glibc's free heap is returned."""
+        await TRIM.now()
+        return self.near_high(fresh=True)
+
+
+MEMORY = MemoryPressure()
+
+
+def declared_body(scope) -> int | None:
+    """A request's Content-Length, 0 without a body, None when its length is undeclared
+    (chunked) or unreadable."""
+    length, chunked = 0, False
+    for name, value in scope.get("headers", ()):
+        if name == b"content-length":
+            try:
+                length = int(value)
+            except ValueError:
+                return None
+        elif name == b"transfer-encoding":
+            chunked = True
+    return None if chunked else length
+
+
 class RequestAdmission:
     """Reject overload before body buffering; retain slots through SSE/holds."""
 
     def __init__(self, app, limit: int):
-        self.app, self.limit, self.active = app, limit, 0
+        self.app, self.limit, self.active, self.large = app, limit, 0, 0
 
     async def __call__(self, scope, receive, send):
         admin = (scope.get("method"), scope.get("path")) in {
@@ -310,18 +427,31 @@ class RequestAdmission:
             ("GET", "/rotate/quota-history"), ("GET", "/rotate/quota-rate"), ("GET", "/rotate/ratelimits"),
             ("POST", "/rotate/switch"), ("POST", "/rotate/device-pin"), ("POST", "/rotate/unlock"),
             ("POST", "/rotate/resets"), ("POST", "/rotate/resets/applied"), ("POST", "/rotate/resets/delete")}
-        if scope["type"] != "http" or not self.limit or admin:
+        if scope["type"] != "http" or admin:
             return await self.app(scope, receive, send)
+        size = declared_body(scope)
+        large = size is None or size > SHED_BODY_BYTES
+        # With no large body in flight, refusing frees nothing: what is held is not theirs.
+        if large and self.large and MEMORY.near_high() and await MEMORY.confirmed():
+            # Reading the body would add to what the kernel is already holding back.
+            shed_audit(scope, size)
+            response = JSONResponse({"error": "gateway memory nearly full; retry later"},
+                                    status_code=503, headers={"Retry-After": "5"})
+            return await response(scope, receive, send)
         # One event loop, with no await between the check and increment.
-        if self.active >= self.limit:
+        if self.limit and self.active >= self.limit:
             response = JSONResponse({"error": "proxy at capacity; retry later"},
                                     status_code=503, headers={"Retry-After": "5"})
             return await response(scope, receive, send)
         self.active += 1
+        self.large += large
         try:
             await self.app(scope, receive, send)
         finally:
             self.active -= 1
+            if large:
+                self.large -= 1
+                TRIM.soon()  # its body's blocks back to the system
 
 
 app.add_middleware(RequestAdmission, limit=MAX_CONCURRENT_REQUESTS)
@@ -3385,10 +3515,40 @@ def device_from_request(request: Request) -> str | None:
     return DEVICE_BY_KEY.get(key)
 
 
-async def bounded_body(request: Request, limit: int | None = None) -> bytes:
-    """Bound actual bytes, including bodies without a Content-Length header."""
+def shed_audit(scope, size: int | None) -> None:
+    """Audit a request refused for memory pressure, when its device is known."""
+    device = device_from_request(Request(scope))
+    if device is None:
+        return
+    path = scope["path"]
+    rec = {"device": device, "path": path, "method": scope["method"], "status": 503,
+           "refused": "memory pressure", "request_bytes": size}
+    segment = path.lstrip("/").partition("/")[0]
+    if segment in PREFIXES and segment not in API_KEY_PREFIXES:
+        rec["provider"] = PREFIXES[segment].name
+    audit(rec)
+
+
+# Seconds an upload holding a share of the large-body budget may send nothing.
+BODY_IDLE_S = 30
+
+
+async def bounded_body(request: Request, limit: int | None = None, idle: float | None = None) -> bytes:
+    """Bound actual bytes, including bodies without a Content-Length header; a declared
+    length over the limit is refused unread. With `idle`, a body that sends nothing for
+    that long gets 408."""
     body, limit = bytearray(), limit or MAX_REQUEST_BYTES
-    async for chunk in request.stream():
+    declared = declared_body(request.scope)
+    if declared is not None and declared > limit:
+        raise HTTPException(status_code=413, detail="request body too large")
+    chunks = request.stream().__aiter__()
+    while True:
+        try:
+            chunk = await (asyncio.wait_for(anext(chunks), idle) if idle else anext(chunks))
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=408, detail="request body stalled") from None
         if len(body) + len(chunk) > limit:
             raise HTTPException(status_code=413, detail="request body too large")
         body.extend(chunk)
@@ -5505,7 +5665,7 @@ async def send_upstream(method: str, url: str, fwd_headers: dict, body: bytes, r
             if retrying:
                 retries += 1
             fwd_headers["authorization"] = f"Bearer {token}"
-            outbound = client.build_request(method, url, headers=fwd_headers, content=body)
+            outbound = client.build_request(method, url, **providers.upload(fwd_headers, body))
             started_at = time.time()
             upstream = await client.send(outbound, stream=True)
             received_at = time.time()
@@ -5837,16 +5997,6 @@ LARGE_PARSE = asyncio.Semaphore(1)
 IMAGE_LINE = ImageLine()
 
 
-def request_model(request: Request, body: bytes) -> str | None:
-    if body and request.method == "POST":
-        try:
-            model = json.loads(body).get("model")
-            return model if isinstance(model, str) else None
-        except (ValueError, RecursionError, AttributeError):
-            pass
-    return None
-
-
 class JsonShape:
     """Stands for a parsed value that is never read, so a parse keeps no copy of it."""
 
@@ -5862,7 +6012,71 @@ JSON_OBJECT, JSON_ARRAY, JSON_NUMBER = JsonShape("object"), JsonShape("array"), 
 # digit limit.
 REQUEST_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
                                 parse_float=lambda _: JSON_NUMBER, parse_constant=invalid_json_constant)
+# Members of one object or elements of one array the shape scans walk in Python; a
+# legitimate request has a few dozen. Past this, a turn and a tuple each would cost more
+# than json.loads.
+JSON_MEMBERS_MAX = 4096
+
+
+class JsonTooWide(ValueError):
+    """An object or array with more than JSON_MEMBERS_MAX entries."""
+
+
+# NaN and Infinity too, as json.loads takes them: request_model only reads the model.
+LENIENT_JSON = json.JSONDecoder(object_pairs_hook=lambda _: JSON_OBJECT, parse_int=lambda _: JSON_NUMBER,
+                                parse_float=lambda _: JSON_NUMBER, parse_constant=lambda _: JSON_NUMBER)
 JSON_SPACE = json.decoder.WHITESPACE.match
+
+
+def request_model(request: Request, body: bytes) -> str | None:
+    """The top-level `model` string of a JSON POST body, as json.loads(body)["model"]
+    reads it (the last copy of a duplicated key), else None. Each top-level value is
+    decoded and dropped in turn, so a large body never becomes a tree of Python
+    objects: the peak is the decoded text plus the largest value."""
+    if not body or request.method != "POST":
+        return None
+    wide = False
+    try:
+        text, bytewise = json_text(body)
+        members, end = json_members(text, JSON_SPACE(text, 0).end(), LENIENT_JSON)
+        if JSON_SPACE(text, end).end() != len(text):
+            return None
+    except JsonTooWide:
+        wide = True  # handled below, once the traceback no longer holds the text
+    except (ValueError, RecursionError):
+        return None
+    if wide:
+        # A Python turn per member would cost more than json.loads, which keeps one
+        # entry per distinct key.
+        del text
+        try:
+            model = json.loads(body).get("model")
+        except (ValueError, RecursionError, AttributeError):
+            return None
+        return model if isinstance(model, str) else None
+    model, start, end = next(((shape, start, end) for key, shape, start, end in reversed(members)
+                              if key == "model"), (None, 0, 0))
+    if bytewise and isinstance(model, str) and not model.isascii():
+        model = json.loads(body[start:end])
+    return model if isinstance(model, str) else None
+
+
+def json_text(body: bytes) -> tuple[str, bool]:
+    """A JSON body as text for the scanners, and whether its offsets are byte offsets.
+    Python keeps a str at up to 4 bytes a character, so one emoji would make the text
+    of a 28 MiB body 112 MiB. A UTF-8 body is checked as json.loads would decode it,
+    then read as Latin-1: one character per byte. Structure is ASCII either way, but
+    its non-ASCII strings then hold their UTF-8 bytes as characters, so a string
+    that is used is decoded again from its bytes."""
+    encoding = json.detect_encoding(body)
+    if encoding != "utf-8" or body.isascii():
+        return body.decode(encoding, "surrogatepass"), encoding == "utf-8"
+    check = codecs.getincrementaldecoder("utf-8")("surrogatepass").decode
+    view = memoryview(body)
+    for at in range(0, len(view), 1 << 20):
+        check(view[at:at + (1 << 20)])
+    check(b"", final=True)
+    return body.decode("latin-1"), True
 
 
 def json_shape(key: str, value):
@@ -5872,7 +6086,7 @@ def json_shape(key: str, value):
     return JSON_ARRAY if isinstance(value, list) else None
 
 
-def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]], int]:
+def json_members(text: str, idx: int, decoder=REQUEST_JSON) -> tuple[list[tuple[str, object, int, int]], int]:
     """Members of the JSON object starting at text[idx] as (key, shape, start, end) in
     document order, so a value can be replaced without re-encoding the rest, and the
     index after the object."""
@@ -5889,9 +6103,11 @@ def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]
         if text[idx:idx + 1] != ":":
             raise ValueError("expected ':' in a JSON object")
         start = JSON_SPACE(text, idx + 1).end()
-        value, end = REQUEST_JSON.raw_decode(text, start)
+        value, end = decoder.raw_decode(text, start)
         members.append((key, json_shape(key, value), start, end))
         del value
+        if len(members) > JSON_MEMBERS_MAX:
+            raise JsonTooWide(f"more than {JSON_MEMBERS_MAX} members in a JSON object")
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "}":
             return members, idx + 1
@@ -5902,7 +6118,7 @@ def json_members(text: str, idx: int) -> tuple[list[tuple[str, object, int, int]
 
 def json_object_starts(text: str, idx: int) -> list[int]:
     """Where the objects among the elements of the JSON array at text[idx] start."""
-    starts, idx = [], JSON_SPACE(text, idx + 1).end()
+    starts, idx, count = [], JSON_SPACE(text, idx + 1).end(), 0
     if text[idx:idx + 1] == "]":
         return starts
     while True:
@@ -5910,12 +6126,29 @@ def json_object_starts(text: str, idx: int) -> list[int]:
         if value is JSON_OBJECT:
             starts.append(idx)
         del value
+        count += 1
+        if count > JSON_MEMBERS_MAX:
+            raise JsonTooWide(f"more than {JSON_MEMBERS_MAX} elements in a JSON array")
         idx = JSON_SPACE(text, end).end()
         if text[idx:idx + 1] == "]":
             return starts
         if text[idx:idx + 1] != ",":
             raise ValueError("expected ',' in a JSON array")
         idx = JSON_SPACE(text, idx + 1).end()
+
+
+def nested_holders(text: str, members, keys, kept):
+    """The objects at a key path under these members. A module function: a nested one
+    that calls itself is a reference cycle, which would keep the whole request text
+    until the cyclic collector runs."""
+    last = {key: i for i, (key, *_) in enumerate(members)}
+    for i, (key, value, at, _) in enumerate(members):
+        if key == keys[0] and value is JSON_OBJECT:
+            inner, _ = json_members(text, at)
+            if len(keys) == 1:
+                yield inner, kept and last[key] == i
+            else:
+                yield from nested_holders(text, inner, keys[1:], kept and last[key] == i)
 
 
 def model_holders(text: str, path: str):
@@ -5939,18 +6172,8 @@ def model_holders(text: str, path: str):
     elif re.fullmatch(r"/v1/evals/[^/]+/runs", path):
         nested = (("data_source",),)
 
-    def descend(members, keys, kept):
-        last = {key: i for i, (key, *_) in enumerate(members)}
-        for i, (key, value, at, _) in enumerate(members):
-            if key == keys[0] and value is JSON_OBJECT:
-                inner, _ = json_members(text, at)
-                if len(keys) == 1:
-                    yield inner, kept and last[key] == i
-                else:
-                    yield from descend(inner, keys[1:], kept and last[key] == i)
-
     for keys in nested:
-        yield from descend(top, keys, True)
+        yield from nested_holders(text, top, keys, True)
     if path == "/v1/responses":
         last = {key: i for i, (key, *_) in enumerate(top)}
         for i, (key, value, at, _) in enumerate(top):
@@ -5962,17 +6185,10 @@ def model_holders(text: str, path: str):
                         yield members, last[key] == i
 
 
-def utf8_length(text: str, start: int, end: int) -> int:
-    """Bytes of text[start:end] in UTF-8, encoded a slice at a time."""
-    return sum(len(text[at:min(at + (1 << 20), end)].encode("utf-8", "surrogatepass"))
-               for at in range(start, end, 1 << 20))
-
-
 def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: set):
     """Replace variant slugs in the model selectors of a JSON body; every other byte
     of a UTF-8 body is kept. Returns (payload or None, audited slug, its base)."""
-    encoding = json.detect_encoding(body)
-    text = body.decode(encoding, "surrogatepass")
+    text, bytewise = json_text(body)
     model = primary_base = None
     spans = []
     for members, kept in model_holders(text, path):
@@ -5980,6 +6196,8 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
         for i, (slug, start, end) in enumerate(models):
             if not isinstance(slug, str):
                 continue
+            if bytewise and not slug.isascii():
+                slug = json.loads(body[start:end])  # read as Latin-1; variant slugs are ASCII
             variant = None if slug in collisions else variants.get(slug)
             base = variant["base"] if variant else None
             if kept and i == len(models) - 1 and model is None:
@@ -5989,7 +6207,7 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
     if not spans:
         return None, model, primary_base
     spans.sort()
-    if encoding != "utf-8":
+    if not bytewise:
         # A BOM or a UTF-16/32 body: send UTF-8, with lone surrogates as JSON escapes.
         pieces, done = [], 0
         for start, end, base in spans:
@@ -5998,13 +6216,10 @@ def rewrite_variant_models(body: bytes, path: str, variants: dict, collisions: s
         pieces.append(text[done:])
         return "".join(pieces).encode("utf-8", "backslashreplace"), model, primary_base
     # Splice the original bytes, so the only new copy is the payload itself.
-    ascii_only, wire = body.isascii(), memoryview(body)
-    pieces, done, offset = [], 0, 0
+    wire, pieces, offset = memoryview(body), [], 0
     for start, end, base in spans:
-        head = start - done if ascii_only else utf8_length(text, done, start)
-        pieces += (wire[offset:offset + head], json.encoder.encode_basestring(base).encode())
-        offset += head + (end - start if ascii_only else utf8_length(text, start, end))
-        done = end
+        pieces += (wire[offset:start], json.encoder.encode_basestring(base).encode())
+        offset = end
     pieces.append(wire[offset:])
     return b"".join(pieces), model, primary_base
 
@@ -6013,7 +6228,7 @@ def variant_slug_named(body: bytes, aliases) -> bool:
     """Whether a body that could not be parsed may name a variant; any Unicode escape
     counts, since it could spell one."""
     try:
-        text = body.decode(json.detect_encoding(body), "surrogatepass")
+        text, _ = json_text(body)
     except ValueError:
         return False
     return any(json.encoder.encode_basestring(slug) in text for slug in aliases) or b"\\u" in body
@@ -6054,6 +6269,9 @@ async def provider_payload(prov, request: Request, path: str, body: bytes, codex
         except RecursionError:
             if aliases and variant_slug_named(body, aliases):
                 raise HTTPException(status_code=413, detail="request JSON is nested too deeply to map its model")
+        except JsonTooWide:
+            # Neither the model nor a variant slug can be read from it; refused whichever it names.
+            raise HTTPException(status_code=413, detail="request JSON has too many members to map its model")
         except ValueError:
             pass
     return body, {"model": model if isinstance(model, str) and (not codex or not large) else None}
@@ -6115,22 +6333,48 @@ async def provider_proxy(request: Request, prov):
                          and httpx.URL(prov.upstream).raw_path.strip(b"/") != b"")
     search = request.method == "POST" and path == providers.SEARCH_PATH
     limit = MAX_IMAGE_REQUEST_BYTES if images and not search else MAX_REQUEST_BYTES
-    body = await bounded_body(request, limit)
-    if search and images:
-        body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
-        return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
-                                 body_changed=changed)
-    endpoint = None
-    if images and request.method == "POST":
-        endpoint = providers.IMAGE_PATHS.get(path)
-    hold = LARGE_BODIES.take(len(body))
+
+    def take(size: int, audited: int | None) -> Hold:
+        try:
+            return LARGE_BODIES.take(size)
+        except HTTPException:
+            audit({"device": device, "provider": prov.name, "path": prov.prefix + path, "method": request.method,
+                   "status": 503, "refused": "large requests in flight", "request_bytes": audited})
+            raise
+
+    declared = declared_body(request.scope)
+    # A share of the budget is taken before the body is read, so a request over it costs
+    # no memory: its declared length, or the whole limit for an undeclared one, cut to
+    # its size once read. While a share is held, an upload that stops gets 408.
+    hold = None
+    if not search and limit > MAX_REQUEST_BYTES and (declared is None or MAX_REQUEST_BYTES < declared <= limit):
+        hold = take(limit if declared is None else declared, declared)
     streaming = False
     try:
+        try:
+            body = await bounded_body(request, limit, idle=BODY_IDLE_S if hold is not None else None)
+        except HTTPException as exc:
+            if exc.status_code == 408:
+                audit({"device": device, "provider": prov.name, "path": prov.prefix + path,
+                       "method": request.method, "status": 408, "refused": "request body stalled"})
+            raise
+        if declared is None and hold is not None:
+            hold.release()  # no await before the new share: it cannot be taken meanwhile
+            hold = take(len(body), len(body))
+        if search and images:
+            body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=True)
+            return await codex_proxy(request, prov, device, providers.SEARCH_ENDPOINT, path, body, model, refuse,
+                                     body_changed=changed)
+        endpoint = None
+        if images and request.method == "POST":
+            endpoint = providers.IMAGE_PATHS.get(path)
+        if hold is None:
+            hold = take(len(body), len(body))
         wire_size = len(body)
         body, model, changed = await prepare_provider_payload(prov, request, path, body, limit, codex=endpoint is not None)
         if len(body) > wire_size:
             hold.release()
-            hold = LARGE_BODIES.take(len(body))
+            hold = take(len(body), len(body))
         if endpoint:
             response = await codex_proxy(request, prov, device, endpoint, path, body, model, refuse, hold,
                                          body_changed=changed)
@@ -6139,7 +6383,7 @@ async def provider_proxy(request: Request, prov):
         streaming = isinstance(response, StreamingResponse)
         return response
     finally:
-        if not streaming:
+        if not streaming and hold is not None:
             hold.release()
 
 

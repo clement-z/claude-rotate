@@ -99,7 +99,7 @@ Backups: [OPERATIONS.md](../OPERATIONS.md#backups).
 | Proxy requests in flight | `CLAUDE_ROTATE_MAX_CONCURRENT_REQUESTS=48` |
 | Audit cache | `CLAUDE_ROTATE_AUDIT_CACHE_RECORDS=10000`, `CLAUDE_ROTATE_AUDIT_CACHE_BYTES=8388608` |
 | Audit rotation | `CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608` |
-| Memory | `MemoryHigh=512M`, `MemoryMax=768M`, `MemorySwapMax=128M` |
+| Memory | `MemoryHigh=512M`, `MemoryMax=768M`, `MemorySwapMax=128M`, `MALLOC_MMAP_THRESHOLD_=262144` (glibc returns freed blocks of 256 KiB and up at once) |
 | Tasks, files | `TasksMax=64`, `LimitNOFILE=4096` |
 
 These fit a 2 GiB VPS with room for Tailscale. The 48-request limit covers the
@@ -108,10 +108,29 @@ exempt. Overload gets 503 with `Retry-After`, oversized bodies 413, oversized
 buffered responses 502; streams are not capped. Each request keeps its body in
 memory until it ends, so 48 requests can hold 192 MiB. Under a provider with
 `"images": true` bodies may reach 32 MiB, capped together by
-`max_image_bytes_in_flight`; a model-variant rewrite of a pathological 32 MiB body
-could exceed `MemoryMax`, and systemd would restart the service. uvicorn's own
-`limit_concurrency=96` also counts idle keep-alive connections. There is no CPU
-quota.
+`max_image_bytes_in_flight` (64 MiB). uvicorn's own `limit_concurrency=96` also
+counts idle keep-alive connections, which it keeps 30 seconds (longer than the
+5-second `Retry-After` of its 503s). There is no CPU quota.
+
+`MemoryHigh` is where the kernel starts slowing every allocation of the
+service. The event loop then stalls, and a stall past `WatchdogSec=45s` gets
+the service killed and restarted 10 seconds later, cutting every stream; the
+clients see 502 from Tailscale Serve meanwhile. `MemoryMax` is the hard ceiling
+(an out-of-memory kill). The gateway keeps below `MemoryHigh` by refusing large
+bodies with 503 before reading them: beyond `max_image_bytes_in_flight`, and
+while it is above 90% of `MemoryHigh` (OPERATIONS.md, Configuration).
+
+Measured with `tests/load_images.py` on one CPU, 300 s per run: Codex agents
+generating images back to back, request bodies growing to 28 MiB. With these
+limits, 4, 6 and 8 such agents ran with no loop stall over 0.04 s and no
+`memory.high` event; the cgroup peaked at 247-288 MB and fell to 104-165 MB once
+they stopped. They completed 86, 116 and 136 image turns; the requests beyond
+`max_image_bytes_in_flight` got 503 and were retried, and 8 of 144 turns at 8
+agents failed after 4 retries. Until a large request's body and parsed text were
+freed when it ended rather than at the next full garbage collection, 4 agents
+stalled the loop for 140 s at these limits and 19-68 s at `MemoryHigh=768M`.
+`max_image_bytes_in_flight` is what bounds throughput now; raise it with care,
+since a body costs 3-4 times its size while it is read, parsed and sent.
 
 ### Resource overrides
 
@@ -135,7 +154,9 @@ tokens in the unit or a drop-in.
 
 The runner reports ready once uvicorn listens and sends watchdog pings from
 uvicorn's event loop. A stalled loop is killed after 45 seconds (SIGKILL, core
-dumps off, so credentials never reach a dump). `Restart=always` retries every
+dumps off, so credentials never reach a dump); 20 seconds into the stall, and
+every 20 seconds after, the runner writes every thread's stack, without
+variables, to the journal (see Troubleshooting in OPERATIONS.md). `Restart=always` retries every
 10 seconds without a rate limit, so a bad config restarts in a loop;
 `claude-rotate-admin status` shows the last startup error. A stop gives uvicorn
 30 seconds to drain and kills the rest by 40; streams and held requests can be
