@@ -24,6 +24,9 @@ Environment=CLAUDE_ROTATE_AUDIT_CACHE_RECORDS=10000
 Environment=CLAUDE_ROTATE_AUDIT_CACHE_BYTES=8388608
 Environment=CLAUDE_ROTATE_AUDIT_MAX_BYTES=8388608
 Environment=CLAUDE_ROTATE_AUDIT_BACKUPS=4
+# glibc hands blocks of 256 KiB and more straight back to the system when freed,
+# so the cgroup's memory follows what the gateway uses (tests/load_images.py).
+Environment=MALLOC_MMAP_THRESHOLD_=262144
 StateDirectory=claude-rotate
 StateDirectoryMode=0700
 LogsDirectory=claude-rotate
