@@ -137,6 +137,24 @@ class UnlockTests(Gateway):
         r = await laptop.post("/rotate/switch", **auto)
         self.assertEqual((r.status_code, r.json()["reason"]), (401, "locked"), "the unlock expires")
 
+    async def test_switch_can_name_one_family_route(self):
+        laptop = self.client()
+        self.assertEqual((await self.unlock(laptop)).status_code, 200)
+        post = lambda body: laptop.post("/rotate/switch", content=json.dumps(body).encode(), headers=JSON)
+        manual = lambda: {f: R.family_route(f)["manual_account"] for f in R.MODEL_FAMILIES}
+        self.assertEqual((await post({"auto": True})).status_code, 200)
+        r = await post({"account": "b", "family": "fable"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(manual(), {"default": None, "fable": "b"}, "only the named route is picked")
+        self.assertEqual(R.active_route_account("fable"), "b")
+        r = await post({"account": "a", "family": "default"})
+        self.assertEqual(manual(), {"default": "a", "fable": "b"})
+        self.assertEqual((await post({"auto": True, "family": "fable"})).status_code, 200)
+        self.assertEqual(manual(), {"default": "a", "fable": None}, "auto with a family frees that route only")
+        self.assertEqual((await post({"account": "b"})).status_code, 200)
+        self.assertEqual(manual(), {"default": "b", "fable": "b"}, "without a family both routes move, as before")
+        self.assertEqual((await post({"account": "a", "family": "opus"})).status_code, 400)
+
     async def test_tailnet_identity_and_secure_cookie_over_https(self):
         R.PANEL_TAILNET = True
         alice = self.client(None, base="https://proxy", **{"tailscale-user-login": "alice@example.com"})
