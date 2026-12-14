@@ -2932,7 +2932,8 @@ async def rotate_ratelimits(request: Request):
 async def rotate_switch(request: Request):
     """Panel buttons: {"account": name} makes it active, {"auto": true} hands back to
     the strategy. A pick holds until the account crosses a switch threshold, runs out
-    of quota or is disabled."""
+    of quota or is disabled. An optional "family" ("default" or "fable") limits either
+    to that route; without it both routes change."""
     if refusal := panel_write_refusal(request):
         return refusal
     try:
@@ -2941,9 +2942,13 @@ async def rotate_switch(request: Request):
         body = None
     if not isinstance(body, dict):
         return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
+    only = body.get("family")
+    if only is not None and only not in MODEL_FAMILIES:
+        return JSONResponse({"error": "family must be one of " + ", ".join(MODEL_FAMILIES)}, status_code=400)
+    families = (only,) if only else MODEL_FAMILIES
     async with state_lock:
         if body.get("auto"):
-            for family in MODEL_FAMILIES:
+            for family in families:
                 family_route(family)["manual_account"] = None
             project_default_route()
             save_state()
@@ -2953,7 +2958,7 @@ async def rotate_switch(request: Request):
             return JSONResponse({"error": "unknown account"}, status_code=404)
         if STATE["accounts"].get(target, {}).get("auth_failed"):
             return JSONResponse({"error": f"{target} token rejected"}, status_code=409)
-        eligible = [family for family in MODEL_FAMILIES if usable(target, family)]
+        eligible = [family for family in families if usable(target, family)]
         if not eligible:
             return JSONResponse({"error": f"{target} is disabled or at a switch threshold"},
                                 status_code=409)
@@ -5230,8 +5235,10 @@ function confirmWrite(path,body,yes,text,then){
   $('cf-err').textContent=''; $('confirm').showModal()}
 $('pills').onclick=$('accounts').onclick=e=>{const b=e.target.closest&&e.target.closest('button[data-sw],button[data-auto]'); if(!b||b.disabled) return;
   const body=b.dataset.auto?{auto:true}:{account:b.dataset.sw};
+  if(b.dataset.fam) body.family=b.dataset.fam;
+  const fams=body.family?[body.family]:eligible(ST.accounts[body.account]||{});
   confirmWrite('/rotate/switch',body,'Switch',body.auto?`Resume the ${esc(ST.strategy)} strategy for both family routes?`
-    :`Prefer <b>${esc(body.account)}</b> for ${eligible(ST.accounts[body.account]).map(familyLabel).join(' and ')} automatic traffic? The preference lasts until a switch threshold or quota limit is reached, or the account is disabled.`)};
+    :`Prefer <b>${esc(body.account)}</b> for ${fams.map(familyLabel).join(' and ')} automatic traffic${body.family?' only':''}? The preference lasts until a switch threshold or quota limit is reached, or the account is disabled.`)};
 $('cf-no').onclick=()=>$('confirm').close();
 $('cf-yes').onclick=async()=>{$('cf-yes').disabled=true;
   // A list of bodies is one confirmed change sent in order; it stops at the first refusal.
@@ -5493,6 +5500,7 @@ async function refresh(){
     return `<div class="card"><div class="acct-head"><b>${esc(name)}</b>`
       +`<span class="acct-side"><span class="muted small">upstream: ${esc(a.status||'n/a')} &middot; seen ${seen}</span>`
       +(eligible(a).some(f=>manual[f]!==name)?`<button class="linkbtn" data-sw="${esc(name)}">Select</button>`:'')
+      +(eligible(a).length>1?eligible(a).filter(f=>manual[f]!==name).map(f=>`<button class="linkbtn" data-sw="${esc(name)}" data-fam="${esc(f)}" title="switch only the ${esc(familyLabel(f))} route">${esc(familyLabel(f))} only</button>`).join(''):'')
       +(Object.values(manual).includes(name)?'<button class="linkbtn" data-auto="1">Resume auto</button>':'')+'</span></div>'
       +claimMeters(a,Date.now()/1000)
       +(badges.length?`<div class="acct-badges">${badges.join('')}</div>`:'')+'</div>'}).join('');
